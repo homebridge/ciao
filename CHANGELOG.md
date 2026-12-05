@@ -7,6 +7,7 @@ All notable changes to `@homebridge/ciao` will be documented in this file. This 
 ### Changes
 
 - chore(deps): dependency updates
+- docs: regenerate typedoc docs for release
 
 ## v1.4.1 (2026-11-27)
 

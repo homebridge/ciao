@@ -2,7 +2,13 @@
 
 All notable changes to `@homebridge/ciao` will be documented in this file. This project tries to adhere to [Semantic Versioning](http://semver.org/).
 
-## v1.4.1 (Pending Release)
+## v1.4.2 (Pending Release)
+
+### Changes
+
+- chore(deps): dependency updates
+
+## v1.4.1 (2026-11-27)
 
 ### Changes
 

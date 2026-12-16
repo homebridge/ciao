@@ -1,7 +1,10 @@
+import os from "os";
 import dgram from "dgram";
 import { MDNSServer, SendResultFailedRatio, TimedSendResult, withSendTimeout } from "./MDNSServer";
 import { NetworkUpdate } from "./NetworkManager";
-import { DNSPacket } from "./coder/DNSPacket";
+import { EventEmitter } from "events";
+import { Question } from "./coder/Question";
+import { DNSPacket, QType } from "./coder/DNSPacket";
 import { AAAARecord } from "./coder/records/AAAARecord";
 
 // Build an MDNSServer with only the state needed for sent-packet bookkeeping.
@@ -722,6 +725,55 @@ describe(MDNSServer, () => {
   describe("bind", () => {
     afterEach(() => {
       jest.restoreAllMocks();
+    });
+
+    it.each([true, false])("delivers direct LAN and local questions on Linux (loopback first: %s)", async loopbackFirst => {
+      const lan = { name: "uplink", loopback: false, ipv4: "192.0.2.1", ip4Netmask: "255.255.255.0" };
+      const local = { name: "local", loopback: true, ipv4: "127.0.0.1", ip4Netmask: "255.0.0.0", ipv4Netaddress: "127.0.0.0" };
+      const interfaces = new Map((loopbackFirst ? [local, lan] : [lan, local]).map(iface => [iface.name, iface]));
+      const handleQuery = jest.fn();
+      const server = makeBareServer();
+      Object.assign(server, {
+        handler: { handleQuery },
+        advertiseFamilies: ["IPv4"],
+        networkManager: {
+          shutdown: jest.fn(),
+          waitForInit: () => Promise.resolve(),
+          getInterfaceMap: () => interfaces,
+          getInterface: (name: string) => interfaces.get(name),
+          isLoopbackNetaddressV4: (address: string) => address === local.ipv4Netaddress,
+        },
+      });
+
+      // Linux delivers direct unicast to the most recently bound wildcard socket.
+      const receivers = new Map<string, dgram.Socket>();
+      jest.spyOn(os, "platform").mockReturnValue("linux");
+      jest.spyOn(dgram, "createSocket").mockImplementation(() => {
+        const socket = Object.assign(new EventEmitter(), {
+          bind: (_port: number, address: string | (() => void), done?: () => void) => {
+            const key = typeof address === "string" ? address : "*";
+            receivers.set(key, socket);
+            if (typeof address === "function") {
+              address();
+            } else {
+              done?.();
+            }
+          },
+          close: () => socket.emit("close"),
+          setRecvBufferSize: jest.fn(), addMembership: jest.fn(), setMulticastInterface: jest.fn(),
+          setTTL: jest.fn(), setMulticastTTL: jest.fn(), setMulticastLoopback: jest.fn(),
+        }) as unknown as dgram.Socket;
+        return socket;
+      });
+      await server.bind();
+      expect(new Set(server.getBoundInterfaceNames())).toEqual(new Set(interfaces.keys()));
+      const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("test._hap._tcp.local", QType.SRV, true)] });
+      for (const [destination, source] of [[lan.ipv4, "192.0.2.2"], [local.ipv4, local.ipv4]]) {
+        const receiver = receivers.get(destination) ?? receivers.get("*")!;
+        receiver.emit("message", query.encode(), { address: source, port: 5353 });
+      }
+      expect(handleQuery.mock.calls.map(([, endpoint]) => endpoint.interface)).toEqual([lan.name, local.name]);
+      server.shutdown();
     });
 
     it("binds each advertised family of each interface through bindInterface and leaves the server bound", async () => {

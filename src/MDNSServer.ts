@@ -1,4 +1,5 @@
 import assert from "assert";
+import os from "os";
 import { createHash } from "crypto";
 import createDebug from "debug";
 import dgram, { Socket } from "dgram";
@@ -281,9 +282,29 @@ export class MDNSServer {
 
     const promises: Promise<void>[] = [];
 
-    for (const name of this.networkManager.getInterfaceMap().keys()) {
+    const interfaces = Array.from(this.networkManager.getInterfaceMap().values());
+
+    // Linux delivers direct unicast (RFC 6762 §5.5) to the last matching wildcard
+    // socket. If loopback binds last, its source filter discards LAN questions.
+    // Only prefer a LAN when there is exactly one IPv4 interface to choose.
+    const lan = interfaces.filter(iface => iface.ipv4 && !iface.loopback);
+    const loopback = os.platform() === "linux" && lan.length === 1 && this.advertiseFamilies.includes(IPFamily.IPv4)
+      ? interfaces.find(iface => iface.ipv4 && iface.loopback)
+      : undefined;
+    if (loopback) {
+      await this.bindInterface(loopback.name, IPFamily.IPv4);
+      const socket = this.sockets.get(loopback.name);
+      if (socket) {
+        promises.push(this.bindLocalUnicast(socket, loopback));
+      }
+    }
+
+    for (const iface of interfaces) {
       for (const family of this.advertiseFamilies) {
-        promises.push(this.bindInterface(name, family));
+        if (iface === loopback && family === IPFamily.IPv4) {
+          continue;
+        }
+        promises.push(this.bindInterface(iface.name, family));
       }
     }
 
@@ -291,6 +312,26 @@ export class MDNSServer {
       // shutdown() may have run while the sockets were binding, and a closed server is never bound.
       this.bound = !this.closed;
       // map void[] to void
+    });
+  }
+
+  // Keep direct localhost questions off the LAN wildcard socket. An
+  // address-specific bind wins over a wildcard without joining multicast.
+  private bindLocalUnicast(owner: Socket, iface: NetworkInterface): Promise<void> {
+    return new Promise(resolve => {
+      const receiver = this.createDgramSocket(iface.name, true, "udp4");
+      const close = (): void => {
+        receiver.removeListener("error", close);
+        owner.removeListener("close", close);
+        receiver.close();
+        resolve();
+      };
+      owner.once("close", close);
+      receiver.once("error", close);
+      receiver.bind(MDNSServer.MDNS_PORT, iface.ipv4!, () => {
+        receiver.removeListener("error", close);
+        resolve();
+      });
     });
   }
 

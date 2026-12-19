@@ -2,6 +2,12 @@
 
 All notable changes to `@homebridge/ciao` will be documented in this file. This project tries to adhere to [Semantic Versioning](http://semver.org/).
 
+## v1.4.3 (Pending Release)
+
+### Changes
+
+- fix(mdns): receive direct IPv4 questions with loopback on Linux (#89) (@dannysteenman)
+
 ## v1.4.2 (2026-12-05)
 
 ### Changes

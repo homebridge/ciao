@@ -1,4 +1,4 @@
-import { DNSPacket, QClass, QType, RType, udpPayloadSizeFromEnv } from "./DNSPacket";
+import { DNSPacket, PacketType, QClass, QType, RType, udpPayloadSizeFromEnv } from "./DNSPacket";
 import { Question } from "./Question";
 import { AAAARecord } from "./records/AAAARecord";
 import { ARecord } from "./records/ARecord";
@@ -84,6 +84,49 @@ describe(DNSPacket, () => {
     expect(carried).toBe(answers.length);
     packets.slice(0, -1).forEach(packet => expect(packet.flags.truncation).toBe(true));
     expect(packets[packets.length - 1].flags.truncation).toBeFalsy();
+  });
+
+  it("retains the records asked for, in order, in a packet that still encodes and decodes to them", () => {
+    const packet = DNSPacket.createDNSResponsePacketsFromRRSet({
+      answers: [
+        new PTRRecord("_hap._tcp.local.", "Kitchen._hap._tcp.local."),
+        new TXTRecord("Kitchen._hap._tcp.local.", [Buffer.from("a=1")]),
+        new SRVRecord("Kitchen._hap._tcp.local.", "Kitchen.local.", 4711),
+      ],
+      additionals: [
+        new ARecord("Kitchen.local.", "192.0.2.5"),
+        new AAAARecord("Kitchen.local.", "2001:db8::5"),
+        new NSECRecord("Kitchen.local.", "Kitchen.local.", [ RType.A, RType.AAAA ], 120),
+      ],
+    });
+    // Creating the packet has read its length already, and so has this.
+    const whole = packet.encode();
+    const context = { address: "192.0.2.9", family: "IPv4", port: 5353 };
+    const typesIn = (section: DNSPacket["answers"]) => [...section.values()].map(record => record.type);
+
+    packet.retainRecords(() => true);
+    expect(packet.encode()).toEqual(whole);
+
+    packet.retainRecords(record => record.type !== RType.TXT && record.type !== RType.A);
+
+    const decoded = DNSPacket.decode(context, packet.encode());
+
+    expect(typesIn(decoded.answers)).toEqual([ RType.PTR, RType.SRV ]);
+    expect(typesIn(decoded.additionals)).toEqual([ RType.AAAA, RType.NSEC ]);
+  });
+
+  it("estimates the length of a packet that lost records by the ones it kept", () => {
+    const kept = new PTRRecord("_hap._tcp.local.", "Kitchen._hap._tcp.local.");
+    const packetOf = (...answers: PTRRecord[]) => new DNSPacket({ answers, type: PacketType.RESPONSE });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const estimatedLength = (packet: DNSPacket): number => (packet as any).getEstimatedEncodingLength();
+    const packet = packetOf(kept, new PTRRecord("_hap._tcp.local.", "Pantry._hap._tcp.local."));
+
+    // Asking for the estimate stores it in the packet.
+    expect(estimatedLength(packet)).toBeGreaterThan(estimatedLength(packetOf(kept)));
+
+    packet.retainRecords(record => record === kept);
+    expect(estimatedLength(packet)).toBe(estimatedLength(packetOf(kept)));
   });
 
   // a name over the limits makes the whole packet invalid. Dropping just the record it is in would let

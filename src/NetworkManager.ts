@@ -109,6 +109,10 @@ export class NetworkManager extends EventEmitter {
   private initPromise?: Promise<void>;
 
   private currentTimer?: Timeout;
+  /**
+   * Set by {@link shutdown}. A read of the interfaces can still be under way then, and finds here that nothing is to follow it: no update and no further check.
+   */
+  private closed = false;
 
   constructor(options?: NetworkManagerOptions) {
     super();
@@ -155,29 +159,32 @@ export class NetworkManager extends EventEmitter {
       debug("Created NetworkManager with options: %s", JSON.stringify(options));
     }
 
-    this.initPromise = new Promise(resolve => {
-      this.getCurrentNetworkInterfaces().then(map => {
-        this.currentInterfaces = map;
+    this.initPromise = this.readInitialInterfaces();
+  }
 
-        const otherInterfaces: InterfaceName[] = Object.keys(os.networkInterfaces());
+  /* The first read of the interfaces, which everything that needs them waits for (see waitForInit). It never rejects: a host whose interfaces cannot be read
+   * at start-up begins with none, and the polling job reports them as added once a read succeeds, which binds their sockets and has the services probed and
+   * announced there. The console is told once, as nothing is advertised until then, while the polls that keep failing go to debug.
+   *
+   * initPromise is cleared before this settles, because whoever waited on it asks for the interfaces next, and they are refused while it is set.
+   */
+  private async readInitialInterfaces(): Promise<void> {
+    try {
+      const interfaces = await this.getCurrentNetworkInterfaces();
+      const ignored = Object.keys(os.networkInterfaces()).filter(name => !interfaces.has(name));
 
-        const interfaceNames: InterfaceName[] = [];
-        for (const name of this.currentInterfaces.keys()) {
-          interfaceNames.push(name);
+      debug("Initial networks [%s] ignoring [%s]", Array.from(interfaces.keys()).join(", "), ignored.join(", "));
+      this.currentInterfaces = interfaces;
+    } catch (error) {
+      console.warn("CIAO: Reading the network interfaces failed, so nothing is advertised until they can be read. "
+        + `They are read again every ${NetworkManager.POLLING_TIME / 1000} seconds. Reason: ${errorMessage(error)}`);
+    }
 
-          const index = otherInterfaces.indexOf(name);
-          if (index !== -1) {
-            otherInterfaces.splice(index, 1);
-          }
-        }
-        debug("Initial networks [%s] ignoring [%s]", interfaceNames.join(", "), otherInterfaces.join(", "));
+    this.initPromise = undefined;
 
-        this.initPromise = undefined;
-        resolve();
-
-        this.scheduleNextJob();
-      });
-    });
+    if (!this.closed) {
+      this.scheduleNextJob();
+    }
   }
 
   public async waitForInit(): Promise<void> {
@@ -187,6 +194,8 @@ export class NetworkManager extends EventEmitter {
   }
 
   public shutdown(): void {
+    this.closed = true;
+
     if (this.currentTimer) {
       clearTimeout(this.currentTimer);
       this.currentTimer = undefined;
@@ -240,14 +249,14 @@ export class NetworkManager extends EventEmitter {
       debug("Checking the network interfaces failed, trying again in %d seconds: %s", NetworkManager.POLLING_TIME / 1000, errorStack(error));
     }
 
-    if (this.currentTimer) { // if the timer is undefined, NetworkManager was shut down
+    if (!this.closed) {
       this.scheduleNextJob();
     }
   }
 
   private async detectInterfaceChanges(): Promise<void> {
     const latestInterfaces = await this.getCurrentNetworkInterfaces();
-    if (!this.currentTimer) { // if the timer is undefined, NetworkManager was shut down
+    if (this.closed) {
       return;
     }
 

@@ -385,6 +385,32 @@ export class DNSPacket {
     return addedAny;
   }
 
+  /**
+   * Keeps the answers and additionals the predicate accepts, in the order they stand in, and drops the rest. The questions and authorities are left alone, and
+   * so is a packet that loses nothing.
+   *
+   * @param keep - Whether a record stays in the packet.
+   */
+  public retainRecords(keep: (record: ResourceRecord) => boolean): void {
+    let dropped = false;
+
+    for (const records of [ this.answers, this.additionals ]) {
+      for (const [ key, record ] of records) {
+        if (!keep(record)) {
+          records.delete(key);
+          dropped = true;
+        }
+      }
+    }
+
+    if (dropped) {
+      // The cached lengths still count the dropped records. encode() sizes its buffer by the exact one and refuses a packet that does not fill it, and the
+      // estimate is only ever added to, so each is calculated again when it is next asked for.
+      this.lengthDirty = true;
+      this.estimatedEncodingLength = 0;
+    }
+  }
+
   public setLegacyUnicastEncoding(legacyUnicastEncoding: boolean): void {
     if (this.legacyUnicastEncoding !== legacyUnicastEncoding) {
       this.lengthDirty = true; // above option changes length of SRV records

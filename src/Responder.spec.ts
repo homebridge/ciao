@@ -1,3 +1,5 @@
+import dgram from "dgram";
+import { EventEmitter } from "events";
 import { CiaoService, InternalServiceEvent, PublishCallback, ServiceEvent, ServiceOptions, ServiceState, UnpublishCallback } from "./CiaoService";
 import { DNSPacket, PacketType, QType, RType } from "./coder/DNSPacket";
 import { Question } from "./coder/Question";
@@ -7,6 +9,7 @@ import { Responder } from "./Responder";
 import { Announcer } from "./responder/Announcer";
 import { Prober } from "./responder/Prober";
 import { QueryResponse } from "./responder/QueryResponse";
+import { ARecord } from "./coder/records/ARecord";
 import { NSECRecord } from "./coder/records/NSECRecord";
 import { PTRRecord } from "./coder/records/PTRRecord";
 import { SRVRecord } from "./coder/records/SRVRecord";
@@ -60,13 +63,18 @@ function probedNames(server: ChainServer): string[] {
 /** The Responder internals the advertise-chain and answer rows read or drive directly. */
 interface ChainResponder {
   announcedServices: Map<string, CiaoService>;
+  currentProber?: Prober;
+  refCount: number;
   servicePointer: Map<string, string[]>;
+  servicesWithRecordsOut: Map<CiaoService, string>;
+  advertiseAfter(service: CiaoService, milliseconds: number, callback: PublishCallback): Promise<void>;
   advertiseService(service: CiaoService, callback: PublishCallback): Promise<void>;
-  answerQuestion(question: Question, endpoint: EndpointInfo): QueryResponse[];
+  answerQuestion(question: Question, askedOn: string): QueryResponse[];
+  enqueueDelayedMulticastResponse(packet: DNSPacket, interfaceName: string, time: number): void;
+  handleQuery(packet: DNSPacket, endpoint: EndpointInfo): void;
   handleResponse(packet: DNSPacket, endpoint: EndpointInfo): void;
   probe(service: CiaoService): Promise<void>;
   republishService(service: CiaoService, callback: PublishCallback, delayAnnounce?: boolean): Promise<void>;
-  retryAdvertisement(service: CiaoService, callback: PublishCallback): Promise<void>;
   shutdown(): Promise<void>;
   unpublishService(service: CiaoService, callback?: UnpublishCallback): Promise<void>;
 }
@@ -83,12 +91,14 @@ function makeChainResponder(): { internals: ChainResponder; server: ChainServer 
     broadcastInterval: undefined,
     currentProber: undefined,
     delayedMulticastResponses: [],
+    departures: 0,
     ignoreUnicastResponseFlag: undefined,
     optionsString: "",
     promiseChain: Promise.resolve(),
     refCount: 1,
     server,
     servicePointer: new Map(),
+    servicesWithRecordsOut: new Map(),
     shutdownController: new AbortController(),
     truncatedQueries: new Map(),
   });
@@ -97,10 +107,12 @@ function makeChainResponder(): { internals: ChainResponder; server: ChainServer 
 }
 
 /* Creates a service wired to the fake Responder through the internal events Responder.createService binds, every callback a publish or a republish hands
- * the Responder wrapped in a spy first, so a row can count how often each advertisement settled and with what.
+ * the Responder wrapped in a spy first, so a row can count how often each advertisement settled and with what. Its records hold no address unless a row
+ * hands it a network manager whose interfaces do.
  */
-function makeChainService(internals: ChainResponder, name: string, options: Partial<ServiceOptions> = {}): { callbacks: jest.Mock[]; service: CiaoService } {
-  const service = new CiaoService(networkManager, { name, port: 4711, type: "http", ...options });
+function makeChainService(internals: ChainResponder, name: string, options: Partial<ServiceOptions> = {}, manager = networkManager):
+{ callbacks: jest.Mock[]; service: CiaoService } {
+  const service = new CiaoService(manager, { name, port: 4711, type: "http", ...options });
   const callbacks: jest.Mock[] = [];
   const recorded = (callback: PublishCallback): PublishCallback => {
     const spy = jest.fn(callback);
@@ -114,6 +126,29 @@ function makeChainService(internals: ChainResponder, name: string, options: Part
   service.on(InternalServiceEvent.REPUBLISH, (callback: PublishCallback) => internals.republishService(service, recorded(callback)));
 
   return { callbacks, service };
+}
+
+/* Gives the fake server one bound interface and records, in order, each packet it is given to announce or withdraw a service, and its own shutdown. A
+ * packet reads as an announcement or a goodbye by the ttl of its type PTR, which a goodbye sets to zero, then as the service's instance name, then as
+ * "with addresses" when it carries an A record.
+ */
+function recordTraffic(server: ChainServer): string[] {
+  const traffic: string[] = [];
+
+  server.getBoundInterfaceNames.mockReturnValue(["en0"]);
+  server.send.mockImplementation(async packet => {
+    const records = [...(packet as DNSPacket).answers.values()];
+    const typePTR = records.find(record => record.type === RType.PTR) as PTRRecord;
+
+    traffic.push((typePTR.ttl === 0 ? "goodbye " : "announcement ") + typePTR.ptrName.split(".")[0]
+      + (records.some(record => record.type === RType.A) ? " with addresses" : ""));
+    return { interface: "en0", status: "fulfilled" };
+  });
+  server.shutdown.mockImplementation(() => {
+    traffic.push("server shut down");
+  });
+
+  return traffic;
 }
 
 interface Settlement {
@@ -142,6 +177,27 @@ async function drainJobs(): Promise<void> {
   }
 }
 
+// Acts after the given number of promise jobs, and at once, in the caller's own job, for none.
+async function afterJobs(jobs: number, act: () => void): Promise<void> {
+  for (let i = 0; i < jobs; i++) {
+    await Promise.resolve();
+  }
+
+  act();
+}
+
+// Runs the action in the call that settles the announcer's promise, right after it, and so ahead of every handler waiting on that promise.
+function settleThen(announcer: Announcer, settling: "promiseReject" | "promiseResolve", act: () => void): void {
+  const settlers = announcer as unknown as Record<typeof settling, (value?: unknown) => void>;
+  const settle = settlers[settling];
+
+  settlers[settling] = value => {
+    settlers[settling] = settle;
+    settle(value);
+    act();
+  };
+}
+
 // Moves the fake clock, running every timer that falls due and the promise jobs between them.
 async function advance(milliseconds: number): Promise<void> {
   await jest.advanceTimersByTimeAsync(milliseconds);
@@ -152,7 +208,8 @@ async function advance(milliseconds: number): Promise<void> {
  * with the addresses given, and the Responder's pointers name the service and its subtype as announcing it records them. A question is asked on the
  * interface given, en0 unless a row names another, such as en0's IPv6 socket "en0/6".
  */
-function makeAnsweringResponder(addresses: Partial<NetworkInterface>, askedOn = "en0"): { answer: (name: string, type: QType) => DNSPacket[]; service: CiaoService } {
+function makeAnsweringResponder(addresses: Partial<NetworkInterface>, askedOn = "en0"):
+{ answer: (name: string, type: QType) => DNSPacket[]; internals: ChainResponder; service: CiaoService } {
   const en0: NetworkInterface = { name: "en0", loopback: false, mac: "00:00:5e:00:53:01", ...addresses };
   const manager = { getInterfaceMap: () => new Map([[ en0.name, en0 ]]) } as unknown as NetworkManager;
   const service = new CiaoService(manager, { name: "Kitchen", port: 4711, subtypes: ["primary"], type: "hap" });
@@ -167,11 +224,10 @@ function makeAnsweringResponder(addresses: Partial<NetworkInterface>, askedOn = 
     internals.servicePointer.set(subtypePTR, [service.getLowerCasedFQDN()]);
   }
 
-  const endpoint: EndpointInfo = { address: "192.0.2.9", interface: askedOn, port: MDNSServer.MDNS_PORT };
-  const answer = (name: string, type: QType): DNSPacket[] => internals.answerQuestion(new Question(name, type, false), endpoint)
+  const answer = (name: string, type: QType): DNSPacket[] => internals.answerQuestion(new Question(name, type, false), askedOn)
     .map(response => response.asPacket());
 
-  return { answer, service };
+  return { answer, internals, service };
 }
 
 // The types of a section's records, in the order the response holds them.
@@ -341,21 +397,20 @@ describe(Responder, () => {
       // re-thrown there - an uncaught exception, and the end of the host process
       jest.useFakeTimers();
       const warn = jest.spyOn(console, "warn").mockImplementation(() => { /* swallow */ });
-      const responder = Object.create(Responder.prototype) as Responder;
-      /* eslint-disable @typescript-eslint/no-explicit-any */
-      (responder as any).delayedMulticastResponses = [];
-      (responder as any).server = {
-        sendResponse: () => {
-          throw new Error("Cannot send packets before server is not bound!");
-        },
-      };
-      const packet = { asLoggingString: () => "", canBeCombinedWith: () => false } as any;
+      const { answer, internals, service } = makeAnsweringResponder({ ipv4: "192.0.2.1" });
+      const [packet] = answer(service.getTypePTR(), QType.PTR);
 
-      (responder as any).enqueueDelayedMulticastResponse(packet, "en0", 0);
-      /* eslint-enable @typescript-eslint/no-explicit-any */
+      Object.assign(internals, {
+        server: {
+          sendResponse: () => {
+            throw new Error("Cannot send packets before server is not bound!");
+          },
+        },
+      });
+      internals.enqueueDelayedMulticastResponse(packet, "en0", 0);
 
       expect(() => jest.advanceTimersByTime(200)).not.toThrow();
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Failed to send a delayed response on en0"));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Failed to send a delayed response on en0: Cannot send packets before server is not bound!"));
     });
   });
 
@@ -379,7 +434,9 @@ describe(Responder, () => {
         }
       });
       const responder = Object.create(Responder.prototype) as Responder;
+      const shutdownController = new AbortController();
       /* eslint-disable @typescript-eslint/no-explicit-any */
+      (responder as any).shutdownController = shutdownController;
       (responder as any).server = {
         getNetworkManager: () => ({ getInterfaceMap: () => new Map([[networkInterface.name, networkInterface]]) }),
         getBoundInterfaceNames: () => bound.values(),
@@ -394,7 +451,7 @@ describe(Responder, () => {
       (responder as any).answerQuestion = answerQuestion;
       const broadcast = () => (responder as any).handlePeriodicBroadcasts();
       /* eslint-enable @typescript-eslint/no-explicit-any */
-      return { answerQuestion, broadcast, sendResponse };
+      return { answerQuestion, broadcast, sendResponse, shutdownController };
     }
 
     it("asks itself for every announced service type once, whatever the type", () => {
@@ -429,6 +486,153 @@ describe(Responder, () => {
       expect(sendResponse).toHaveBeenCalled();
       expect(sendResponse.mock.calls.map(call => call[1])).toStrictEqual(sendResponse.mock.calls.map(() => "eth0"));
     });
+
+    it("contains a run that throws and arms the next one, until the Responder is shut down", () => {
+      const { answerQuestion, broadcast, sendResponse, shutdownController } = broadcastOn(["eth0"]);
+
+      answerQuestion.mockImplementationOnce(() => {
+        throw new Error("The question could not be answered.");
+      });
+
+      expect(broadcast).not.toThrow();
+      expect(sendResponse).not.toHaveBeenCalled();
+      expect(jest.getTimerCount()).toBe(1);
+
+      // The next run comes within 30 seconds and goes through.
+      jest.advanceTimersByTime(30000);
+      expect(sendResponse).toHaveBeenCalledTimes(1);
+
+      jest.clearAllTimers();
+      shutdownController.abort();
+      broadcast();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+  });
+
+  // The Responder built by its own constructor, over a network manager whose reads of the interfaces the row answers.
+  describe("start-up", () => {
+    const en0: NetworkInterface = {
+      name: "en0", loopback: false, mac: "00:00:5e:00:53:01", ip4Netmask: "255.255.255.0", ipv4: "192.0.2.5", ipv4Netaddress: "192.0.2.0",
+    };
+    const Constructed = Responder as unknown as new () => {
+      promiseChain: Promise<void>;
+      server: MDNSServer;
+      createService: Responder["createService"];
+      shutdown: Responder["shutdown"];
+    };
+    let readInterfaces: jest.SpyInstance;
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      jest.spyOn(Math, "random").mockReturnValue(0);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      readInterfaces = jest.spyOn(NetworkManager.prototype as any, "getCurrentNetworkInterfaces").mockResolvedValue(new Map());
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+      jest.restoreAllMocks();
+    });
+
+    it("starts the advertisement queue fulfilled when the sockets cannot be bound, with one warning", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => { /* swallow */ });
+
+      jest.spyOn(MDNSServer.prototype, "bind").mockRejectedValue(new Error("The sockets were refused."));
+
+      const responder = new Constructed();
+      const chain = track(responder.promiseChain);
+
+      await advance(0);
+      expect(chain).toEqual({ state: "resolved" });
+      expect(warn.mock.calls).toEqual([[expect.stringContaining("The sockets were refused.")]]);
+
+      await responder.shutdown();
+    });
+
+    it.each([ "finds no interface", "fails" ])("binds and advertises on the interfaces a later check finds, when the first read %s", async first => {
+      // Every datagram the one socket is given to send, by whether it is a query or a response.
+      const sent: PacketType[] = [];
+
+      jest.spyOn(console, "warn").mockImplementation(() => { /* swallow */ });
+      jest.spyOn(dgram, "createSocket").mockImplementation(() => {
+        const socket = Object.assign(new EventEmitter(), {
+          addMembership: jest.fn(), bind: (_port: number, done: () => void) => done(), close: () => socket.emit("close"),
+          send: (message: Buffer, _port: number, _address: string, done: () => void) => {
+            sent.push(DNSPacket.decode({ address: "192.0.2.5", family: "IPv4", port: MDNSServer.MDNS_PORT }, message).type);
+            done();
+          },
+          setMulticastInterface: jest.fn(), setMulticastLoopback: jest.fn(), setMulticastTTL: jest.fn(), setRecvBufferSize: jest.fn(), setTTL: jest.fn(),
+        }) as unknown as dgram.Socket;
+
+        return socket;
+      });
+
+      if (first === "fails") {
+        readInterfaces.mockRejectedValueOnce(new Error("The interfaces could not be read."));
+      }
+
+      const responder = new Constructed();
+      const service = responder.createService({ name: "Kitchen", port: 4711, type: "http" });
+
+      void service.advertise();
+      await advance(5000);
+      expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+      expect([...responder.server.getBoundInterfaceNames()]).toEqual([]);
+
+      readInterfaces.mockResolvedValue(new Map([[ en0.name, en0 ]]));
+      await advance(15000);
+      expect([...responder.server.getBoundInterfaceNames()]).toEqual(["en0"]);
+      expect(sent).toEqual([
+        PacketType.QUERY, PacketType.QUERY, PacketType.QUERY, PacketType.RESPONSE, PacketType.RESPONSE, PacketType.RESPONSE,
+      ]);
+      expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+
+      const shutdown = track(responder.shutdown());
+
+      await advance(10);
+      expect(shutdown.state).toBe("resolved");
+    });
+  });
+
+  // What the listeners createService registers do with the outcome of the Responder's own handlers, which these rows replace before the service is created.
+  describe("a service's listeners", () => {
+    const failure = new Error("The handler failed.");
+
+    function serviceWith(handlers: Partial<Record<"advertiseService" | "republishService" | "unpublishService", () => Promise<void>>>): CiaoService {
+      const { internals } = makeChainResponder();
+
+      Object.assign(internals, handlers);
+      return (internals as unknown as Responder).createService({ name: "Kitchen", port: 4711, type: "http" });
+    }
+
+    it("reject advertise() when the advertisement rejects", async () => {
+      await expect(serviceWith({ advertiseService: () => Promise.reject(failure) }).advertise()).rejects.toBe(failure);
+    });
+
+    it("reject end() when the withdrawal rejects", async () => {
+      await expect(serviceWith({ unpublishService: () => Promise.reject(failure) }).end()).rejects.toBe(failure);
+    });
+
+    it("hand a republish that rejects to its callback, a reason that is no Error as one", async () => {
+      const callback = jest.fn();
+
+      serviceWith({ republishService: () => Promise.reject(failure) }).emit(InternalServiceEvent.REPUBLISH, callback);
+      serviceWith({ republishService: () => Promise.reject("no error") }).emit(InternalServiceEvent.REPUBLISH, callback);
+      await drainJobs();
+
+      expect(callback.mock.calls).toEqual([ [failure], [new Error("no error")] ]);
+    });
+
+    it("run the handler in the call that emits, and let what it throws through", async () => {
+      const advertiseService = jest.fn(() => {
+        throw failure;
+      });
+      const advertised = track(serviceWith({ advertiseService }).advertise());
+
+      expect(advertiseService).toHaveBeenCalledTimes(1);
+      await drainJobs();
+      expect(advertised).toEqual({ reason: failure, state: "rejected" });
+    });
   });
 
   describe("goodbye for a hostname shared with another service (#20)", () => {
@@ -447,7 +651,7 @@ describe(Responder, () => {
       const responder = Object.create(Responder.prototype) as Responder;
       /* eslint-disable @typescript-eslint/no-explicit-any */
       (responder as any).server = {};
-      (responder as any).announcedServices = new Map(remaining.map(service => [service.getLowerCasedFQDN(), service]));
+      (responder as any).servicesWithRecordsOut = new Map([ leaving, ...remaining ].map(service => [ service, service.getLowerCasedFQDN() ]));
       (responder as any).goodbye(leaving);
       return (leaving.currentAnnouncer as any).keepAddressRecords;
       /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -463,6 +667,10 @@ describe(Responder, () => {
 
     it("withdraws the address records when the other service has another hostname", () => {
       expect(goodbyeKeepsAddressRecords(makeService({ type: "http" }), [ makeService({ type: "ipp", hostname: "Kitchen" }) ])).toBe(false);
+    });
+
+    it("withdraws the address records when the other service publishes different ones for the hostname", () => {
+      expect(goodbyeKeepsAddressRecords(makeService({ type: "http" }), [ makeService({ type: "ipp", restrictedAddresses: ["en0"] }) ])).toBe(false);
     });
   });
 
@@ -847,9 +1055,8 @@ describe(Responder, () => {
       const { internals } = makeChainResponder();
       const first = await makeAnnouncedChainService(internals, "First");
       const second = await makeAnnouncedChainService(internals, "Second");
-      const endpoint: EndpointInfo = { address: "192.0.2.9", interface: "en0", port: MDNSServer.MDNS_PORT };
       // The types the responder answers a service type enumeration question (RFC 6763 9.) with.
-      const enumeratedTypes = (): string[] => internals.answerQuestion(new Question(Responder.SERVICE_TYPE_ENUMERATION_NAME, QType.PTR, false), endpoint)
+      const enumeratedTypes = (): string[] => internals.answerQuestion(new Question(Responder.SERVICE_TYPE_ENUMERATION_NAME, QType.PTR, false), "en0")
         .flatMap(response => [...response.asPacket().answers.values()])
         .map(record => (record as PTRRecord).ptrName);
 
@@ -922,6 +1129,822 @@ describe(Responder, () => {
         expect(String(advertised.reason)).toContain("Can't publish a service that is already announced");
         expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
       });
+    });
+
+    /* A service is withdrawn by end(), by destroy() and by shutdown(), in whatever state it is caught, and by more than one of them at once. These rows read
+     * what goes out on the fake server's one bound interface, so each asserts how many goodbyes a withdrawal costs and that nothing follows them.
+     */
+    describe("a withdrawal", () => {
+      const endpoint: EndpointInfo = { address: "192.0.2.9", interface: "en0", port: MDNSServer.MDNS_PORT };
+      // For the services whose records hold an address.
+      const en0: NetworkInterface = { name: "en0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.5" };
+      const addressed = { getInterfaceMap: () => new Map([[ en0.name, en0 ]]) } as unknown as NetworkManager;
+
+      // The packet in which another host claims the service's name with an SRV record of its own, among the answers unless a row names the other section.
+      const conflictFor = (service: CiaoService, section: "additionals" | "answers" = "answers"): DNSPacket =>
+        new DNSPacket({ [section]: [new SRVRecord(service.getFQDN(), "other.local.", 9999, true)], type: PacketType.RESPONSE });
+
+      // The probe query of another host for the service's name. Its one proposed record sorts after the first of ours, so that host wins the tiebreak (RFC 6762 8.2).
+      const winningProbeFor = (service: CiaoService): DNSPacket => new DNSPacket({
+        authorities: [new SRVRecord(service.getFQDN(), "other.local.", 9999)], questions: [new Question(service.getFQDN(), QType.ANY, true)], type: PacketType.QUERY,
+      });
+
+      // The packet carrying the service's own SRV record with a ttl under half its own, which the Responder answers with one packet to correct it.
+      const lowTTLFor = (service: CiaoService): DNSPacket =>
+        new DNSPacket({ answers: [new SRVRecord(service.getFQDN(), service.getHostname(), 4711, true, 10)], type: PacketType.RESPONSE });
+
+      it.each<[string, (service: CiaoService, internals: ChainResponder) => Promise<void>[]]>([
+        [ "end() twice", service => [ service.end(), service.end() ] ],
+        [ "end() then destroy()", service => [ service.end(), service.destroy() ] ],
+        [ "end() twice, then shutdown()", (service, internals) => [ service.end(), service.end(), internals.shutdown() ] ],
+        [ "end() then destroy(), then shutdown()", (service, internals) => [ service.end(), service.destroy(), internals.shutdown() ] ],
+      ])("by %s in one tick while announcing settles every call with one goodbye", async (_, withdraw) => {
+        const { internals, server } = makeChainResponder();
+        const traffic = recordTraffic(server);
+        const { service } = makeChainService(internals, "Leaving");
+
+        void service.advertise();
+        await advance(800);
+        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+
+        const calls = withdraw(service, internals).map(track);
+
+        await advance(10);
+        expect(calls.map(call => call.state)).toEqual(calls.map(() => "resolved"));
+
+        await advance(10000);
+        expect(traffic.filter(entry => entry.startsWith("goodbye"))).toEqual(["goodbye Leaving"]);
+        expect(traffic.filter(entry => entry.startsWith("announcement"))).toEqual(["announcement Leaving"]);
+        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+        expect(internals.announcedServices.size).toBe(0);
+      });
+
+      it("by end() twice in one tick while announcing leaves the service ready to be advertised again", async () => {
+        const { internals, server } = makeChainResponder();
+        const traffic = recordTraffic(server);
+        const { service } = makeChainService(internals, "Returning");
+
+        void service.advertise();
+        await advance(800);
+        void service.end();
+        void service.end();
+        await advance(10);
+
+        const advertised = track(service.advertise());
+
+        await advance(5000);
+        expect(advertised.state).toBe("resolved");
+        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+        expect(traffic).toEqual([ "announcement Returning", "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ]);
+      });
+
+      it("by end() then shutdown() on an announced service sends the goodbye before the server shuts down", async () => {
+        const { internals, server } = makeChainResponder();
+        const { service } = await makeAnnouncedChainService(internals, "Leaving");
+        const traffic = recordTraffic(server);
+        const calls = [ track(service.end()), track(internals.shutdown()) ];
+
+        await advance(10);
+        expect(traffic).toEqual([ "goodbye Leaving", "server shut down" ]);
+        expect(calls.map(call => call.state)).toEqual([ "resolved", "resolved" ]);
+      });
+
+      it("by destroy() on an announced service sends one goodbye", async () => {
+        const { internals, server } = makeChainResponder();
+        const { service } = await makeAnnouncedChainService(internals, "Leaving");
+        const traffic = recordTraffic(server);
+        const destroyed = track(service.destroy());
+
+        await advance(10000);
+        expect(destroyed.state).toBe("resolved");
+        expect(traffic).toEqual(["goodbye Leaving"]);
+        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+      });
+
+      it("by end() whose goodbye fails on every socket leaves nothing for a later shutdown() to withdraw", async () => {
+        const { internals, server } = makeChainResponder();
+        const { service } = await makeAnnouncedChainService(internals, "Leaving");
+        const traffic = recordTraffic(server);
+
+        jest.spyOn(console, "log").mockImplementation(() => { /* swallow */ });
+        server.send.mockImplementationOnce(async () => failedSend);
+
+        const ended = track(service.end());
+
+        await advance(10);
+        expect(ended.state).toBe("resolved");
+        expect(internals.servicesWithRecordsOut.size).toBe(0);
+
+        const shutdown = track(internals.shutdown());
+
+        await advance(10);
+        expect(shutdown.state).toBe("resolved");
+        expect(server.send).toHaveBeenCalledTimes(1);
+        expect(traffic).toEqual(["server shut down"]);
+      });
+
+      it("by shutdown() waits until every reference to the Responder is released", async () => {
+        const { internals, server } = makeChainResponder();
+
+        await makeAnnouncedChainService(internals, "Shared");
+        const traffic = recordTraffic(server);
+
+        internals.refCount = 2;
+
+        const first = track(internals.shutdown());
+
+        await advance(10);
+        expect(first.state).toBe("resolved");
+        expect(traffic).toEqual([]);
+
+        const second = track(internals.shutdown());
+
+        await advance(10);
+        expect(second.state).toBe("resolved");
+        expect(traffic).toEqual([ "goodbye Shared", "server shut down" ]);
+      });
+
+      // Takes an announced service off the network by a network change, with another service being probed, so it waits for its turn to be probed again.
+      async function queueBehindAnother(internals: ChainResponder, service: CiaoService): Promise<void> {
+        void makeChainService(internals, "Probing").service.advertise();
+        await advance(0);
+        service.handleNetworkInterfaceUpdate({ added: [] });
+        await drainJobs();
+      }
+
+      /* The places an announced service is caught in between a network change and its next announcement, its records out all the while. A network change takes
+       * it off the announced services and queues it to be probed and announced again, and an announcement that fails there is retried after 2 seconds.
+       */
+      const placesWithRecordsOut: [string, (internals: ChainResponder, server: ChainServer, service: CiaoService) => Promise<ServiceState>][] = [
+        [ "queued to probe again behind another service", async (internals, server, service) => {
+          await queueBehindAnother(internals, service);
+          return ServiceState.UNANNOUNCED;
+        } ],
+        [ "being probed again", async (internals, server, service) => {
+          service.handleNetworkInterfaceUpdate({ added: [] });
+          await advance(300);
+          return ServiceState.PROBING;
+        } ],
+        [ "waiting to retry its announcement", async (internals, server, service) => {
+          server.send.mockImplementationOnce(async () => failedSend);
+          service.handleNetworkInterfaceUpdate({ added: [] });
+          await advance(800);
+          return ServiceState.UNANNOUNCED;
+        } ],
+      ];
+
+      it.each(placesWithRecordsOut)("by end() while the service is %s sends one goodbye, which a second end() joins", async (_, place) => {
+        const { internals, server } = makeChainResponder();
+        const { service } = await makeAnnouncedChainService(internals, "Leaving");
+        const traffic = recordTraffic(server);
+
+        expect(await place(internals, server, service)).toBe(service.serviceState);
+
+        const first = track(service.end());
+
+        // The handlers of whatever the first call cancelled run before the second.
+        await drainJobs();
+        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+
+        const second = track(service.end());
+
+        await advance(10);
+        expect([ first.state, second.state ]).toEqual([ "resolved", "resolved" ]);
+
+        await advance(10000);
+        expect(traffic.filter(entry => entry.endsWith("Leaving"))).toEqual(["goodbye Leaving"]);
+        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+        expect(internals.servicesWithRecordsOut.has(service)).toBe(false);
+      });
+
+      it.each(placesWithRecordsOut)("by shutdown() while the service is %s sends the goodbye before the server shuts down", async (_, place) => {
+        const { internals, server } = makeChainResponder();
+        const { service } = await makeAnnouncedChainService(internals, "Leaving");
+        const traffic = recordTraffic(server);
+
+        await place(internals, server, service);
+
+        const shutdown = track(internals.shutdown());
+
+        await advance(10000);
+        expect(shutdown.state).toBe("resolved");
+        expect(traffic).toEqual([ "goodbye Leaving", "server shut down" ]);
+        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+      });
+
+      /* A record of another name, a goodbye for the service's name (RFC 6762 10.1) and the service's own data, which another responder may hold as well (RFC 6762
+       * 9), each leave the service its name. A probe takes any record of its name for an answer whatever the data, so a service being probed hears no copy of its
+       * own.
+       */
+      it.each(placesWithRecordsOut)("by end() while the service is %s sends one goodbye after responses that claim nothing of it", async (_, place) => {
+        const { internals, server } = makeChainResponder();
+        const { service } = makeChainService(internals, "Leaving", {}, addressed);
+        const respond = (...answers: ResourceRecord[]): void =>
+          internals.handleResponse(new DNSPacket({ additionals: [new ARecord("other.local.", "192.0.2.9", true)], answers, type: PacketType.RESPONSE }), endpoint);
+
+        void service.advertise();
+        await advance(4000);
+
+        const traffic = recordTraffic(server);
+        const state = await place(internals, server, service);
+
+        respond(new SRVRecord("Other._http._tcp.local.", "other.local.", 9999, true));
+        respond(new SRVRecord(service.getFQDN(), "other.local.", 9999, true, 0));
+        if (state !== ServiceState.PROBING) {
+          respond(service.srvRecord(), service.txtRecord(), ...service.allAddressRecords());
+        }
+        expect(service.serviceState).toBe(state);
+
+        const ended = track(service.end());
+
+        await advance(10000);
+        expect(ended.state).toBe("resolved");
+        expect(traffic.filter(entry => entry.includes("Leaving"))).toEqual(["goodbye Leaving with addresses"]);
+      });
+
+      /* The places an announced service is caught in where a goodbye would name records that are not its own to withdraw. The unique records of a goodbye tell
+       * every cache to drop what it holds under their names (RFC 6762 10.2), the records of the host that won the name included, and a service that was
+       * renamed announced nothing under the names it carries now.
+       */
+      const placesWithNothingToWithdraw: [string, (internals: ChainResponder, server: ChainServer, service: CiaoService) => Promise<void>][] = [
+        [ "in the delay after a conflict", async (internals, server, service) => {
+          internals.handleResponse(conflictFor(service), endpoint);
+          await drainJobs();
+          expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+        } ],
+        [ "renamed while being probed again", async (internals, server, service) => {
+          service.handleNetworkInterfaceUpdate({ added: [] });
+          await advance(100);
+          internals.handleResponse(conflictFor(service), endpoint);
+          expect(service.getFQDN()).toBe("Leaving (2)._http._tcp.local.");
+          expect(service.serviceState).toBe(ServiceState.PROBING);
+        } ],
+        [ "queued to probe again, its name claimed meanwhile by an additional record", async (internals, server, service) => {
+          // The first probe query of the service ahead is held for good, so that service keeps the queue and announces nothing.
+          server.sendQueryBroadcast.mockImplementationOnce(() => new Promise(() => undefined));
+          await queueBehindAnother(internals, service);
+          internals.handleResponse(conflictFor(service, "additionals"), endpoint);
+          expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+        } ],
+        [ "waiting out the second after a lost tiebreak, its name claimed meanwhile", async (internals, server, service) => {
+          service.handleNetworkInterfaceUpdate({ added: [] });
+          await advance(100);
+
+          const queries = server.sendQueryBroadcast.mock.calls.length;
+
+          internals.handleQuery(winningProbeFor(service), endpoint);
+          await advance(500);
+          // No query followed the lost tiebreak, and the prober reads no response until its next one, so the claim renames nothing.
+          expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(queries);
+          internals.handleResponse(conflictFor(service), endpoint);
+          expect(service.getFQDN()).toBe("Leaving._http._tcp.local.");
+          expect(service.serviceState).toBe(ServiceState.PROBING);
+        } ],
+      ];
+
+      it.each(placesWithNothingToWithdraw)("by end() while the service is %s sends nothing", async (_, place) => {
+        const { internals, server } = makeChainResponder();
+        const { service } = await makeAnnouncedChainService(internals, "Leaving");
+        const traffic = recordTraffic(server);
+
+        await place(internals, server, service);
+
+        const ended = track(service.end());
+
+        await advance(10000);
+        expect(ended.state).toBe("resolved");
+        expect(traffic).toEqual([]);
+        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+        expect(internals.servicesWithRecordsOut.size).toBe(0);
+      });
+
+      it.each(placesWithNothingToWithdraw)("by shutdown() while the service is %s only shuts the server down", async (_, place) => {
+        const { internals, server } = makeChainResponder();
+        const { service } = await makeAnnouncedChainService(internals, "Leaving");
+        const traffic = recordTraffic(server);
+
+        await place(internals, server, service);
+
+        const shutdown = track(internals.shutdown());
+
+        await advance(10000);
+        expect(shutdown.state).toBe("resolved");
+        expect(traffic).toEqual(["server shut down"]);
+      });
+
+      it("by end() in the call where another host claims the name of the announcing service sends no goodbye", async () => {
+        const { internals, server } = makeChainResponder();
+        const traffic = recordTraffic(server);
+        const { service } = makeChainService(internals, "Leaving");
+
+        void service.advertise();
+        await advance(800);
+        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+
+        internals.handleResponse(conflictFor(service), endpoint);
+
+        const ended = track(service.end());
+
+        await advance(10000);
+        expect(ended.state).toBe("resolved");
+        expect(traffic).toEqual(["announcement Leaving"]);
+        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+      });
+
+      it("by end() whose goodbye is being sent when another host claims the name has a shutdown() wait for it", async () => {
+        const { internals, server } = makeChainResponder();
+        const { service } = await makeAnnouncedChainService(internals, "Leaving");
+        let releaseGoodbye = (): void => undefined;
+
+        recordTraffic(server);
+        server.send.mockImplementationOnce(() => new Promise(resolve => {
+          releaseGoodbye = () => resolve({ interface: "en0", status: "fulfilled" });
+        }));
+
+        const ended = track(service.end());
+
+        await advance(0);
+        expect(server.send).toHaveBeenCalledTimes(1);
+        internals.handleResponse(conflictFor(service), endpoint);
+
+        void internals.shutdown();
+        await advance(10);
+        expect(server.shutdown).not.toHaveBeenCalled();
+
+        releaseGoodbye();
+        await drainJobs();
+        expect(ended.state).toBe("resolved");
+        expect(server.shutdown).toHaveBeenCalledTimes(1);
+      });
+
+      describe("by end() in the call where a rename while being probed again fits no name", () => {
+        /* A service being probed again whose name no number fits: the domain of four 59-octet labels leaves the instance label room for "a" and none for " (2)".
+         * In the claim another host answers the probe, and the failed rename leaves the service UNANNOUNCED under the name that host holds, while its prober is
+         * still the current one until the rejection is handled. So a row makes the claim and its end() in one call.
+         */
+        async function probingUnderFullName(): Promise<ReturnType<typeof makeChainResponder> & ReturnType<typeof makeChainService>
+        & { claim: () => void; traffic: string[] }> {
+          const { internals, server } = makeChainResponder();
+          const { callbacks, service } = makeChainService(internals, "a", { domain: Array(4).fill("d".repeat(59)).join(".") });
+
+          void service.advertise();
+          await advance(4000);
+
+          const traffic = recordTraffic(server);
+
+          service.handleNetworkInterfaceUpdate({ added: [] });
+          await advance(100);
+          expect(service.serviceState).toBe(ServiceState.PROBING);
+
+          const claim = (): void => {
+            internals.handleResponse(conflictFor(service), endpoint);
+            expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+            expect(internals.currentProber?.getService()).toBe(service);
+          };
+
+          return { callbacks, claim, internals, server, service, traffic };
+        }
+
+        it("sends nothing, and the republish calls back after its retry", async () => {
+          const { callbacks, claim, internals, service, traffic } = await probingUnderFullName();
+
+          claim();
+
+          const ended = track(service.end());
+
+          await advance(10);
+          expect(ended.state).toBe("resolved");
+          expect(callbacks[1]).not.toHaveBeenCalled();
+
+          await advance(10000);
+          expect(callbacks.map(callback => callback.mock.calls)).toEqual([ [[]], [[]] ]);
+          expect(traffic).toEqual([]);
+          expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+          expect(internals.servicesWithRecordsOut.size).toBe(0);
+        });
+
+        it("lets go of the prober at once, and a later advertise() probes", async () => {
+          const { claim, internals, server, service } = await probingUnderFullName();
+
+          claim();
+
+          const ended = track(service.end());
+
+          expect(internals.currentProber).toBeUndefined();
+          await advance(10);
+          expect(ended.state).toBe("resolved");
+
+          server.sendQueryBroadcast.mockClear();
+
+          const advertised = track(service.advertise());
+
+          await advance(1000);
+          expect(advertised.state).toBe("resolved");
+          expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(3);
+          expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+        });
+      });
+
+      describe("of a service whose name another service of this Responder announces while it waits to be probed again", () => {
+        /* A service waiting for its turn answers no probe, so the successor finds the name free, and it announces 1500 ms in, after the probe ahead of its own. The
+         * service probed after the successor holds the queue until 2250 ms, and the first one waits behind it.
+         */
+        async function succession(): Promise<{ internals: ChainResponder; server: ChainServer; service: CiaoService; successor: CiaoService; traffic: string[] }> {
+          const { internals, server } = makeChainResponder();
+          const { service } = await makeAnnouncedChainService(internals, "Leaving");
+          const successor = makeChainService(internals, "Leaving").service;
+          const traffic = recordTraffic(server);
+
+          for (const queued of [ makeChainService(internals, "Before").service, successor, makeChainService(internals, "Between").service ]) {
+            void queued.advertise();
+          }
+          await advance(0);
+          service.handleNetworkInterfaceUpdate({ added: [] });
+
+          return { internals, server, service, successor, traffic };
+        }
+
+        it("by end() sends nothing, and the name is withdrawn once, with the service that announced it", async () => {
+          const { internals, service, successor, traffic } = await succession();
+
+          await advance(1600);
+          expect([ service.serviceState, successor.serviceState ]).toEqual([ ServiceState.UNANNOUNCED, ServiceState.ANNOUNCING ]);
+
+          const ended = track(service.end());
+
+          await advance(10000);
+          expect(ended.state).toBe("resolved");
+          expect(traffic).not.toContain("goodbye Leaving");
+          expect(successor.serviceState).toBe(ServiceState.ANNOUNCED);
+
+          void internals.shutdown();
+          await advance(10);
+          expect(traffic.filter(entry => entry === "goodbye Leaving")).toHaveLength(1);
+        });
+
+        it("by end() just before that announcement has a shutdown() wait for the goodbye being sent", async () => {
+          const { internals, server, service, successor, traffic } = await succession();
+          let releaseGoodbye = (): void => undefined;
+
+          await advance(1499);
+          server.send.mockImplementationOnce(() => new Promise(resolve => {
+            releaseGoodbye = () => resolve({ interface: "en0", status: "fulfilled" });
+          }));
+
+          const ended = track(service.end());
+
+          await advance(10);
+          expect(successor.serviceState).toBe(ServiceState.ANNOUNCING);
+          expect(ended.state).toBe("pending");
+
+          void internals.shutdown();
+          await advance(10);
+          expect(traffic).toContain("goodbye Leaving");
+          expect(server.shutdown).not.toHaveBeenCalled();
+
+          releaseGoodbye();
+          await drainJobs();
+          expect(ended.state).toBe("resolved");
+          expect(server.shutdown).toHaveBeenCalledTimes(1);
+        });
+      });
+
+      it.each<[string, (service: CiaoService, internals: ChainResponder) => Promise<void>, string[]]>([
+        [ "end()", service => service.end(), [] ],
+        [ "shutdown()", (_, internals) => internals.shutdown(), ["server shut down"] ],
+      ])("by %s from a listener of the name change announces nothing", async (_, withdraw, expected) => {
+        const { internals, server } = makeChainResponder();
+        const traffic = recordTraffic(server);
+        const { service } = makeChainService(internals, "Kitchen");
+        const withdrawals: Settlement[] = [];
+
+        service.on(ServiceEvent.NAME_CHANGED, () => withdrawals.push(track(withdraw(service, internals))));
+
+        const advertised = track(service.advertise());
+
+        // Another host holds the name, so the service is renamed and probed again, and the event follows once that probe succeeds.
+        await advance(100);
+        internals.handleResponse(conflictFor(service), endpoint);
+        await advance(10000);
+        expect(withdrawals.map(withdrawal => withdrawal.state)).toEqual(["resolved"]);
+        expect(advertised.state).toBe("resolved");
+        expect(traffic).toEqual(expected);
+        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+      });
+
+      describe("of a service that shares its hostname and addresses with another (#20)", () => {
+        async function announcedPair(): Promise<{ first: CiaoService; internals: ChainResponder; second: CiaoService; traffic: string[] }> {
+          const { internals, server } = makeChainResponder();
+          const [ first, second ] = [ "First", "Second" ].map(name => makeChainService(internals, name, { hostname: "shared" }, addressed).service);
+
+          void first.advertise();
+          void second.advertise();
+          await advance(6000);
+          expect([ first.serviceState, second.serviceState ]).toEqual([ ServiceState.ANNOUNCED, ServiceState.ANNOUNCED ]);
+
+          return { first, internals, second, traffic: recordTraffic(server) };
+        }
+
+        it("keeps the addresses while the other is being probed again", async () => {
+          const { first, second, traffic } = await announcedPair();
+
+          second.handleNetworkInterfaceUpdate({ added: [] });
+          await advance(300);
+          expect(second.serviceState).toBe(ServiceState.PROBING);
+
+          void first.end();
+          await advance(10);
+          expect(traffic).toEqual(["goodbye First"]);
+        });
+
+        it.each([ "announced", "being probed again" ])("withdraws the addresses once, with the last goodbye, on a shutdown with the other %s", async state => {
+          const { internals, second, traffic } = await announcedPair();
+
+          if (state === "being probed again") {
+            second.handleNetworkInterfaceUpdate({ added: [] });
+            await advance(300);
+            expect(second.serviceState).toBe(ServiceState.PROBING);
+          }
+
+          void internals.shutdown();
+          await advance(10);
+          expect(traffic).toEqual([ "goodbye First", "goodbye Second with addresses", "server shut down" ]);
+        });
+      });
+
+      /* Between the call that ends a probe or an announcement and the last handler waiting on it lie several promise jobs, each a place an end() can land. A
+       * row places its end() a set number of jobs after that call, by the timer that ends the probe or by wrapping the announcer's own settling.
+       */
+      const jobCounts = [ 0, 1, 2, 3, 4, 5, 6, 7, 8 ];
+
+      it.each(jobCounts)("by end() %d promise jobs after the last probe query settles, with a goodbye exactly when an announcement had started", async jobs => {
+        const { internals, server } = makeChainResponder();
+        const traffic = recordTraffic(server);
+        const { service } = makeChainService(internals, "Leaving");
+        const advertised = track(service.advertise());
+        let ended = undefined as Settlement | undefined;
+        let announcing = false;
+
+        await advance(749);
+        expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(3);
+
+        jest.advanceTimersByTime(1);
+        await afterJobs(jobs, () => {
+          announcing = announceSpy.mock.calls.length > 0;
+          ended = track(service.end());
+        });
+
+        await advance(10000);
+        expect(ended?.state).toBe("resolved");
+        expect(advertised.state).toBe("resolved");
+        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+        expect(traffic).toEqual(announcing ? ["goodbye Leaving"] : []);
+      });
+
+      it.each([ "resolves", "fails" ].flatMap(outcome => jobCounts.map((jobs): [number, string] => [ jobs, outcome ])))(
+        "by end() %d promise jobs after the last announcement %s settles with one goodbye", async (jobs, outcome) => {
+          const { internals, server } = makeChainResponder();
+          const traffic = recordTraffic(server);
+          const { service } = makeChainService(internals, "Leaving");
+          let ended = undefined as Settlement | undefined;
+
+          void service.advertise();
+          await advance(3000);
+          expect(traffic).toEqual([ "announcement Leaving", "announcement Leaving" ]);
+
+          settleThen(service.currentAnnouncer!, outcome === "resolves" ? "promiseResolve" : "promiseReject", () => void afterJobs(jobs, () => {
+            ended = track(service.end());
+          }));
+          traffic.length = 0;
+
+          if (outcome === "fails") {
+            server.send.mockImplementationOnce(async () => failedSend);
+          }
+
+          await advance(20000);
+          expect(ended?.state).toBe("resolved");
+          expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+          expect(traffic).toEqual([ ...(outcome === "resolves" ? ["announcement Leaving"] : []), "goodbye Leaving" ]);
+        });
+
+      // An end() nobody awaits is followed by an advertise() in the same tick, or a few promise jobs later, and the service is wanted again.
+      describe("followed by advertise() leaves the service announced, with one goodbye between", () => {
+        const returned = [ "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ];
+
+        it.each([ 0, 1, 2, 3 ])("%d promise jobs after an end() while announcing", async jobs => {
+          const { internals, server } = makeChainResponder();
+          const traffic = recordTraffic(server);
+          const { service } = makeChainService(internals, "Returning");
+          let advertised = undefined as Settlement | undefined;
+
+          void service.advertise();
+          await advance(800);
+          traffic.length = 0;
+
+          const ended = track(service.end());
+
+          await afterJobs(jobs, () => {
+            advertised = track(service.advertise());
+          });
+          await advance(10000);
+
+          expect([ ended.state, advertised?.state ]).toEqual([ "resolved", "resolved" ]);
+          expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+          expect(traffic).toEqual(returned);
+        });
+
+        it("while the goodbye is being sent", async () => {
+          const { internals, server } = makeChainResponder();
+          const { service } = await makeAnnouncedChainService(internals, "Returning");
+          const traffic = recordTraffic(server);
+          let releaseGoodbye = (): void => undefined;
+
+          server.send.mockImplementationOnce(() => new Promise(resolve => {
+            releaseGoodbye = () => resolve({ interface: "en0", status: "fulfilled" });
+          }));
+
+          const ended = track(service.end());
+
+          await advance(0);
+          expect(server.send).toHaveBeenCalledTimes(1);
+
+          const advertised = track(service.advertise());
+
+          await drainJobs();
+          expect([ ended.state, advertised.state ]).toEqual([ "pending", "pending" ]);
+
+          releaseGoodbye();
+          await advance(10000);
+          expect([ ended.state, advertised.state ]).toEqual([ "resolved", "resolved" ]);
+          expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+          // The held goodbye went to the held send, so what is recorded is all that followed it.
+          expect(traffic).toEqual(returned.slice(1));
+        });
+      });
+
+      /* The end of whatever holds an announced service: the probe a network change starts, its last announcement and the packet correcting a ttl. The action
+       * runs in the very call that ends it, ahead of every handler waiting on it.
+       */
+      it.each<[string, (internals: ChainResponder, service: CiaoService, act: () => void) => Promise<void>]>([
+        [ "its repeated probe", async (_, service, act) => {
+          service.handleNetworkInterfaceUpdate({ added: [] });
+          await advance(749);
+          jest.advanceTimersByTime(1);
+          act();
+        } ],
+        [ "its last announcement", async (_, service, act) => {
+          service.handleNetworkInterfaceUpdate({ added: [] });
+          await advance(3000);
+          settleThen(service.currentAnnouncer!, "promiseResolve", act);
+        } ],
+        [ "the packet correcting a ttl", async (internals, service, act) => {
+          internals.handleResponse(lowTTLFor(service), endpoint);
+          settleThen(service.currentAnnouncer!, "promiseResolve", act);
+        } ],
+      ])("by end() up to 3 promise jobs after the end of %s, with advertise() up to 3 after that, leaves the service announced", async (_, reachEnd) => {
+        const outcomes: unknown[] = [];
+        const expected: unknown[] = [];
+
+        for (const endJobs of [ 0, 1, 2, 3 ]) {
+          for (const advertiseJobs of [ 0, 1, 2, 3 ]) {
+            const { internals, server } = makeChainResponder();
+            const { service } = await makeAnnouncedChainService(internals, "Returning");
+            const traffic = recordTraffic(server);
+            const calls: Settlement[] = [];
+
+            await reachEnd(internals, service, () => void afterJobs(endJobs, () => {
+              calls.push(track(service.end()));
+              void afterJobs(advertiseJobs, () => calls.push(track(service.advertise())));
+            }));
+            await advance(10000);
+
+            outcomes.push({
+              advertiseJobs, endJobs, calls: calls.map(call => call.state), state: service.serviceState, withdrawn: traffic.slice(traffic.indexOf("goodbye Returning")),
+            });
+            expected.push({
+              advertiseJobs, endJobs, calls: [ "resolved", "resolved" ], state: ServiceState.ANNOUNCED,
+              withdrawn: [ "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ],
+            });
+          }
+        }
+
+        expect(outcomes).toEqual(expected);
+      });
+
+      it("by end() while the packet correcting a ttl is being sent sends one goodbye, and the service stays withdrawn", async () => {
+        const { internals, server } = makeChainResponder();
+        const { service } = await makeAnnouncedChainService(internals, "Leaving");
+        const traffic = recordTraffic(server);
+
+        internals.handleResponse(lowTTLFor(service), endpoint);
+        await advance(0);
+        expect(traffic).toEqual(["announcement Leaving"]);
+        traffic.length = 0;
+
+        internals.handleResponse(lowTTLFor(service), endpoint);
+        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+
+        const ended = track(service.end());
+
+        await advance(10000);
+        expect(ended.state).toBe("resolved");
+        expect(traffic).toEqual(["goodbye Leaving"]);
+        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+      });
+
+      it.each([ 0, 1, 2, 3 ])("by end() during the ttl packet, with advertise() %d promise jobs after it, leaves the service announced", async jobs => {
+        const { internals, server } = makeChainResponder();
+        const { service } = await makeAnnouncedChainService(internals, "Returning");
+        const traffic = recordTraffic(server);
+        let advertised = undefined as Settlement | undefined;
+
+        internals.handleResponse(lowTTLFor(service), endpoint);
+        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+
+        const ended = track(service.end());
+
+        await afterJobs(jobs, () => {
+          advertised = track(service.advertise());
+        });
+        await advance(10000);
+
+        expect([ ended.state, advertised?.state ]).toEqual([ "resolved", "resolved" ]);
+        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+        expect(traffic).toEqual([ "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ]);
+      });
+    });
+
+    describe("in the job where an announcement fails", () => {
+      // Read before a row's spy replaces it.
+      const realAnnounce = Announcer.prototype.announce;
+
+      // The service's first announcement fails, and the action runs in the same call that rejects it, ahead of every handler waiting on it.
+      async function whenAnnouncementFails(act: (internals: ChainResponder, service: CiaoService) => void): Promise<{ service: CiaoService; traffic: string[] }> {
+        const { internals, server } = makeChainResponder();
+        const traffic = recordTraffic(server);
+        const { service } = makeChainService(internals, "Failing");
+
+        void service.advertise();
+        await advance(749);
+        server.send.mockImplementationOnce(async () => failedSend);
+        announceSpy.mockImplementationOnce(function(this: Announcer) {
+          const announcement = realAnnounce.call(this);
+
+          settleThen(this, "promiseReject", () => act(internals, service));
+          return announcement;
+        });
+        await advance(1);
+
+        return { service, traffic };
+      }
+
+      it("advertise() resolves, and the service is announced", async () => {
+        let advertised = undefined as Settlement | undefined;
+        const { service, traffic } = await whenAnnouncementFails((_, failing) => {
+          advertised = track(failing.advertise());
+        });
+
+        await advance(10000);
+        expect(advertised?.state).toBe("resolved");
+        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+        expect(traffic).toEqual([ "announcement Failing", "announcement Failing", "announcement Failing" ]);
+      });
+
+      it("a republish calls back without an error, and the service is announced", async () => {
+        const callback = jest.fn();
+        let republished = undefined as Settlement | undefined;
+        const { service, traffic } = await whenAnnouncementFails((internals, failing) => {
+          republished = track(internals.republishService(failing, callback));
+        });
+
+        await advance(10000);
+        expect(republished?.state).toBe("resolved");
+        expect(callback.mock.calls).toEqual([[]]);
+        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+        expect(traffic).toEqual([ "announcement Failing", "announcement Failing", "announcement Failing" ]);
+      });
+    });
+
+    it("the republish delayed after a conflict leaves alone an advertisement made meanwhile", async () => {
+      const { internals } = makeChainResponder();
+      const { service } = await makeAnnouncedChainService(internals, "Conflicted");
+      const cancelSpy = jest.spyOn(Announcer.prototype, "cancel");
+      const callback = jest.fn();
+      const republished = track(internals.republishService(service, callback, true));
+      const advertised = track(service.advertise());
+
+      // The advertisement probes for 750 ms and is announcing by the time the republish falls due at one second.
+      await advance(900);
+      expect(advertised.state).toBe("resolved");
+      expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+
+      const announcer = service.currentAnnouncer;
+
+      await advance(200);
+      expect(republished.state).toBe("resolved");
+      expect(callback.mock.calls).toEqual([[]]);
+      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(service.currentAnnouncer).toBe(announcer);
     });
 
     it("a second shutdown() changes nothing: it leaves a newer Responder with the same options registered, and shuts the server down once", async () => {
@@ -1090,6 +2113,7 @@ describe(Responder, () => {
       it("after a conflict, with its delay pending when shutdown() lands, calls back with no error and probes nothing", async () => {
         const { internals, server } = makeChainResponder();
         const { service } = await makeAnnouncedChainService(internals, "Conflicted");
+        const traffic = recordTraffic(server);
         const callback = jest.fn();
         const probesBefore = server.sendQueryBroadcast.mock.calls.length;
 
@@ -1101,6 +2125,11 @@ describe(Responder, () => {
         await drainJobs();
 
         expect(callback.mock.calls).toEqual([[]]);
+
+        // The republish is called without the conflict that leads to it, which would leave nothing to withdraw, so the records are still out and the
+        // shutdown says goodbye for them.
+        await advance(0);
+        expect(traffic).toEqual([ "goodbye Conflicted", "server shut down" ]);
         expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(probesBefore);
         expect(jest.getTimerCount()).toBe(0);
       });
@@ -1173,7 +2202,7 @@ describe(Responder, () => {
     it("an announce retry whose service a later advertise() is announcing meanwhile leaves that announcement alone and probes nothing", async () => {
       const { internals, server } = makeChainResponder();
       const cancelSpy = jest.spyOn(Announcer.prototype, "cancel");
-      const retrySpy = jest.spyOn(internals, "retryAdvertisement");
+      const retrySpy = jest.spyOn(internals, "advertiseAfter");
       const { callbacks, service } = makeChainService(internals, "Reannounced");
 
       // The first announcement goes out on one bound interface and fails there, at 750 ms once probing has finished, so its retry falls due at 2750 ms.

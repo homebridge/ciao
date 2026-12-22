@@ -1,4 +1,4 @@
-import { CiaoService } from "./CiaoService";
+import { CiaoService, InternalServiceEvent, PublishCallback, ServiceOptions, ServiceState, UnpublishCallback } from "./CiaoService";
 import { DNSPacket, PacketType, QClass, QType, RType } from "./coder/DNSPacket";
 import { Question } from "./coder/Question";
 import { ResourceRecord } from "./coder/ResourceRecord";
@@ -15,35 +15,68 @@ import { InterfaceNotFoundError } from "./util/errors";
 type SentResponse = [ packet: DNSPacket, destination: EndpointInfo | string ];
 
 interface QueryResponder {
+  announcedServices: Map<string, CiaoService>;
+  delayedMulticastResponses: { getPacket(): DNSPacket }[];
+  servicePointer: Map<string, string[]>;
+  answerQuestion(...parameters: unknown[]): unknown[];
   handleQuery(packet: DNSPacket, endpoint: EndpointInfo): void;
+  republishService(service: CiaoService, callback: PublishCallback): Promise<void>;
+  unpublishService(service: CiaoService, callback: UnpublishCallback): Promise<void>;
 }
 
 const multicastQuerier: EndpointInfo = { address: "192.0.2.9", interface: "en0", port: MDNSServer.MDNS_PORT };
 const legacyQuerier: EndpointInfo = { address: "192.0.2.9", interface: "en0", port: 49152 };
 
-function makeQueryResponder(): { responder: QueryResponder; sent: SentResponse[]; service: CiaoService } {
-  const en0: NetworkInterface = { name: "en0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.5" };
+/* The interface en0 is handed back so a row can change its addresses, and announce adds a further service as an announcement does: its records are built, it is
+ * wired to the Responder through the internal events Responder.createService binds, and the pointers name it. The server binds no interface to announce or
+ * say goodbye on, so what is sent is the Responder's answers alone.
+ */
+function makeQueryResponder(options: Partial<ServiceOptions> = {}, addresses: Partial<NetworkInterface> = {}):
+{ announce: (options: ServiceOptions) => CiaoService; en0: NetworkInterface; responder: QueryResponder; sent: SentResponse[]; service: CiaoService } {
+  const en0: NetworkInterface = { name: "en0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.5", ...addresses };
   const manager = { getInterfaceMap: () => new Map([[ en0.name, en0 ]]) } as unknown as NetworkManager;
-  const service = new CiaoService(manager, { name: "Kitchen", port: 4711, txt: { a: "1" }, type: "hap" });
   const sent: SentResponse[] = [];
-  const responder = Object.create(Responder.prototype) as Responder;
-
-  service.rebuildServiceRecords();
+  const responder = Object.create(Responder.prototype) as QueryResponder;
 
   Object.assign(responder, {
-    announcedServices: new Map([[ service.getLowerCasedFQDN(), service ]]),
+    announcedServices: new Map(),
     currentProber: undefined,
     delayedMulticastResponses: [],
+    departures: 0,
     ignoreUnicastResponseFlag: undefined,
-    server: { sendResponse: (packet: DNSPacket, destination: EndpointInfo | string) => sent.push([ packet, destination ]) },
-    servicePointer: new Map([
-      [ Responder.SERVICE_TYPE_ENUMERATION_NAME, [service.getLowerCasedTypePTR()] ],
-      [ service.getLowerCasedTypePTR(), [service.getLowerCasedFQDN()] ],
-    ]),
+    promiseChain: Promise.resolve(),
+    server: {
+      getBoundInterfaceNames: () => [],
+      sendQueryBroadcast: async () => [],
+      sendResponse: (packet: DNSPacket, destination: EndpointInfo | string) => sent.push([ packet, destination ]),
+    },
+    servicePointer: new Map(),
+    servicesWithRecordsOut: new Map(),
+    shutdownController: new AbortController(),
     truncatedQueries: new Map(),
   });
 
-  return { responder: responder as unknown as QueryResponder, sent, service };
+  const announce = (serviceOptions: ServiceOptions): CiaoService => {
+    const service = new CiaoService(manager, serviceOptions);
+    const point = (pointer: string, name: string): void => {
+      responder.servicePointer.set(pointer, [ ...(responder.servicePointer.get(pointer) ?? []), name ]);
+    };
+
+    service.on(InternalServiceEvent.UNPUBLISH, (callback: UnpublishCallback) => responder.unpublishService(service, callback));
+    service.on(InternalServiceEvent.REPUBLISH, (callback: PublishCallback) => responder.republishService(service, callback));
+    service.rebuildServiceRecords();
+    service.serviceState = ServiceState.ANNOUNCED;
+    responder.announcedServices.set(service.getLowerCasedFQDN(), service);
+
+    point(Responder.SERVICE_TYPE_ENUMERATION_NAME, service.getLowerCasedTypePTR());
+    for (const pointer of [ service.getLowerCasedTypePTR(), ...(service.getLowerCasedSubtypePTRs() ?? []) ]) {
+      point(pointer, service.getLowerCasedFQDN());
+    }
+
+    return service;
+  };
+
+  return { announce, en0, responder, sent, service: announce({ name: "Kitchen", port: 4711, txt: { a: "1" }, type: "hap", ...options }) };
 }
 
 function query(questions: Question[], knownAnswers: ResourceRecord[] = [], truncated = false): DNSPacket {
@@ -177,6 +210,15 @@ describe("Responder.handleQuery", () => {
     expect(records.every(record => record.ttl === 10 && !record.flushFlag)).toBe(true);
   });
 
+  it("answers an A question on the bare label of a hostname, without its domain", () => {
+    const { responder, sent } = makeQueryResponder();
+
+    responder.handleQuery(query([new Question("Kitchen", QType.A)]), multicastQuerier);
+
+    expect(sent).toHaveLength(1);
+    expect([...sent[0][0].answers.values()].map(record => [ record.type, record.name ])).toEqual([[ RType.A, "Kitchen.local." ]]);
+  });
+
   it("answers no question of another class than IN or ANY", () => {
     const { responder, sent, service } = makeQueryResponder();
 
@@ -185,6 +227,220 @@ describe("Responder.handleQuery", () => {
     jest.advanceTimersByTime(200);
 
     expect(sent).toHaveLength(0);
+  });
+
+  /* An answer waiting out its delay was gathered when the question arrived. By the time it is sent the services may have changed, and a response only holds
+   * records we still answer for (RFC 6762 6.).
+   */
+  describe("a delayed answer whose service changes while it waits", () => {
+    // The browse question for Kitchen's type, whose answer carries every record of the service.
+    const browse = (service: CiaoService): DNSPacket => query([new Question(service.getTypePTR(), QType.PTR)]);
+
+    it.each<[string, (service: CiaoService) => void]>([
+      [ "end()", service => void service.end() ],
+      [ "a network change, which has it probed again", service => service.handleNetworkInterfaceUpdate({ added: [] }) ],
+    ])("is not sent after %s", (_, withdraw) => {
+      const { responder, sent, service } = makeQueryResponder();
+
+      responder.handleQuery(browse(service), multicastQuerier);
+      withdraw(service);
+      jest.advanceTimersByTime(200);
+
+      expect(sent).toHaveLength(0);
+    });
+
+    // Kitchen's records were built once, so one more build of Pantry's leaves the services that answer with as many builds between them as before.
+    it("is not sent after end() when another service's updateTxt() follows it", () => {
+      const { announce, responder, sent, service } = makeQueryResponder();
+      const pantry = announce({ name: "Pantry", port: 4712, type: "http" });
+
+      responder.handleQuery(browse(service), multicastQuerier);
+      void service.end();
+      pantry.updateTxt({ a: "2" }, true);
+      jest.advanceTimersByTime(200);
+
+      expect(sent).toHaveLength(0);
+    });
+
+    it("keeps what another service still answers with after end() of the first", () => {
+      const { announce, responder, sent, service } = makeQueryResponder();
+      const pantry = announce({ name: "Pantry", port: 4712, type: "hap" });
+
+      responder.handleQuery(browse(service), multicastQuerier);
+      void service.end();
+      jest.advanceTimersByTime(200);
+
+      expect(sent).toHaveLength(1);
+
+      const names = [ ...sent[0][0].answers.values(), ...sent[0][0].additionals.values() ].map(record => record.name);
+
+      expect([...sent[0][0].answers.keys()]).toEqual([pantry.ptrRecord().asString()]);
+      expect(new Set(names)).toEqual(new Set([ service.getTypePTR(), pantry.getFQDN(), pantry.getHostname() ]));
+    });
+
+    it.each([ true, false ])("leaves out the TXT record an updateTxt() replaced (silent: %s), and keeps the others", silent => {
+      const { responder, sent, service } = makeQueryResponder();
+
+      responder.handleQuery(browse(service), multicastQuerier);
+      service.updateTxt({ a: "2" }, silent);
+      jest.advanceTimersByTime(20);
+
+      expect(sent).toHaveLength(1);
+      expect(typesOf(sent[0][0].answers)).toEqual([RType.PTR]);
+      expect(typesOf(sent[0][0].additionals)).toEqual([ RType.SRV, RType.A, RType.NSEC, RType.NSEC ]);
+    });
+
+    it("is not sent when the TXT record an updateTxt() replaced was its only answer", () => {
+      const { responder, sent, service } = makeQueryResponder();
+
+      // The second question, for a name nobody here owns, is what has the answer to the first delayed.
+      responder.handleQuery(query([ new Question(service.getFQDN(), QType.TXT), new Question("Pantry._hap._tcp.local.", QType.TXT) ]), multicastQuerier);
+      service.updateTxt({ a: "2" }, true);
+      jest.advanceTimersByTime(200);
+
+      expect(sent).toHaveLength(0);
+    });
+
+    it("keeps the current TXT record when a question asked after an updateTxt() joins an answer queued before it", () => {
+      const { responder, sent, service } = makeQueryResponder();
+
+      // The browse answer is queued with the TXT record as it was. The answer to the later TXT question carries the record as it is and joins that packet, which
+      // then holds the whole of the current set beside the stale record.
+      responder.handleQuery(browse(service), multicastQuerier);
+      service.updateTxt({ a: "2" }, true);
+      responder.handleQuery(query([ new Question(service.getFQDN(), QType.TXT), new Question("Pantry._hap._tcp.local.", QType.TXT) ]), multicastQuerier);
+      jest.advanceTimersByTime(200);
+
+      const txtRecords = sent.flatMap(([packet]) => [ ...packet.answers.values(), ...packet.additionals.values() ]).filter(record => record.type === RType.TXT);
+
+      expect(txtRecords.map(record => record.dataAsString())).toEqual([service.txtRecord().dataAsString()]);
+    });
+
+    it("leaves out the address the interface no longer carries, and the NSEC listing its type", () => {
+      const { en0, responder, sent, service } = makeQueryResponder({}, { ipv6: "fe80::1" });
+
+      responder.handleQuery(browse(service), multicastQuerier);
+      // A change that comes in during an announcement rebuilds the records of a service that goes on answering.
+      en0.ipv4 = undefined;
+      service.rebuildServiceRecords();
+      jest.advanceTimersByTime(200);
+
+      expect(sent).toHaveLength(1);
+      expect(typesOf(sent[0][0].answers)).toEqual([RType.PTR]);
+      expect([...sent[0][0].additionals.values()].map(record => [ record.type, record.name ])).toEqual([
+        [ RType.TXT, service.getFQDN() ], [ RType.SRV, service.getFQDN() ], [ RType.AAAA, service.getHostname() ], [ RType.NSEC, service.getFQDN() ],
+      ]);
+    });
+
+    // The AAAA records of a hostname are a unique set, which a response carries whole or not at all (RFC 6762 10.2).
+    it("leaves out every AAAA record of a hostname one of whose IPv6 addresses changed, and keeps the records of every other type and name", () => {
+      const { announce, en0, responder, sent, service } = makeQueryResponder({}, { ipv6: "fe80::5", uniqueLocalIpv6: "fd00::5" });
+      const pantry = announce({ name: "Pantry", port: 4712, type: "hap" });
+
+      responder.handleQuery(browse(service), multicastQuerier);
+      // Only Kitchen's records are built again, so Pantry goes on answering with the addresses it had.
+      en0.uniqueLocalIpv6 = "fd00::6";
+      service.rebuildServiceRecords();
+      jest.advanceTimersByTime(200);
+
+      expect(sent).toHaveLength(1);
+
+      const records = [ ...sent[0][0].answers.values(), ...sent[0][0].additionals.values() ];
+      const typesHeldFor = (name: string): RType[] => records.filter(record => record.name === name).map(record => record.type);
+
+      expect(typesHeldFor(service.getHostname())).toEqual([ RType.A, RType.NSEC ]);
+      expect(typesHeldFor(service.getFQDN())).toEqual([ RType.TXT, RType.SRV, RType.NSEC ]);
+      expect(typesHeldFor(service.getTypePTR())).toEqual([ RType.PTR, RType.PTR ]);
+      expect(typesHeldFor(pantry.getHostname())).toEqual([ RType.A, RType.AAAA, RType.AAAA, RType.NSEC ]);
+      expect(typesHeldFor(pantry.getFQDN())).toEqual([ RType.TXT, RType.SRV, RType.NSEC ]);
+    });
+  });
+
+  describe("a delayed answer whose records are all current", () => {
+    // Every address family an interface can carry, and a subtype, so the answers between them hold a record of every type the Responder answers with.
+    const addresses: Partial<NetworkInterface> = {
+      globallyRoutableIpv6: "2001:db8::5", ipv4: "192.0.2.5", ipv6: "fe80::5", uniqueLocalIpv6: "fd00::5",
+    };
+    const everyQuestion = (service: CiaoService): Question[] => [
+      new Question("_SERVICES._dns-sd._udp.local.", QType.PTR),
+      new Question(service.getTypePTR(), QType.PTR),
+      new Question(service.getLowerCasedSubtypePTRs()![0], QType.PTR),
+      ...[ QType.SRV, QType.TXT, QType.NSEC ].map(type => new Question(service.getFQDN(), type)),
+      ...[ QType.A, QType.AAAA, QType.NSEC ].map(type => new Question(service.getHostname(), type)),
+    ];
+
+    // Queues the answer to the questions, then runs the change, and hands back the bytes queued and the bytes sent.
+    function queuedAndSent(responder: QueryResponder, sent: SentResponse[], questions: Question[], interfaceName: string, change: () => void): [ Buffer, Buffer ] {
+      responder.handleQuery(query(questions), { ...multicastQuerier, interface: interfaceName });
+      expect(responder.delayedMulticastResponses).toHaveLength(1);
+
+      const queued = responder.delayedMulticastResponses[0].getPacket().encode();
+
+      change();
+      jest.advanceTimersByTime(20);
+      expect(sent.map(([ , destination ]) => destination)).toEqual([interfaceName]);
+
+      return [ queued, sent[0][0].encode() ];
+    }
+
+    it.each([ "en0", "en0/6" ])("is sent byte for byte on %s after another service's updateTxt()", interfaceName => {
+      for (const questionsFor of [ everyQuestion, (kitchen: CiaoService) => [new Question(kitchen.getTypePTR(), QType.PTR)] ]) {
+        const { announce, responder, sent, service } = makeQueryResponder({ subtypes: ["primary"] }, addresses);
+        const other = announce({ hostname: "other", name: "Pantry", port: 4712, type: "http" });
+        const [ queued, bytes ] = queuedAndSent(responder, sent, questionsFor(service), interfaceName, () => other.updateTxt({ a: "2" }, true));
+
+        expect(bytes).toEqual(queued);
+        // The packet held a record of every type, or the row would show less than it says.
+        expect(new Set([ ...typesOf(sent[0][0].answers), ...typesOf(sent[0][0].additionals) ]))
+          .toEqual(new Set([ RType.PTR, RType.SRV, RType.TXT, RType.A, RType.AAAA, RType.NSEC ]));
+      }
+    });
+
+    it("is sent without asking a single question when nothing changed since it was queued", () => {
+      const { announce, responder, sent, service } = makeQueryResponder({ subtypes: ["primary"] }, addresses);
+      const answerQuestion = jest.spyOn(responder, "answerQuestion");
+
+      announce({ hostname: "other", name: "Pantry", port: 4712, type: "http" });
+
+      const [ queued, bytes ] = queuedAndSent(responder, sent, everyQuestion(service), "en0", () => answerQuestion.mockClear());
+
+      expect(bytes).toEqual(queued);
+      expect(answerQuestion).not.toHaveBeenCalled();
+    });
+
+    it("is checked after another service's updateTxt(), each name and type in it asked for once, and keeps every record", () => {
+      const { announce, responder, sent, service } = makeQueryResponder({ subtypes: ["primary"] }, addresses);
+      const other = announce({ hostname: "other", name: "Pantry", port: 4712, type: "http" });
+      const answerQuestion = jest.spyOn(responder, "answerQuestion");
+      const [ queued, bytes ] = queuedAndSent(responder, sent, everyQuestion(service), "en0", () => {
+        other.updateTxt({ a: "2" }, true);
+        answerQuestion.mockClear();
+      });
+      const records = [ ...sent[0][0].answers.values(), ...sent[0][0].additionals.values() ];
+      const asked = answerQuestion.mock.calls.map(([question]) => (question as Question).asString());
+
+      expect(bytes).toEqual(queued);
+      expect(asked.length).toBeGreaterThan(0);
+      // The three IPv6 addresses are asked for with one question between them.
+      expect(asked.sort()).toEqual([...new Set(records.map(record => new Question(record.name, record.type as number as QType).asString()))].sort());
+    });
+
+    it("is checked when it was merged with an answer queued on the other side of a change", () => {
+      const { responder, sent, service } = makeQueryResponder();
+
+      responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR)]), multicastQuerier);
+      service.updateTxt({ a: "2" }, true);
+      jest.advanceTimersByTime(10);
+      responder.handleQuery(query([new Question(Responder.SERVICE_TYPE_ENUMERATION_NAME, QType.PTR)]), multicastQuerier);
+      expect(responder.delayedMulticastResponses).toHaveLength(1);
+
+      jest.advanceTimersByTime(20);
+      expect(sent).toHaveLength(1);
+      expect([...sent[0][0].answers.values()].map(record => record.name).sort()).toEqual([ "_hap._tcp.local.", "_services._dns-sd._udp.local." ]);
+      // The merged answer went through the check: the TXT record of the first one was replaced after it was queued.
+      expect(typesOf(sent[0][0].additionals)).not.toContain(RType.TXT);
+      expect(typesOf(sent[0][0].additionals)).toContain(RType.SRV);
+    });
   });
 
   describe("a query sent in several packets (RFC 6762 7.2)", () => {
@@ -249,12 +505,11 @@ describe("Responder.handleQuery", () => {
         optionsString: "truncated-query-shutdown",
         refCount: 1,
         server: { sendResponse: (packet: DNSPacket, destination: EndpointInfo | string) => sent.push([ packet, destination ]), shutdown },
-        shutdownController: new AbortController(),
       });
 
       responder.handleQuery(query([new Question(service.getFQDN(), QType.SRV)], [], true), multicastQuerier);
       // No service is announced, so the shutdown sends no goodbye and only closes the server.
-      (responder as unknown as { announcedServices: Map<string, CiaoService> }).announcedServices.clear();
+      responder.announcedServices.clear();
       await (responder as unknown as Responder).shutdown();
 
       expect(shutdown).toHaveBeenCalledTimes(1);

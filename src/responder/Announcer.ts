@@ -10,6 +10,7 @@ import {
   TimedSendResult,
   withSendTimeout,
 } from "../MDNSServer";
+import { toError } from "../util/errors";
 import Timeout = NodeJS.Timeout;
 
 const debug = createDebug("ciao:Announcer");
@@ -173,7 +174,7 @@ export class Announcer {
       sending = Announcer.sendResponseAddingAddressRecords(this.server, this.service, records, this.goodbye, this.keepAddressRecords);
     } catch (error) {
       debug(`[${this.service.getFQDN()}] Failed to build the ${this.goodbye? "goodbye": "announcement"}: ${error instanceof Error? error.message: String(error)}`);
-      this.promiseReject!(error instanceof Error? error: new Error(String(error)));
+      this.promiseReject!(toError(error));
       return;
     }
 
@@ -199,8 +200,11 @@ export class Announcer {
         return;
       }
 
+      // A service that left ANNOUNCING without cancelling its announcer has moved on all the same, so the announcement settles as a cancelled one does. Every
+      // way out of a send settles the promise, as an end() or a shutdown() may be waiting on it.
       if (this.service.serviceState !== ServiceState.ANNOUNCING) {
         debug("[%s] Service is no longer in announcing state. Stopping. (Received %s)", this.service.getFQDN(), this.service.serviceState);
+        this.promiseReject!(Announcer.CANCEL_REASON);
         return;
       }
 
@@ -296,7 +300,7 @@ export class Announcer {
         sendPromise = Promise.resolve<TimedSendResult>({
           status: "rejected",
           interface: name,
-          reason: error instanceof Error ? error : new Error(String(error)),
+          reason: toError(error),
         });
       }
 

@@ -1,5 +1,5 @@
 import { Announcer } from "./Announcer";
-import { CiaoService } from "../CiaoService";
+import { CiaoService, ServiceState } from "../CiaoService";
 import { DNSPacket, RType } from "../coder/DNSPacket";
 import { AAAARecord } from "../coder/records/AAAARecord";
 import { NSECRecord } from "../coder/records/NSECRecord";
@@ -149,6 +149,40 @@ describe(Announcer, () => {
       expect(() => jest.advanceTimersByTime(0)).not.toThrow();
       await expect(outcome).resolves.toMatch(/Couldn't construct a dns response packet/);
       expect(server.send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("an announcement whose service leaves ANNOUNCING while its packet is being sent", () => {
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("rejects with the cancel reason once the packet is sent, so whoever waits on it settles", async () => {
+      jest.useFakeTimers();
+
+      const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
+      const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, type: "hap" });
+      const outcomes: unknown[] = [];
+      let releaseSend = (): void => undefined;
+      const server = {
+        getBoundInterfaceNames: () => ["eth0"],
+        send: jest.fn(() => new Promise(resolve => {
+          releaseSend = () => resolve({ status: "fulfilled", interface: "eth0" });
+        })),
+      };
+
+      service.serviceState = ServiceState.ANNOUNCING;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      new Announcer(server as any, service, { repetitions: 1 }).announce().then(() => outcomes.push("resolved"), reason => outcomes.push(reason));
+
+      await jest.advanceTimersByTimeAsync(0);
+      expect(server.send).toHaveBeenCalledTimes(1);
+
+      service.serviceState = ServiceState.UNANNOUNCED;
+      releaseSend();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(outcomes).toEqual([Announcer.CANCEL_REASON]);
     });
   });
 

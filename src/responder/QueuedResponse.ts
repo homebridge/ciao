@@ -4,6 +4,16 @@ import { QueryResponse } from "./QueryResponse";
 import Timeout = NodeJS.Timeout;
 
 /**
+ * What the Responder answers questions from, read at one moment: how often a service has stopped answering, and how often the records of the services that
+ * answer were built, added up. Equal readings mean that no record changed between them. While no service has left, a service that joins or rebuilds its
+ * records can only raise the sum, and a service that leaves raises the first count, so no change of one can hide behind a change of the other.
+ */
+export interface AnswerState {
+  departures: number;
+  generations: number;
+}
+
+/**
  * Represents a delay response packet which is going to be sent over multicast.
  */
 export class QueuedResponse {
@@ -12,6 +22,7 @@ export class QueuedResponse {
 
   private readonly packet: DNSPacket;
   private readonly interfaceName: InterfaceName;
+  private answerState: AnswerState;
 
   private timeOfCreation = Date.now(); // epoch time millis
   estimatedTimeToBeSent = 0; // epoch time millis
@@ -20,13 +31,29 @@ export class QueuedResponse {
 
   delayed?: boolean; // indicates that this object is invalid, got delayed (combined with another object)
 
-  constructor(packet: DNSPacket, interfaceName: InterfaceName) {
+  /**
+   * @param packet - The response to send.
+   * @param interfaceName - The interface to send it on.
+   * @param answerState - What the Responder answered from when it built the packet.
+   */
+  constructor(packet: DNSPacket, interfaceName: InterfaceName, answerState: AnswerState) {
     this.packet = packet;
     this.interfaceName = interfaceName;
+    this.answerState = answerState;
   }
 
   public getPacket(): DNSPacket {
     return this.packet;
+  }
+
+  /**
+   * Whether every record in the packet is one the Responder still answers with, told from what it answers from now. A false says only that a record may have
+   * changed, and the records then have to be compared.
+   *
+   * @param current - What the Responder answers from now.
+   */
+  public isCurrent(current: AnswerState): boolean {
+    return this.answerState.departures === current.departures && this.answerState.generations === current.generations;
   }
 
   /**
@@ -82,6 +109,11 @@ export class QueuedResponse {
 
     next.packet.combineWith(this.packet);
     next.timeOfCreation = Math.min(this.timeOfCreation, next.timeOfCreation);
+    // The combined packet is only as current as the older of the two, whose reading is the lower one.
+    next.answerState = {
+      departures: Math.min(this.answerState.departures, next.answerState.departures),
+      generations: Math.min(this.answerState.generations, next.answerState.generations),
+    };
 
     if (this.timer) {
       clearTimeout(this.timer);
@@ -110,6 +142,7 @@ export class QueuedResponse {
       return false; // packets can't be combined
     }
 
+    // The response was built just now, so the reading this packet carries is the older one and stands for both.
     this.packet.combineWith(response.asPacket());
     return true;
   }

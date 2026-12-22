@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/ban-ts-comment */
-import { NetworkManager, NetworkInterface, InterfaceName } from "./NetworkManager";
+import { NetworkManager, NetworkManagerEvent, NetworkInterface, NetworkUpdate, InterfaceName } from "./NetworkManager";
 import childProcess, { ExecException } from "child_process";
 import os from "os";
 
@@ -174,9 +174,7 @@ describe(NetworkManager, () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (manager as any).currentInterfaces = new Map<InterfaceName, NetworkInterface>();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (manager as any).currentTimer = setTimeout(() => { /* no-op */ }, 1_000_000);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (manager as any).currentTimer.unref();
+      (manager as any).closed = false;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (manager as any).scheduleNextJob = () => { /* no-op */ };
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -379,6 +377,65 @@ describe(NetworkManager, () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       expect((manager as any).currentInterfaces.has("eth0")).toBe(true);
       expect(manager.isLoopbackNetaddressV4("192.168.1.0")).toBe(false);
+    });
+  });
+
+  describe("the first read of the interfaces", () => {
+    const eth0: NetworkInterface = { name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1", ipv4Netaddress: "192.0.2.0" };
+    let manager: NetworkManager | undefined;
+    let readInterfaces: jest.SpyInstance;
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      readInterfaces = jest.spyOn(NetworkManager.prototype as any, "getCurrentNetworkInterfaces");
+    });
+
+    afterEach(() => {
+      manager?.shutdown();
+      manager = undefined;
+      jest.useRealTimers();
+      jest.restoreAllMocks();
+    });
+
+    it("that fails leaves the manager initialized without interfaces, warns once, and the next check reports what it finds as added", async () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => { /* swallow */ });
+      const updates: NetworkUpdate[] = [];
+
+      readInterfaces.mockRejectedValueOnce(new Error("uv_interface_addresses returned Unknown system error 13"))
+        .mockRejectedValueOnce(new Error("uv_interface_addresses returned Unknown system error 13"))
+        .mockResolvedValue(new Map([[ eth0.name, eth0 ]]));
+
+      manager = new NetworkManager();
+      manager.on(NetworkManagerEvent.NETWORK_UPDATE, update => updates.push(update));
+      await manager.waitForInit();
+      expect(manager.getInterfaceMap().size).toBe(0);
+
+      // The first check fails as the first read did, and goes to debug.
+      await jest.advanceTimersByTimeAsync(15000);
+      expect(updates).toEqual([]);
+
+      await jest.advanceTimersByTimeAsync(15000);
+      expect(updates).toEqual([{ added: [eth0], changes: undefined, removed: undefined }]);
+      expect(manager.getInterface("eth0")).toBe(eth0);
+      expect(warn.mock.calls).toEqual([[expect.stringContaining("Reading the network interfaces failed")]]);
+      expect(warn.mock.calls[0][0]).toContain("Unknown system error 13");
+    });
+
+    it("leaves no timer when shutdown() came before it finished", async () => {
+      let finishRead = (): void => undefined;
+
+      readInterfaces.mockImplementation(() => new Promise(resolve => {
+        finishRead = () => resolve(new Map([[ eth0.name, eth0 ]]));
+      }));
+
+      manager = new NetworkManager();
+      manager.shutdown();
+      finishRead();
+      await manager.waitForInit();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(jest.getTimerCount()).toBe(0);
     });
   });
 

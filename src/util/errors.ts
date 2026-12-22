@@ -36,3 +36,11 @@ export function errorMessage(error: unknown): string {
 export function errorStack(error: unknown): string {
   return error instanceof Error? error.stack ?? error.message: String(error);
 }
+
+/**
+ * A caught value as an Error, for a callback, a rejection or a result that carries one: an Error as it is, and anything else as an Error with its text for a
+ * message.
+ */
+export function toError(error: unknown): Error {
+  return error instanceof Error? error: new Error(String(error));
+}

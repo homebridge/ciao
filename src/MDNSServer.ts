@@ -24,7 +24,7 @@ import {
   NetworkUpdate,
 } from "./NetworkManager";
 import { getNetAddress } from "./util/domain-formatter";
-import { errorMessage, errorStack, InterfaceNotFoundError } from "./util/errors";
+import { errorMessage, errorStack, InterfaceNotFoundError, toError } from "./util/errors";
 
 const debug = createDebug("ciao:MDNSServer");
 
@@ -428,29 +428,9 @@ export class MDNSServer {
 
       const isIPv6 = name.endsWith("/6");
 
-      const promise = new Promise<SendResult>(resolve => {
-        socket.send(message, MDNSServer.MDNS_PORT, isIPv6 ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4, error => {
-          if (error) {
-            if (!MDNSServer.isSilencedSocketError(error)) {
-              resolve({
-                status: "rejected",
-                interface: name,
-                reason: error,
-              });
-              return;
-            }
-          } else {
-            this.maintainSentPacketsInterface(name, message);
-          }
+      const send = this.sendOnSocket(socket, name, message, MDNSServer.MDNS_PORT, isIPv6 ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4);
 
-          resolve({
-            status: "fulfilled",
-            interface: name,
-          });
-        });
-      });
-
-      promises.push(withSendTimeout(promise, name));
+      promises.push(withSendTimeout(send, name));
     }
 
     return Promise.all(promises);
@@ -491,26 +471,41 @@ export class MDNSServer {
       throw new InterfaceNotFoundError(`Could not find socket for given network interface '${name}'`);
     }
 
-    return new Promise<SendResult>(resolve => {
-      socket!.send(message, port, address, error => {
-        if (error) {
-          if (!MDNSServer.isSilencedSocketError(error)) {
-            resolve({
-              status: "rejected",
-              interface: name,
-              reason: error,
-            });
+    return this.sendOnSocket(socket, name, message, port, address);
+  }
+
+  /**
+   * Sends one message on one socket and settles with the outcome. The returned promise never rejects: the socket reports a failed send to its callback but
+   * throws for a destination it refuses, port zero among them, and for a socket that is closed, and both arrive here as a rejected result carrying the reason.
+   * Whoever waits on a send therefore reads one answer and needs no rejection handler of its own.
+   *
+   * @param socket - The socket to send on.
+   * @param name - The name the socket is held under, reported with the result.
+   * @param message - The encoded packet.
+   * @param port - The destination port.
+   * @param address - The destination address.
+   */
+  private sendOnSocket(socket: Socket, name: InterfaceName, message: Buffer, port: number, address: string): Promise<SendResult> {
+    return new Promise(resolve => {
+      const reject = (reason: Error): void => resolve({ status: "rejected", interface: name, reason: reason });
+
+      try {
+        socket.send(message, port, address, error => {
+          if (error && !MDNSServer.isSilencedSocketError(error)) {
+            reject(error);
             return;
           }
-        } else {
-          this.maintainSentPacketsInterface(name, message);
-        }
 
-        resolve({
-          status: "fulfilled",
-          interface: name,
+          // Only a packet that went out can loop back to us, so a silenced error records none.
+          if (!error) {
+            this.maintainSentPacketsInterface(name, message);
+          }
+
+          resolve({ status: "fulfilled", interface: name });
         });
-      });
+      } catch (error) {
+        reject(toError(error));
+      }
     });
   }
 
@@ -695,7 +690,12 @@ export class MDNSServer {
           return;
         }
 
-        socket.setRecvBufferSize(800*1024); // setting max recv buffer size to 800KiB (Pi will max out at 352KiB)
+        // A host can refuse a receive buffer this large. The buffer only keeps a burst of packets from being dropped, so the socket goes on with the size it has.
+        try {
+          socket.setRecvBufferSize(800*1024); // setting max recv buffer size to 800KiB (Pi will max out at 352KiB)
+        } catch (error) {
+          debug("Failed to set the receive buffer size of the %s socket on %s: %s", family, networkInterface.name, errorMessage(error));
+        }
 
         const multicastAddress = isIPv6 ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4;
 
@@ -743,6 +743,12 @@ export class MDNSServer {
 
   private handleMessage(name: InterfaceName, buffer: Buffer, rinfo: AddressInfo, family: IPFamily): void {
     if (!this.bound) {
+      return;
+    }
+
+    // Source port zero is how a UDP sender says it has no port to reply to (RFC 768), so no answer can reach it. Where packets can go is decided here, so such
+    // a datagram ends here, before it costs a decode, and the handler is only ever given an endpoint it can answer.
+    if (rinfo.port === 0) {
       return;
     }
 

@@ -6,6 +6,7 @@ import { Question } from "../coder/Question";
 import { ResourceRecord } from "../coder/ResourceRecord";
 import { EndpointInfo, MDNSServer, SendResultFailedRatio, SendResultFormatError, TimedSendResult } from "../MDNSServer";
 import { Responder } from "../Responder";
+import { toError } from "../util/errors";
 import * as tiebreaking from "../util/tiebreaking";
 import { rrComparator, TiebreakingResult } from "../util/tiebreaking";
 import Timeout = NodeJS.Timeout;
@@ -191,7 +192,7 @@ export class Prober {
       // does not need the same failure twice (homebridge/ciao#72)
       debug(`Failed to build probe queries for '${this.service.getFQDN()}': ${error instanceof Error? error.message: String(error)}`);
       this.endProbing(false);
-      this.promiseReject!(error instanceof Error? error: new Error(String(error)));
+      this.promiseReject!(toError(error));
       return;
     }
 
@@ -295,7 +296,7 @@ export class Prober {
        * pending and the queue waiting on it. The service stays UNANNOUNCED, as the Responder holds a service whose probe rejected.
        */
       debug("Failed to rename '%s' after a conflict: %s", this.service.getFQDN(), error instanceof Error? error.message: String(error));
-      this.promiseReject!(error instanceof Error? error: new Error(String(error)));
+      this.promiseReject!(toError(error));
       return;
     }
 

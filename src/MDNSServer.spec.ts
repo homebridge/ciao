@@ -374,6 +374,19 @@ describe(MDNSServer, () => {
       expect(socket.addMembership).not.toHaveBeenCalled();
       expect(Array.from(server.getBoundInterfaceNames())).toStrictEqual([]);
     });
+
+    it("registers a socket whose receive buffer size the host refuses", async () => {
+      const { server, socket, bound, finishBind } = pendingBind(eth0);
+      socket.setRecvBufferSize.mockImplementation(() => {
+        throw new Error("Could not get or set buffer size: setsockopt ENOBUFS");
+      });
+      finishBind();
+      await bound;
+
+      expect(socket.close).not.toHaveBeenCalled();
+      expect(socket.addMembership).toHaveBeenCalledWith(MDNSServer.MULTICAST_IPV4, "192.168.1.100");
+      expect(Array.from(server.getBoundInterfaceNames())).toStrictEqual(["eth0"]);
+    });
   });
 
   describe("sendQueryBroadcast aggregation", () => {
@@ -433,6 +446,113 @@ describe(MDNSServer, () => {
       expect(SendResultFailedRatio(results)).toBe(1);
 
       packetsSpy.mockRestore();
+    });
+  });
+
+  // These rows send through real sockets on the loopback address, as what is contained is Node's own refusal to send.
+  describe("a send on a socket always answers with a result", () => {
+    const packet = DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new AAAARecord("host.local.", "2001:db8::1")] });
+    let sockets: dgram.Socket[] = [];
+
+    async function boundSocket(): Promise<dgram.Socket> {
+      const socket = dgram.createSocket("udp4");
+
+      sockets.push(socket);
+      await new Promise<void>(resolve => socket.bind(0, "127.0.0.1", resolve));
+      return socket;
+    }
+
+    function serverHolding(socket: dgram.Socket): MDNSServer {
+      const server = makeBareServer();
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (server as any).sockets.set("lo0", socket);
+      return server;
+    }
+
+    afterEach(async () => {
+      await Promise.all(sockets.map(socket => new Promise<void>(resolve => {
+        try {
+          socket.close(resolve);
+        } catch (error) {
+          // The row closed this socket itself.
+          resolve();
+        }
+      })));
+      sockets = [];
+    });
+
+    it("send() to port 0 is rejected with Node's reason, while a send to a listening port is fulfilled and arrives", async () => {
+      const receiver = await boundSocket();
+      const server = serverHolding(await boundSocket());
+      const received = new Promise<Buffer>(resolve => receiver.once("message", resolve));
+
+      await expect(server.send(packet, { address: "127.0.0.1", interface: "lo0", port: 0 })).resolves.toEqual({
+        interface: "lo0",
+        reason: expect.objectContaining({ message: expect.stringContaining("Port should be > 0 and < 65536") }),
+        status: "rejected",
+      });
+      // Nothing went out, so there is nothing of ours to recognize when it loops back.
+      expect(sentPacketsMap(server).size).toBe(0);
+
+      await expect(server.send(packet, { address: "127.0.0.1", interface: "lo0", port: receiver.address().port }))
+        .resolves.toEqual({ interface: "lo0", status: "fulfilled" });
+      await expect(received).resolves.toEqual(packet.encode());
+      expect(sentPacketsMap(server).get("lo0")!.size).toBe(1);
+
+      server.shutdown();
+    });
+
+    it("a broadcast over a closed socket is rejected for that socket", async () => {
+      const socket = await boundSocket();
+      const server = serverHolding(socket);
+
+      await new Promise<void>(resolve => socket.close(resolve));
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await expect((server as any).sendOnAllNetworksForService(packet, { advertisesOnInterface: () => true })).resolves.toEqual([{
+        interface: "lo0",
+        reason: expect.objectContaining({ message: expect.stringContaining("Not running") }),
+        status: "rejected",
+      }]);
+    });
+  });
+
+  describe("a send whose socket reports that the host cannot be reached", () => {
+    // The host is out of reach while a network change waits to be noticed, and the next send works again, so the error is silenced and the send reads as done.
+    it("is fulfilled, and records no packet to be recognized when it loops back, as none went out", async () => {
+      const server = makeBareServer();
+      const packet = DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new AAAARecord("host.local.", "2001:db8::1")] });
+      const send = jest.fn((_message: Buffer, _port: number, _address: string, done: (error: Error) => void) => done(new Error("send EHOSTUNREACH 224.0.0.251:5353")));
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (server as any).sockets.set("eth0", { send });
+
+      await expect(server.send(packet, "eth0")).resolves.toEqual({ interface: "eth0", status: "fulfilled" });
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(sentPacketsMap(server).size).toBe(0);
+    });
+  });
+
+  describe("a datagram from source port 0", () => {
+    it("reaches no handler, while the same bytes from a port that can be answered do", () => {
+      const server = makeBareServer();
+      const handler = { handleQuery: jest.fn(), handleResponse: jest.fn() };
+      const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("_hap._tcp.local.", QType.PTR)] }).encode();
+      /* eslint-disable @typescript-eslint/no-explicit-any */
+      (server as any).handler = handler;
+      (server as any).networkManager = {
+        getInterface: () => ({ name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1", ip4Netmask: "255.255.255.0" }),
+        isLoopbackNetaddressV4: () => false,
+      };
+      const receiveFrom = (port: number) => (server as any).handleMessage("eth0", query, { address: "192.0.2.9", family: "IPv4", port, size: query.length }, "IPv4");
+      /* eslint-enable @typescript-eslint/no-explicit-any */
+
+      receiveFrom(0);
+      expect(handler.handleQuery).not.toHaveBeenCalled();
+
+      receiveFrom(49152);
+      expect(handler.handleQuery).toHaveBeenCalledTimes(1);
     });
   });
 

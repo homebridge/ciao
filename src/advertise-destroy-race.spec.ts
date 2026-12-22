@@ -13,6 +13,8 @@ interface FakeResponderInternal {
   shutdownController: AbortController;
   servicePointer: Map<string, string[]>;
   announcedServices: Map<string, CiaoService>;
+  departures: number;
+  servicesWithRecordsOut: Map<CiaoService, unknown>;
   getAnnouncedServices: () => IterableIterator<CiaoService>;
   probe?: (service: CiaoService) => Promise<void>;
 }
@@ -35,6 +37,8 @@ function makeFakeResponder() {
   responder.shutdownController = new AbortController();
   responder.servicePointer = new Map();
   responder.announcedServices = new Map();
+  responder.departures = 0;
+  responder.servicesWithRecordsOut = new Map();
   responder.getAnnouncedServices = () => responder.announcedServices.values();
 
   return { responder, server };
@@ -187,6 +191,7 @@ describe("immediate advertise()/destroy() lifecycle race", () => {
   it("lets a destroyed service be destroyed again, while end() on it is still refused", async () => {
     const service = makeService();
 
+    service.on(InternalServiceEvent.UNPUBLISH, callback => callback());
     await service.destroy();
 
     await expect(service.destroy()).resolves.toBeUndefined();

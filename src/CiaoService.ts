@@ -356,6 +356,10 @@ export class CiaoService extends EventEmitter {
    */
   currentAnnouncer?: Announcer;
   private serviceRecords?: ServiceRecords;
+  /**
+   * Counts how often {@link serviceRecords} was built, so equal readings mean the records are the same ones.
+   */
+  private recordsGeneration = 0;
 
   private destroyed = false;
   private destroyPromise?: Promise<void>;
@@ -506,17 +510,18 @@ export class CiaoService extends EventEmitter {
    * This method will remove the advertisement for the service on all connected network interfaces.
    * If the service is still in the Probing state, probing will simply be cancelled. An advertisement still waiting for its turn to probe,
    * or for a retry, is dropped, and its {@link advertise} promise resolves without announcing.
+   * A goodbye is sent when records of the service are out on the network under the name it carries, even while the service is being probed or advertised again.
+   * No goodbye is sent for a name the service has lost to another holder, or has changed since its records went out. A call made while the goodbye is being
+   * sent waits for that one.
    *
-   * @returns Promise will resolve once the last goodbye packet was sent out, or failed to send, and at once for a service that is not announced
+   * @returns Promise will resolve once the last goodbye packet was sent out, or failed to send, and at once when there is no goodbye to send
    */
   public end(): Promise<void> {
     assert(!this.destroyed, "Cannot end destroyed service!");
     this.advertisementIntent = false;
 
-    if (this.serviceState === ServiceState.UNANNOUNCED) {
-      return Promise.resolve();
-    }
-
+    // The Responder is asked in every state, as it alone knows whether records of the service are out: a service waiting to be advertised again is
+    // UNANNOUNCED, and other hosts still hold the records of its last announcement.
     return new Promise((resolve, reject) => {
       this.emit(InternalServiceEvent.UNPUBLISH, error => error? reject(error): resolve());
     });
@@ -553,7 +558,7 @@ export class CiaoService extends EventEmitter {
   }
 
   /**
-   * Internal lifecycle query used by {@link Responder} to avoid directly reading private state.
+   * Whether {@link destroy} freed the service, or is freeing it. A service whose destroy() failed is usable again and reads as not destroyed.
    * @private
    */
   public isDestroyed(): boolean {
@@ -566,6 +571,15 @@ export class CiaoService extends EventEmitter {
    */
   public hasAdvertisementIntent(): boolean {
     return this.advertisementIntent;
+  }
+
+  /**
+   * How often the records of the service were built, which {@link Responder} compares to tell whether an answer it holds back may have gone stale. It only
+   * ever grows, and it stands above zero for a service whose records exist.
+   * @private
+   */
+  public getRecordsGeneration(): number {
+    return this.recordsGeneration;
   }
 
   /**
@@ -778,7 +792,10 @@ export class CiaoService extends EventEmitter {
           // if the announcer hasn't sent the last announcement, the above call of rebuildServiceRecords will
           // result in updated records on the next announcement. Otherwise, we still need to announce the updated records
           this.currentAnnouncer!.awaitAnnouncement().then(() => {
-            this.handleNetworkInterfaceUpdate(networkUpdate);
+            // A destroy() can land in the promise jobs between the end of the announcement and this one, and it leaves no records to update.
+            if (!this.destroyed) {
+              this.handleNetworkInterfaceUpdate(networkUpdate);
+            }
           }, reason => this.handleAnnouncementWaitFailure(reason));
         }
       }
@@ -1048,6 +1065,7 @@ export class CiaoService extends EventEmitter {
       aaaaULA: aaaaUniqueLocalRecordMap,
       reverseAddressPTRs: reverseAddressMap,
     };
+    this.recordsGeneration++;
   }
 
   /**

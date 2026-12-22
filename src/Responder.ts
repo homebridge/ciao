@@ -32,9 +32,9 @@ import { InterfaceName, NetworkManagerEvent, NetworkUpdate } from "./NetworkMana
 import { Announcer } from "./responder/Announcer";
 import { Prober } from "./responder/Prober";
 import { QueryResponse, RecordAddMethod } from "./responder/QueryResponse";
-import { QueuedResponse } from "./responder/QueuedResponse";
+import { AnswerState, QueuedResponse } from "./responder/QueuedResponse";
 import { TruncatedQuery, TruncatedQueryEvent, TruncatedQueryResult } from "./responder/TruncatedQuery";
-import { ERR_INTERFACE_NOT_FOUND, errorMessage } from "./util/errors";
+import { ERR_INTERFACE_NOT_FOUND, errorMessage, errorStack, toError } from "./util/errors";
 import { sortedInsert } from "./util/sorted-array";
 import Timeout = NodeJS.Timeout;
 import { SERVICE_TYPE_ENUMERATION_NAME } from "./dns-sd";
@@ -102,6 +102,17 @@ export class Responder implements PacketHandler {
    */
   private readonly announcedServices: Map<string, CiaoService> = new Map();
   /**
+   * The services whose records may be in other hosts' caches, each with the lowercased instance name those records went out under. This is the one answer to
+   * whether a service owes a goodbye (RFC 6762 10.1), and the service state cannot give it: a re-probe, a cancelled announcement and a failed one each leave a
+   * service UNANNOUNCED while every host that heard its records still holds them.
+   *
+   * A service enters when its announcement starts and leaves when its goodbye has settled. It leaves without one when a goodbye would name records that are
+   * not ours, or not its own, to withdraw: another host has claimed its name (see {@link handleResponse}), another service of this Responder has announced it
+   * (see {@link announce}), or the service carries another name than its records do. The services stand in the order they were first announced in, which is the
+   * order {@link shutdown} takes them in.
+   */
+  private readonly servicesWithRecordsOut: Map<CiaoService, string> = new Map();
+  /**
    * map representing all our shared PTR records.
    * Typically, we hold stuff like '_services._dns-sd._udp.local' (RFC 6763 9.), '_hap._tcp.local'.
    * Also, pointers for every subtype like '_printer._sub._http._tcp.local' are inserted here.
@@ -120,6 +131,10 @@ export class Responder implements PacketHandler {
 
   private readonly truncatedQueries: Map<string, TruncatedQuery> = new Map(); // indexed by <ip>:<port>:<interface>
   private readonly delayedMulticastResponses: QueuedResponse[] = [];
+  /**
+   * Counts how often a service stopped answering questions. {@link clearService} moves it on, as the one place a service leaves the announced services.
+   */
+  private departures = 0;
 
   private currentProber?: Prober;
 
@@ -152,7 +167,12 @@ export class Responder implements PacketHandler {
     setMaxListeners(0, this.shutdownController.signal);
 
     this.server = new MDNSServer(this, options);
-    this.promiseChain = this.start();
+
+    // The chain starts fulfilled whatever the bind did, as every later link does. A server that is not bound refuses each send, so an advertisement then fails
+    // its probe, is retried and warns as any other failing one does.
+    this.promiseChain = this.start().catch(error => {
+      console.warn(`CIAO: Binding the mDNS sockets failed, so no service is advertised: ${errorMessage(error)}`);
+    });
 
     this.server.getNetworkManager().on(NetworkManagerEvent.NETWORK_UPDATE, this.handleNetworkUpdate.bind(this));
 
@@ -162,9 +182,24 @@ export class Responder implements PacketHandler {
     }
   }
 
-  private handlePeriodicBroadcasts() {
+  /* One run of the periodic announcement. It runs from a timer, where an escaping throw is an uncaught exception that ends the host process, and it arms the
+   * timer of the next run, so a run that fails is logged to debug and the next one is armed as after any other. Only a shutdown ends the runs.
+   */
+  private handlePeriodicBroadcasts(): void {
     this.broadcastInterval = undefined;
 
+    try {
+      this.broadcastAnnouncedServices();
+    } catch (error) {
+      debug("Sending the periodic announcement failed: %s", errorStack(error));
+    }
+
+    if (!this.shutdownController.signal.aborted) {
+      this.broadcastInterval = setTimeout(this.handlePeriodicBroadcasts.bind(this), Math.random() * 3000 + 27000).unref();
+    }
+  }
+
+  private broadcastAnnouncedServices(): void {
     debug("Sending periodic announcement on " + Array.from(this.server.getNetworkManager().getInterfaceMap().keys()).join(", "));
 
     const boundInterfaceNames = Array.from(this.server.getBoundInterfaceNames());
@@ -178,18 +213,10 @@ export class Responder implements PacketHandler {
 
       for (const question of questions) {
         if (boundInterfaceNames.includes(networkInterface.name)) {
-          responses.push(...this.answerQuestion(question, {
-            port: 5353,
-            address: networkInterface.ipv4Netaddress!,
-            interface: networkInterface.name,
-          }));
+          responses.push(...this.answerQuestion(question, networkInterface.name));
         }
         if (boundInterfaceNames.includes(networkInterface.name + "/6")) {
-          responses.push(...this.answerQuestion(question, {
-            port: 5353,
-            address: networkInterface.ipv6!,
-            interface: networkInterface.name + "/6",
-          }));
+          responses.push(...this.answerQuestion(question, networkInterface.name + "/6"));
         }
       }
 
@@ -207,8 +234,6 @@ export class Responder implements PacketHandler {
         this.server.sendResponse(response.asPacket(), socketName);
       }
     }
-
-    this.broadcastInterval = setTimeout(this.handlePeriodicBroadcasts.bind(this), Math.random() * 3000 + 27000).unref();
   }
 
   /**
@@ -220,9 +245,17 @@ export class Responder implements PacketHandler {
   public createService(options: ServiceOptions): CiaoService {
     const service = new CiaoService(this.server.getNetworkManager(), options);
 
-    service.on(InternalServiceEvent.PUBLISH, this.advertiseService.bind(this, service));
-    service.on(InternalServiceEvent.UNPUBLISH, this.unpublishService.bind(this, service));
-    service.on(InternalServiceEvent.REPUBLISH, this.republishService.bind(this, service));
+    /* An emitter drops what a listener returns, so a rejection of one of these handlers would go unhandled, which ends the host process, and would leave the
+     * caller waiting on its callback. The rejection is therefore handed to that callback. The handler runs in the emit itself, and what it throws there reaches
+     * the emitter's caller, whose promise rejects with it.
+     */
+    const settling = (handler: (service: CiaoService, callback: PublishCallback) => Promise<void>) => (callback: PublishCallback): void => {
+      handler.call(this, service, callback).catch(error => callback(toError(error)));
+    };
+
+    service.on(InternalServiceEvent.PUBLISH, settling(this.advertiseService));
+    service.on(InternalServiceEvent.UNPUBLISH, settling(this.unpublishService));
+    service.on(InternalServiceEvent.REPUBLISH, settling(this.republishService));
     service.on(InternalServiceEvent.RECORD_UPDATE, this.handleServiceRecordUpdate.bind(this, service));
 
     return service;
@@ -261,8 +294,7 @@ export class Responder implements PacketHandler {
     this.shutdownController.abort();
 
     if (this.currentProber) {
-      // Services which are in Probing step aren't included in announcedServices Map
-      // thus we need to cancel them as well
+      // A service probed for the first time has no records out, so the withdrawals below pass it over and its prober is cancelled here.
       this.currentProber.cancel();
     }
 
@@ -285,8 +317,9 @@ export class Responder implements PacketHandler {
 
     debug("Shutting down Responder...");
 
+    // Every service with records out is withdrawn, one caught re-probing or waiting to among them, and one whose goodbye is already being sent joins it.
     const promises: Promise<void>[] = [];
-    for (const service of this.announcedServices.values()) {
+    for (const service of this.servicesWithRecordsOut.keys()) {
       promises.push(this.unpublishService(service));
     }
 
@@ -337,11 +370,6 @@ export class Responder implements PacketHandler {
     });
   }
 
-  /**
-   * Retries an advertisement whose probing or announcing failed, after a delay. The retry stops once the service has left UNANNOUNCED, because a later
-   * advertisement covers it by then, and re-entering advertiseService would cancel that advertisement's announcer, so the callback it carries is called
-   * instead.
-   */
   private static noteFailedAttempt(service: CiaoService, step: "probing" | "announcing", reason: unknown): void {
     const attempts = (Responder.failedAttempts.get(service) ?? 0) + 1;
 
@@ -353,8 +381,13 @@ export class Responder implements PacketHandler {
     }
   }
 
-  private retryAdvertisement(service: CiaoService, callback: PublishCallback): Promise<void> {
-    return this.delay(2000).then(() => {
+  /**
+   * Advertises a service after a delay, for the retry of a failed attempt and for the republish that follows a conflict. It stops once the service has left
+   * UNANNOUNCED, because a later advertisement covers it by then, and re-entering advertiseService would cancel that advertisement's announcer, so the
+   * callback it carries is called instead.
+   */
+  private advertiseAfter(service: CiaoService, milliseconds: number, callback: PublishCallback): Promise<void> {
+    return this.delay(milliseconds).then(() => {
       if (service.serviceState !== ServiceState.UNANNOUNCED) {
         callback();
         return;
@@ -379,14 +412,19 @@ export class Responder implements PacketHandler {
         /* Cancelling an announcement leaves the service UNANNOUNCED, and the advertisement starts over. Cancelling the single packet that corrects a ttl
          * (see handleResponse) leaves it ANNOUNCED instead, and advertising it again is refused as for any announced service. That refusal is thrown, and
          * here nothing above would catch it, so it is handed to the caller, whose advertise() rejects with it.
+         *
+         * An announcement can fail in the very turn it is cancelled, and the cancel then rejects with that failure. The service is UNANNOUNCED all the same,
+         * and the failure belongs to the advertisement that started the announcement, which retries it, so this one starts over either way.
          */
-        return service.currentAnnouncer!.cancel().then(() => {
+        const startOver = (): Promise<void> | undefined => {
           try {
             return this.advertiseService(service, callback);
           } catch (error) {
-            callback(error instanceof Error? error: new Error(String(error)));
+            callback(toError(error));
           }
-        });
+        };
+
+        return service.currentAnnouncer!.cancel().then(startOver, startOver);
       }
     }
 
@@ -425,8 +463,17 @@ export class Responder implements PacketHandler {
         return;
       }
 
-      if (service.isDestroyed()) {
-        service.serviceState = ServiceState.UNANNOUNCED;
+      /* The service is announced only if it is still wanted and the probe is still what holds it. A withdrawal or a shutdown can land in the jobs between
+       * the end of the probe and this one, from a listener of the name change above all. Only a PROBED service is put back to UNANNOUNCED here, because any
+       * other state was written by whatever took the service over.
+       */
+      const probedState = service.serviceState === ServiceState.PROBED;
+
+      if (!probedState || !service.hasAdvertisementIntent() || this.shutdownController.signal.aborted) {
+        if (probedState) {
+          service.serviceState = ServiceState.UNANNOUNCED;
+        }
+
         callback();
         return;
       }
@@ -442,7 +489,7 @@ export class Responder implements PacketHandler {
         // here as well put a line on the console every 2 seconds forever (homebridge/ciao#72).
         debug(`[${service.getFQDN()}] failed announcing with reason: ${reason}. Trying again in 2 seconds!`);
         Responder.noteFailedAttempt(service, "announcing", reason);
-        return this.retryAdvertisement(service, () => {
+        return this.advertiseAfter(service, 2000, () => {
           // The caller was called back when announcing began, so the retry has nobody left to settle.
         });
       }).catch(error => {
@@ -469,7 +516,7 @@ export class Responder implements PacketHandler {
 
       debug(`[${service.getFQDN()}] failed probing with reason: ${reason}. Trying again in 2 seconds!`);
       Responder.noteFailedAttempt(service, "probing", reason);
-      return this.retryAdvertisement(service, callback);
+      return this.advertiseAfter(service, 2000, callback);
     });
   }
 
@@ -487,11 +534,14 @@ export class Responder implements PacketHandler {
         ? Responder.goodbyeSettled(service, service.currentAnnouncer!.awaitAnnouncement())
         : service.currentAnnouncer!.cancel();
 
-      // A cancelled announcement leaves the service UNANNOUNCED, ready to be advertised again. The single packet that corrects a ttl (see handleResponse)
-      // leaves it ANNOUNCED when cancelled, so the republish starts over from there, where advertiseService would refuse an announced service.
-      return promise.then(() => service.serviceState === ServiceState.ANNOUNCED
+      // A cancelled announcement leaves the service UNANNOUNCED, ready to be advertised again, and so does one that failed in the turn it was cancelled, whose
+      // cancel rejects with that failure. The single packet that corrects a ttl (see handleResponse) leaves it ANNOUNCED when cancelled, so the republish
+      // starts over from there, where advertiseService would refuse an announced service.
+      const startOver = (): Promise<void> => service.serviceState === ServiceState.ANNOUNCED
         ? this.republishService(service, callback, delayAnnounce)
-        : this.advertiseService(service, callback));
+        : this.advertiseService(service, callback);
+
+      return promise.then(startOver, startOver);
     }
 
     // first of all remove it from our advertisedService Map and remove all the maintained PTRs
@@ -500,56 +550,69 @@ export class Responder implements PacketHandler {
 
     // and now we basically just announce the service by doing probing and the 'announce' step
     if (delayAnnounce) {
-      return this.delay(1000)
-        .then(() => this.advertiseService(service, callback));
+      return this.advertiseAfter(service, 1000, callback);
     } else {
       return this.advertiseService(service, callback);
     }
   }
 
+  /* Withdraws a service, whatever state it is in, and settles once nothing it announced is left to withdraw. Whatever is in flight for the service is taken
+   * over in this same call: its prober or its announcement is cancelled and let go of, and the goodbye starts before any other code runs, so no
+   * advertise() can land between the two. The handlers of what was cancelled run after that, find they no longer hold the service, and write nothing.
+   *
+   * A goodbye goes out exactly when the service has records out under the name it carries now (see servicesWithRecordsOut), and never twice: a withdrawal
+   * that finds a goodbye being sent joins it.
+   */
   private unpublishService(service: CiaoService, callback?: UnpublishCallback): Promise<void> {
-    if (service.serviceState === ServiceState.UNANNOUNCED) {
-      throw new Error("Can't unpublish a service which isn't announced yet. Received " + service.serviceState + " for service " + service.getFQDN());
-    }
+    const announcer = service.currentAnnouncer;
+    let goodbye: Promise<void> | undefined = undefined;
 
-    if (service.serviceState === ServiceState.ANNOUNCED || service.serviceState === ServiceState.ANNOUNCING) {
-      let goodbye: Promise<void>;
-
-      if (service.serviceState === ServiceState.ANNOUNCING) {
-        assert(service.currentAnnouncer, "Service is in state ANNOUNCING though has no linked announcer!");
-        if (!service.currentAnnouncer!.isSendingGoodbye()) {
-          return service.currentAnnouncer!.cancel().then(() => {
-            service.serviceState = ServiceState.ANNOUNCED; // unpublishService requires announced state
-            return this.unpublishService(service, callback);
-          });
+    if (announcer?.isSendingGoodbye()) {
+      // A cancelled goodbye reads as settled here as it does for the caller that started it (see goodbye).
+      goodbye = announcer.awaitAnnouncement().catch(reason => {
+        if (reason !== Announcer.CANCEL_REASON) {
+          return Promise.reject(reason);
         }
+      });
+    } else {
+      debug("[%s] Removing service from the network", service.getFQDN());
 
-        // A goodbye is already being sent, so this caller settles with it.
-        goodbye = service.currentAnnouncer!.awaitAnnouncement();
-      } else {
-        debug("[%s] Removing service from the network", service.getFQDN());
-        this.clearService(service);
-        service.serviceState = ServiceState.UNANNOUNCED;
-
-        goodbye = this.goodbye(service);
-      }
-
-      // With no caller to settle, as on shutdown, the goodbye's own outcome is returned, so a failure reaches whoever awaits it.
-      return callback ? Responder.goodbyeSettled(service, goodbye).then(() => callback()) : goodbye;
-    } else if (service.serviceState === ServiceState.PROBING) {
-      debug("[%s] Canceling probing", service.getFQDN());
-      if (this.currentProber && this.currentProber.getService() === service) {
+      // The prober is asked whether it holds the service, as the state alone cannot tell: a rename that fits no name leaves the service UNANNOUNCED while its
+      // prober is still the current one.
+      if (this.currentProber?.getService() === service) {
         this.currentProber.cancel();
         this.currentProber = undefined;
       }
 
+      if (announcer) {
+        // The outcome of the announcement belongs to the handlers waiting on it, so the cancel's own promise, which rejects when the announcement had failed
+        // already, has nobody to tell.
+        announcer.cancel().catch(() => undefined);
+        service.currentAnnouncer = undefined;
+      }
+
+      if (service.serviceState === ServiceState.ANNOUNCED || service.serviceState === ServiceState.ANNOUNCING) {
+        this.clearService(service);
+      }
+
       service.serviceState = ServiceState.UNANNOUNCED;
+
+      // The instance name alone is compared, as a rename never changes the hostname without it.
+      if (this.servicesWithRecordsOut.get(service) === service.getLowerCasedFQDN()) {
+        goodbye = this.goodbye(service);
+      } else {
+        // A goodbye is built from the names the service carries now, and it announced nothing under them.
+        this.servicesWithRecordsOut.delete(service);
+      }
     }
 
-    if (typeof callback === "function") {
-      callback();
+    if (!goodbye) {
+      callback?.();
+      return Promise.resolve();
     }
-    return Promise.resolve();
+
+    // With no caller to settle, as on shutdown, the goodbye's own outcome is returned, so a failure reaches whoever awaits it.
+    return callback ? Responder.goodbyeSettled(service, goodbye).then(() => callback()) : goodbye;
   }
 
   private clearService(service: CiaoService): void {
@@ -578,6 +641,7 @@ export class Responder implements PacketHandler {
     }
 
     this.announcedServices.delete(service.getLowerCasedFQDN());
+    this.departures++;
   }
 
   private addPTR(ptr: string, name: string): void {
@@ -617,14 +681,26 @@ export class Responder implements PacketHandler {
     service.serviceState = ServiceState.PROBING;
 
     assert(this.currentProber === undefined, "Tried creating new Prober when there already was one active!");
-    this.currentProber = new Prober(this, this.server, service);
-    return this.currentProber.probe()
+    const prober = new Prober(this, this.server, service);
+    this.currentProber = prober;
+
+    // Each handler writes only while its prober still holds the service. A withdrawal lets go of the prober and may have a goodbye under way by the time the
+    // handler runs, and a state written here would overwrite the goodbye's.
+    return prober.probe()
       .then(() => {
+        if (this.currentProber !== prober) {
+          // The probe had succeeded when the withdrawal cancelled it, which a listener of the name change can do, so the cancel is passed on from here.
+          return Promise.reject(Prober.CANCEL_REASON);
+        }
+
         this.currentProber = undefined;
         service.serviceState = ServiceState.PROBED;
       }, reason => {
-        service.serviceState = ServiceState.UNANNOUNCED;
-        this.currentProber = undefined;
+        if (this.currentProber === prober) {
+          this.currentProber = undefined;
+          service.serviceState = ServiceState.UNANNOUNCED;
+        }
+
         return Promise.reject(reason); // forward reason
       });
   }
@@ -643,6 +719,17 @@ export class Responder implements PacketHandler {
     service.currentAnnouncer = announcer;
 
     const serviceFQDN = service.getLowerCasedFQDN();
+
+    // A service waiting to be probed again answers no probe, so another can find its name free and announce it. The records of that name are then the announcing
+    // service's, and a goodbye of the one still waiting would withdraw them, so that one leaves the set. A service whose goodbye is already being sent stays
+    // until it has settled, as a shutdown waits for every goodbye it finds here.
+    for (const [ other, recordName ] of this.servicesWithRecordsOut) {
+      if (other !== service && recordName === serviceFQDN && !other.currentAnnouncer?.isSendingGoodbye()) {
+        this.servicesWithRecordsOut.delete(other);
+      }
+    }
+    this.servicesWithRecordsOut.set(service, serviceFQDN);
+
     const typePTR = service.getLowerCasedTypePTR();
     const subtypePTRs = service.getLowerCasedSubtypePTRs(); // possibly undefined
 
@@ -656,10 +743,20 @@ export class Responder implements PacketHandler {
 
     this.announcedServices.set(serviceFQDN, service);
 
+    // Each handler writes only while its announcer still holds the service. A withdrawal that took the service over has cleared it from the announced services
+    // and may have a goodbye under way, so by then the outcome of this announcement concerns nobody, a failure included.
     return announcer.announce().then(() => {
+      if (service.currentAnnouncer !== announcer) {
+        return;
+      }
+
       service.serviceState = ServiceState.ANNOUNCED;
       service.currentAnnouncer = undefined;
     }, reason => {
+      if (service.currentAnnouncer !== announcer) {
+        return;
+      }
+
       service.serviceState = ServiceState.UNANNOUNCED;
       service.currentAnnouncer = undefined;
 
@@ -719,7 +816,7 @@ export class Responder implements PacketHandler {
       // footgun that bit the advertise/goodbye paths in homebridge/ciao#69.
       console.log(`[${service.getFQDN()}] failed to broadcast records update: ${reason?.message ?? reason}`);
       if (callback) {
-        callback(reason instanceof Error ? reason : new Error(String(reason)));
+        callback(toError(reason));
       }
     });
   }
@@ -729,11 +826,13 @@ export class Responder implements PacketHandler {
 
     service.serviceState = ServiceState.ANNOUNCING;
 
-    // if another service still publishes this hostname, its address records must outlive this service (#20).
-    // On shutdown the services are cleared one after another, so the last one still withdraws them.
+    // If another service still publishes this hostname, its address records must outlive this service (#20). It is looked for among the services with records
+    // out, as one that is re-probing answers no questions but still needs its addresses. A service saying goodbye itself needs them no longer, so when several
+    // leave together, as on shutdown, the last one withdraws them.
     let keepAddressRecords = false;
-    for (const other of this.announcedServices.values()) {
-      if (other.getLowerCasedHostname() === service.getLowerCasedHostname() && other.sharesAddressRecordsWith(service)) {
+    for (const other of this.servicesWithRecordsOut.keys()) {
+      if (other !== service && !other.currentAnnouncer?.isSendingGoodbye()
+        && other.getLowerCasedHostname() === service.getLowerCasedHostname() && other.sharesAddressRecordsWith(service)) {
         keepAddressRecords = true;
         break;
       }
@@ -746,13 +845,16 @@ export class Responder implements PacketHandler {
     });
     service.currentAnnouncer = announcer;
 
+    // Nothing replaces a goodbye's announcer while it is pending, so these handlers always hold the service when they run.
     return announcer.announce().then(() => {
       service.serviceState = ServiceState.UNANNOUNCED;
       service.currentAnnouncer = undefined;
+      this.servicesWithRecordsOut.delete(service);
     }, reason => {
       // just assume unannounced. we won't be answering anymore, so the record will be flushed from cache sometime.
       service.serviceState = ServiceState.UNANNOUNCED;
       service.currentAnnouncer = undefined;
+      this.servicesWithRecordsOut.delete(service);
       // Mirror the behaviour of private announce() above: a goodbye that races with shutdown/republish
       // and gets cancelled is not an error — the caller was tearing the service down anyway. Forwarding
       // CANCEL_REASON here would force every shutdown path to attach a .catch for a non-error condition,
@@ -858,7 +960,7 @@ export class Responder implements PacketHandler {
 
     // gather answers for all the questions
     packet.questions.forEach(question => {
-      const responses = this.answerQuestion(question, endpoint, packet.answers);
+      const responses = this.answerQuestion(question, endpoint.interface, packet.answers);
 
       if (isUnicastQuerier || question.unicastResponseFlag && !this.ignoreUnicastResponseFlag) {
         unicastResponses.push(...responses);
@@ -971,34 +1073,17 @@ export class Responder implements PacketHandler {
       this.currentProber.handleResponse(packet, endpoint);
     }
 
+    // RFC 6762 9: a conflicting record counts in whichever section of the response it stands.
+    const records = [ ...packet.answers.values(), ...packet.additionals.values() ];
+
     for (const service of this.announcedServices.values()) {
-      let conflictingRData = false;
-      let ttlConflicts = 0; // we currently do a full-blown announcement with all records, we could in the future track which records have invalid ttl
+      const conflict = Responder.checkConflictType(service, records, endpoint);
 
-      for (const record of packet.answers.values()) {
-        const type = Responder.checkRecordConflictType(service, record, endpoint);
-        if (type === ConflictType.CONFLICTING_RDATA) {
-          conflictingRData = true;
-          break; // we will republish in any case
-        } else if (type === ConflictType.CONFLICTING_TTL) {
-          ttlConflicts++;
-        }
-      }
+      if (conflict === ConflictType.CONFLICTING_RDATA) {
+        // Another host's records have replaced ours in every cache that heard them, and our records of these names are unique ones, whose goodbye would tell
+        // those caches to drop its records too (RFC 6762 10.2). Until the service is announced again it therefore has nothing out to withdraw.
+        this.servicesWithRecordsOut.delete(service);
 
-      if (!conflictingRData) {
-        for (const record of packet.additionals.values()) {
-          const type = Responder.checkRecordConflictType(service, record, endpoint);
-          if (type === ConflictType.CONFLICTING_RDATA) {
-            conflictingRData = true;
-            break; // we will republish in any case
-          } else if (type === ConflictType.CONFLICTING_TTL) {
-            ttlConflicts++;
-          }
-        }
-      }
-
-
-      if (conflictingRData) {
         this.republishService(service, error => {
           if (error) {
             // A republish retries a failed advertisement itself and calls back with no error. Should one ever arrive it is reported here, and what to do
@@ -1009,7 +1094,7 @@ export class Responder implements PacketHandler {
           // Terminal handler: nothing awaits the republish, so a rejection would otherwise go unhandled and end the host process.
           console.warn(`CIAO: [${service.getFQDN()}] Failed to resolve a conflict: ${error?.message ?? error}`);
         });
-      } else if (ttlConflicts && !service.currentAnnouncer) {
+      } else if (conflict === ConflictType.CONFLICTING_TTL && !service.currentAnnouncer) {
         service.serviceState = ServiceState.ANNOUNCING; // all code above doesn't expect an Announcer object in state ANNOUNCED
 
         const announcer = new Announcer(this.server, service, {
@@ -1017,10 +1102,19 @@ export class Responder implements PacketHandler {
         });
         service.currentAnnouncer = announcer;
 
+        // As in announce, each handler writes only while its announcer still holds the service, which a withdrawal can have taken over by then.
         announcer.announce().then(() => {
+          if (service.currentAnnouncer !== announcer) {
+            return;
+          }
+
           service.currentAnnouncer = undefined;
           service.serviceState = ServiceState.ANNOUNCED;
         }, reason => {
+          if (service.currentAnnouncer !== announcer) {
+            return;
+          }
+
           service.currentAnnouncer = undefined;
           service.serviceState = ServiceState.ANNOUNCED;
 
@@ -1032,6 +1126,41 @@ export class Responder implements PacketHandler {
         });
       }
     }
+
+    /* A service that waits to be probed again, or is being probed, answers nothing and is not among the services above, while its records are still out. A host
+     * that claims its name then replaces them in every cache just the same, so the service leaves the set here too, and a withdrawal says no goodbye for the
+     * records of that host. Nothing more is due: the service is off the network already, and the probe ahead of its next announcement decides the name.
+     *
+     * A record with a ttl of zero claims nothing, as its sender is giving the name up (RFC 6762 10.1), and a service that holds an announcer without answering
+     * is being withdrawn already.
+     */
+    for (const service of this.servicesWithRecordsOut.keys()) {
+      if (service.currentAnnouncer || this.announcedServices.get(service.getLowerCasedFQDN()) === service) {
+        continue;
+      }
+
+      if (Responder.checkConflictType(service, records.filter(record => record.ttl > 0), endpoint) === ConflictType.CONFLICTING_RDATA) {
+        this.servicesWithRecordsOut.delete(service);
+      }
+    }
+  }
+
+  // The conflict the records of one response amount to for a service. Data that conflicts decides at once, whatever the other records hold, as the service then
+  // has its name to defend. A ttl to correct is answered with one announcement of every record, so it does not matter which record, or how many, called for it.
+  private static checkConflictType(service: CiaoService, records: ResourceRecord[], endpoint: EndpointInfo): ConflictType {
+    let conflict = ConflictType.NO_CONFLICT;
+
+    for (const record of records) {
+      const type = Responder.checkRecordConflictType(service, record, endpoint);
+
+      if (type === ConflictType.CONFLICTING_RDATA) {
+        return type;
+      } else if (type === ConflictType.CONFLICTING_TTL) {
+        conflict = type;
+      }
+    }
+
+    return conflict;
   }
 
   private static checkRecordConflictType(service: CiaoService, record: ResourceRecord, endpoint: EndpointInfo): ConflictType {
@@ -1155,7 +1284,7 @@ export class Responder implements PacketHandler {
   }
 
   private enqueueDelayedMulticastResponse(packet: DNSPacket, interfaceName: InterfaceName, time: number): void {
-    const response = new QueuedResponse(packet, interfaceName);
+    const response = new QueuedResponse(packet, interfaceName, this.readAnswerState());
     response.calculateRandomDelay();
 
     sortedInsert(this.delayedMulticastResponses, response, queuedResponseComparator);
@@ -1200,6 +1329,18 @@ export class Responder implements PacketHandler {
         }
 
         try {
+          // The answers were gathered when the question arrived, and a service can have left or changed its records while they waited. A response may only
+          // hold records we still answer for (RFC 6762 6.), so those that went stale are left out here, whatever made them stale.
+          if (!response.isCurrent(this.readAnswerState())) {
+            this.dropStaleRecords(response.getPacket(), interfaceName);
+
+            if (response.getPacket().answers.size === 0) {
+              debug("Multicast response (delayed %dms) on network interface %s was dropped, as none of its answers is current any more",
+                Math.round(response.getTimeSinceCreation()), interfaceName);
+              return;
+            }
+          }
+
           this.server.sendResponse(response.getPacket(), interfaceName);
           debug("Sending (delayed %dms) response via multicast on network interface %s (took %d ms): %s",
             Math.round(response.getTimeSinceCreation()), interfaceName, time, response.getPacket().asLoggingString());
@@ -1217,7 +1358,55 @@ export class Responder implements PacketHandler {
     }
   }
 
-  private answerQuestion(question: Question, endpoint: EndpointInfo, knownAnswers?: Map<string, ResourceRecord>): QueryResponse[] {
+  // What this Responder answers from now (see AnswerState). A queued response carries the reading it was built under, and the walk over the announced services
+  // is all that a response nothing changed under pays.
+  private readAnswerState(): AnswerState {
+    let generations = 0;
+    for (const service of this.announcedServices.values()) {
+      generations += service.getRecordsGeneration();
+    }
+
+    return { departures: this.departures, generations: generations };
+  }
+
+  /* Leaves out of a response every record we would no longer give. A record is current when a question for its own name and type, asked on the interface the
+   * response goes out on, is answered with that very record, so the code that answers questions is the only judge of it and no second list of what makes a
+   * record stale has to be kept. An NSEC passes the same test, as a question of type NSEC on a name we own is answered with it. The question takes the
+   * record's own spelling of the name, because the pointers of the service type enumeration are given back in the spelling they are asked in.
+   *
+   * The records of a unique name and type, which carry the cache-flush bit, are sent as the whole set or not at all. The bit has a cache replace all it holds of
+   * the set with what the response carries, so a response holding some of the set has to hold all of it (RFC 6762 10.2). A stale record therefore takes the
+   * others with it, unless the response also holds every record the set has at that moment...answers merged across a change can, and the stale record then
+   * leaves alone. A shared set, such as the pointers of a service type, carries no such bit and loses its stale records alone.
+   */
+  private dropStaleRecords(packet: DNSPacket, interfaceName: InterfaceName): void {
+    const held = new Set([ ...packet.answers.keys(), ...packet.additionals.keys() ]);
+    // The records that stay, by the name and type they are asked for with.
+    const retained: Map<string, Set<string>> = new Map();
+    const setOf = (record: ResourceRecord): string => record.type + " " + record.name;
+
+    for (const record of [ ...packet.answers.values(), ...packet.additionals.values() ]) {
+      let answers = retained.get(setOf(record));
+
+      if (!answers) {
+        // A record's type and the question type that asks for it are the same number (RFC 1035 3.2.3).
+        const question = new Question(record.name, record.type as number as QType);
+
+        answers = new Set(this.answerQuestion(question, interfaceName).flatMap(response => [...response.asPacket().answers.keys()]));
+        retained.set(setOf(record), answers);
+      }
+
+      if (record.flushFlag && !answers.has(record.asString()) && [...answers].some(answer => !held.has(answer))) {
+        // The response lacks a record the set has, so with its stale record gone it would hold part of a unique set.
+        answers.clear();
+      }
+    }
+
+    packet.retainRecords(record => retained.get(setOf(record))!.has(record.asString()));
+  }
+
+  // Answers a question from the services announced now. The interface is the one it was asked on, "<name>/6" for an interface's IPv6 socket.
+  private answerQuestion(question: Question, askedOn: InterfaceName, knownAnswers?: Map<string, ResourceRecord>): QueryResponse[] {
     // RFC 6762 6: The determination of whether a given record answers a given question
     //    is made using the standard DNS rules: the record name must match the
     //    question name, the record rrtype must match the question qtype unless
@@ -1244,9 +1433,9 @@ export class Responder implements PacketHandler {
           const service = this.announcedServices.get(data);
 
           if (service) {
-            if (service.advertisesOnInterface(endpoint.interface)) {
+            if (service.advertisesOnInterface(askedOn)) {
               // call the method for original question, so additionals get added properly
-              const response = Responder.answerServiceQuestion(service, question, endpoint, knownAnswers);
+              const response = Responder.answerServiceQuestion(service, question, askedOn, knownAnswers);
               if (response.hasAnswers()) {
                 serviceResponses.push(response);
               }
@@ -1272,12 +1461,14 @@ export class Responder implements PacketHandler {
       // This typically confuses responders like avahi, which then over and over try to increment the hostname.
     }
 
+    // The pointer names were answered above, so a service has something to say here only about a name it owns, and the others are passed over before a
+    // response is built for them.
     for (const service of this.announcedServices.values()) {
-      if (!service.advertisesOnInterface(endpoint.interface)) {
+      if (!Responder.ownedName(service, question.getLowerCasedName()) || !service.advertisesOnInterface(askedOn)) {
         continue;
       }
 
-      const response = Responder.answerServiceQuestion(service, question, endpoint, knownAnswers);
+      const response = Responder.answerServiceQuestion(service, question, askedOn, knownAnswers);
       if (response.hasAnswers()) {
         serviceResponses.push(response);
       }
@@ -1286,7 +1477,17 @@ export class Responder implements PacketHandler {
     return serviceResponses;
   }
 
-  private static answerServiceQuestion(service: CiaoService, question: Question, endpoint: EndpointInfo, knownAnswers?: Map<string, ResourceRecord>): QueryResponse {
+  // Which of the names a service owns uniquely the lowercased name is, its instance name or its hostname, or undefined when it is neither. A hostname is also
+  // taken as its bare label, without the domain.
+  private static ownedName(service: CiaoService, loweredName: string): "hostname" | "instance" | undefined {
+    if (loweredName === service.getLowerCasedFQDN()) {
+      return "instance";
+    }
+
+    return loweredName === service.getLowerCasedHostname() || loweredName + "local." === service.getLowerCasedHostname() ? "hostname" : undefined;
+  }
+
+  private static answerServiceQuestion(service: CiaoService, question: Question, askedOn: InterfaceName, knownAnswers?: Map<string, ResourceRecord>): QueryResponse {
     // This assumes to be called from answerQuestion inside the Responder class and thus that certain
     // preconditions or special cases are already covered.
     // For one, we assume classes are already matched.
@@ -1294,9 +1495,10 @@ export class Responder implements PacketHandler {
     const response = new QueryResponse(knownAnswers);
 
     const loweredQuestionName = question.getLowerCasedName();
+    const ownedName = Responder.ownedName(service, loweredQuestionName);
     const askingAny = question.type === QType.ANY;
     // The address records and the address NSEC are keyed by the interface's own name, not its IPv6 socket's ("<name>/6").
-    const interfaceName = endpoint.interface.endsWith("/6") ? endpoint.interface.slice(0, -2) : endpoint.interface;
+    const interfaceName = askedOn.endsWith("/6") ? askedOn.slice(0, -2) : askedOn;
 
     const addAnswer = response.addAnswer.bind(response);
     const addAdditional = response.addAdditional.bind(response);
@@ -1321,7 +1523,7 @@ export class Responder implements PacketHandler {
           this.addAddressNSEC(service, interfaceName, addAdditional);
         }
       }
-    } else if (loweredQuestionName === service.getLowerCasedFQDN()) {
+    } else if (ownedName === "instance") {
       if (askingAny) {
         response.addAnswer(service.txtRecord());
         const addedSrv = response.addAnswer(service.srvRecord());
@@ -1353,7 +1555,7 @@ export class Responder implements PacketHandler {
         // service NSEC, which asserts as much.
         response.addAnswer(service.serviceNSECRecord());
       }
-    } else if (loweredQuestionName === service.getLowerCasedHostname() || loweredQuestionName + "local." === service.getLowerCasedHostname()) {
+    } else if (ownedName === "hostname") {
       // The NSEC lists the address types the service holds on this interface, built from its records there, and none exists for an interface it holds
       // neither type on, where the hostname holds no record to answer with or about.
       const addressNSEC = service.addressNSECRecord(interfaceName);

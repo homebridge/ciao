@@ -4,6 +4,7 @@ import { DNSLabelCoder } from "./coder/DNSLabelCoder";
 import { RClass, RType } from "./coder/DNSPacket";
 import { AAAARecord } from "./coder/records/AAAARecord";
 import { NetworkInterface, NetworkManager } from "./NetworkManager";
+import { Announcer } from "./responder/Announcer";
 import { dnsLowerCase } from "./util/dns-equal";
 import { escapeLabel, splitLabels, wireLength } from "./util/dns-labels";
 
@@ -592,8 +593,16 @@ describe(CiaoService, () => {
   describe("destroy()", () => {
     const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
 
-    it("should resolve when called again on a destroyed service, with the first call's Promise", async () => {
+    // A service asks its Responder to withdraw it, and this listener stands for one that finds nothing to withdraw.
+    function makeWithdrawableService(): CiaoService {
       const service = new CiaoService(networkManager, { name: "Test Service", port: 4711, type: "http" });
+
+      service.on(InternalServiceEvent.UNPUBLISH, callback => callback());
+      return service;
+    }
+
+    it("should resolve when called again on a destroyed service, with the first call's Promise", async () => {
+      const service = makeWithdrawableService();
       const first = service.destroy();
 
       // A second call while the first is in progress, and a third once it is done.
@@ -604,7 +613,7 @@ describe(CiaoService, () => {
     });
 
     it("should still refuse end(), advertise() and updateTxt() on a destroyed service", async () => {
-      const service = new CiaoService(networkManager, { name: "Test Service", port: 4711, type: "http" });
+      const service = makeWithdrawableService();
 
       await service.destroy();
 
@@ -614,7 +623,7 @@ describe(CiaoService, () => {
     });
 
     it("should leave the service usable, and destroyable again, when the end() it runs fails", async () => {
-      const service = new CiaoService(networkManager, { name: "Test Service", port: 4711, type: "http" });
+      const service = makeWithdrawableService();
       const end = jest.spyOn(service, "end").mockRejectedValueOnce(new Error("The goodbye failed."));
 
       await expect(service.destroy()).rejects.toThrow("The goodbye failed.");
@@ -645,6 +654,29 @@ describe(CiaoService, () => {
       expect(exit).not.toHaveBeenCalled();
       expect(log).not.toHaveBeenCalled();
       expect(warn).toHaveBeenCalledWith(expect.stringContaining("Failed to re-announce the service after a network change"));
+    });
+  });
+
+  /* A network update that comes in once the last announcement is out waits for that announcement to settle. Node reports an unhandled rejection only after a
+   * real turn of the event loop, so the row ends on one, and jest charges the rejection to the running test.
+   */
+  describe("a network update waiting for the last announcement", () => {
+    it("should be dropped, with no unhandled rejection, when destroy() lands before it runs", async () => {
+      const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
+      const service = new CiaoService(networkManager, { name: "Test Service", port: 4711, type: "http" });
+      const republish = jest.fn();
+
+      service.on(InternalServiceEvent.UNPUBLISH, callback => callback());
+      service.on(InternalServiceEvent.REPUBLISH, republish);
+      service.serviceState = ServiceState.ANNOUNCING;
+      service.currentAnnouncer = { awaitAnnouncement: async () => undefined, hasSentLastAnnouncement: () => true } as unknown as Announcer;
+
+      service.handleNetworkInterfaceUpdate({ added: [] });
+      await service.destroy();
+      await new Promise(resolve => setTimeout(resolve, 10));
+
+      expect(service.isDestroyed()).toBe(true);
+      expect(republish).not.toHaveBeenCalled();
     });
   });
 

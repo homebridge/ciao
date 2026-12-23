@@ -29,4 +29,35 @@ describe(NSECRecord, () => {
       );
     });
   });
+
+  describe("dataEquals", () => {
+    const record = (rrtypes: RType[], nextDomainName = "test.local.") => new NSECRecord("test.local.", nextDomainName, rrtypes);
+
+    // The high byte of a type is the number of its window, so these fall into window 1, where every type RType names falls into window 0.
+    const windowOneType = 0x0101 as RType;
+    const otherWindowOneType = 0x0102 as RType;
+
+    it.each<[string, NSECRecord, NSECRecord]>([
+      ["the same types in another order", record([ RType.A, RType.TXT, RType.AAAA ]), record([ RType.AAAA, RType.A, RType.TXT ])],
+      ["the same types of two windows in another order", record([ RType.A, RType.SRV, windowOneType, otherWindowOneType ]),
+        record([ otherWindowOneType, RType.SRV, windowOneType, RType.A ])],
+      ["next domain names that differ in case alone", record([RType.A], "test.local."), record([RType.A], "Test.LOCAL.")],
+    ])("holds for %s", (_case, first, second) => {
+      expect(first.dataEquals(second)).toBe(true);
+      expect(second.dataEquals(first)).toBe(true);
+    });
+
+    it.each<[string, NSECRecord, NSECRecord]>([
+      ["one more type", record([RType.A]), record([ RType.A, RType.CNAME ])],
+      ["another type under the same bitmap size", record([RType.A]), record([RType.CNAME])],
+      ["one more window", record([RType.A]), record([ RType.A, windowOneType ])],
+      ["one type among others that are the same, before a window that is the same", record([ RType.A, RType.CNAME, RType.TXT, windowOneType ]),
+        record([ RType.A, RType.PTR, RType.TXT, windowOneType ])],
+      ["types that differ in the second window alone", record([ RType.A, windowOneType ]), record([ RType.A, otherWindowOneType ])],
+      ["another next domain name over the same types", record([RType.A], "test.local."), record([RType.A], "test2.local.")],
+    ])("does not hold for %s", (_case, first, second) => {
+      expect(first.dataEquals(second)).toBe(false);
+      expect(second.dataEquals(first)).toBe(false);
+    });
+  });
 });

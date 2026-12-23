@@ -1,5 +1,4 @@
 import assert from "assert";
-import deepEquals from "fast-deep-equal";
 import { DNSLabelCoder } from "../DNSLabelCoder";
 import { DecodedData, RType } from "../DNSPacket";
 import { RecordRepresentation, ResourceRecord } from "../ResourceRecord";
@@ -126,12 +125,12 @@ export class OPTRecord extends ResourceRecord {
   public dataEquals(record: OPTRecord): boolean {
     return this.udpPayloadSize === record.udpPayloadSize && this.extendedRCode === record.extendedRCode
       && this.ednsVersion === record.ednsVersion
-      && OPTRecord.optionsEquality(this.options, record.options) && deepEquals(this.flags, record.flags);
+      && this.flags.dnsSecOK === record.flags.dnsSecOK && this.flags.zero === record.flags.zero
+      && OPTRecord.optionsEquality(this.options, record.options);
   }
 
   private static optionsEquality(a: OPTOption[], b: OPTOption[]): boolean {
-    // deepEquals on buffers doesn't really work; Buffer.compare avoids
-    // the per-byte hex stringification of the previous implementation.
+    // An option's data is a buffer, which is compared by its bytes: === would only tell whether both options hold the same buffer object.
     if (a.length !== b.length) {
       return false;
     }

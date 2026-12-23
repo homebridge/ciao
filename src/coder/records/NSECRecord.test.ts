@@ -1,8 +1,10 @@
-import { RType } from "../DNSPacket";
-import { runRecordEncodingTest } from "../test-utils";
-import { NSECRecord } from "./NSECRecord";
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { RType } from "../DNSPacket.ts";
+import { runRecordEncodingTest } from "../round-trip.helpers.ts";
+import { NSECRecord } from "./NSECRecord.ts";
 
-describe(NSECRecord, () => {
+describe("NSECRecord", () => {
   describe("rrtype bitmap sizing", () => {
     // Regression: ceil((type & 0xFF) / 8) underflowed by one whenever the
     // rrtype was an exact multiple of 8 — for example TXT (16) computed
@@ -11,14 +13,14 @@ describe(NSECRecord, () => {
     // (lowByte >> 3) + 1.
     it("sizes bitmap to fit a byte-aligned rrtype like TXT (16)", () => {
       const record = new NSECRecord("test.local.", "test.local.", [RType.TXT], 120);
-      expect(record.rrTypeWindows).toHaveLength(1);
-      expect(record.rrTypeWindows[0].bitMapSize).toBe(3);
+      assert.equal(record.rrTypeWindows.length, 1);
+      assert.equal(record.rrTypeWindows[0].bitMapSize, 3);
     });
 
     it("still uses 1-byte bitmap for sub-byte rrtypes", () => {
       // Type 1 (A) lives in byte 0, so a 1-byte bitmap is sufficient.
       const record = new NSECRecord("test.local.", "test.local.", [RType.A], 120);
-      expect(record.rrTypeWindows[0].bitMapSize).toBe(1);
+      assert.equal(record.rrTypeWindows[0].bitMapSize, 1);
     });
 
     it("survives full encode/decode roundtrip for byte-aligned rrtypes", () => {
@@ -37,17 +39,19 @@ describe(NSECRecord, () => {
     const windowOneType = 0x0101 as RType;
     const otherWindowOneType = 0x0102 as RType;
 
-    it.each<[string, NSECRecord, NSECRecord]>([
+    for (const [ label, first, second ] of [
       ["the same types in another order", record([ RType.A, RType.TXT, RType.AAAA ]), record([ RType.AAAA, RType.A, RType.TXT ])],
       ["the same types of two windows in another order", record([ RType.A, RType.SRV, windowOneType, otherWindowOneType ]),
         record([ otherWindowOneType, RType.SRV, windowOneType, RType.A ])],
       ["next domain names that differ in case alone", record([RType.A], "test.local."), record([RType.A], "Test.LOCAL.")],
-    ])("holds for %s", (_case, first, second) => {
-      expect(first.dataEquals(second)).toBe(true);
-      expect(second.dataEquals(first)).toBe(true);
-    });
+    ] satisfies [string, NSECRecord, NSECRecord][]) {
+      it(`holds for ${label}`, () => {
+        assert.equal(first.dataEquals(second), true);
+        assert.equal(second.dataEquals(first), true);
+      });
+    }
 
-    it.each<[string, NSECRecord, NSECRecord]>([
+    for (const [ label, first, second ] of [
       ["one more type", record([RType.A]), record([ RType.A, RType.CNAME ])],
       ["another type under the same bitmap size", record([RType.A]), record([RType.CNAME])],
       ["one more window", record([RType.A]), record([ RType.A, windowOneType ])],
@@ -55,9 +59,11 @@ describe(NSECRecord, () => {
         record([ RType.A, RType.PTR, RType.TXT, windowOneType ])],
       ["types that differ in the second window alone", record([ RType.A, windowOneType ]), record([ RType.A, otherWindowOneType ])],
       ["another next domain name over the same types", record([RType.A], "test.local."), record([RType.A], "test2.local.")],
-    ])("does not hold for %s", (_case, first, second) => {
-      expect(first.dataEquals(second)).toBe(false);
-      expect(second.dataEquals(first)).toBe(false);
-    });
+    ] satisfies [string, NSECRecord, NSECRecord][]) {
+      it(`does not hold for ${label}`, () => {
+        assert.equal(first.dataEquals(second), false);
+        assert.equal(second.dataEquals(first), false);
+      });
+    }
   });
 });

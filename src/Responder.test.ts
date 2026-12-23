@@ -1,20 +1,29 @@
+import assert from "node:assert/strict";
+import type { Mock } from "node:test";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import dgram from "dgram";
 import { EventEmitter } from "events";
-import { CiaoService, InternalServiceEvent, PublishCallback, ServiceEvent, ServiceOptions, ServiceState, UnpublishCallback } from "./CiaoService";
-import { DNSPacket, PacketType, QType, RType } from "./coder/DNSPacket";
-import { Question } from "./coder/Question";
-import { EndpointInfo, MDNSServer, TimedSendResult } from "./MDNSServer";
-import { NetworkInterface, NetworkManager } from "./NetworkManager";
-import { Responder } from "./Responder";
-import { Announcer } from "./responder/Announcer";
-import { Prober } from "./responder/Prober";
-import { QueryResponse } from "./responder/QueryResponse";
-import { ARecord } from "./coder/records/ARecord";
-import { NSECRecord } from "./coder/records/NSECRecord";
-import { PTRRecord } from "./coder/records/PTRRecord";
-import { SRVRecord } from "./coder/records/SRVRecord";
-import { TXTRecord } from "./coder/records/TXTRecord";
-import { ResourceRecord } from "./coder/ResourceRecord";
+import type { PublishCallback, ServiceOptions, UnpublishCallback } from "./CiaoService.ts";
+import { CiaoService, InternalServiceEvent, ServiceEvent, ServiceState } from "./CiaoService.ts";
+import { DNSPacket, PacketType, QType, RType } from "./coder/DNSPacket.ts";
+import { Question } from "./coder/Question.ts";
+import type { EndpointInfo, TimedSendResult } from "./MDNSServer.ts";
+import { MDNSServer } from "./MDNSServer.ts";
+import type { NetworkInterface } from "./NetworkManager.ts";
+import { NetworkManager } from "./NetworkManager.ts";
+import { Responder } from "./Responder.ts";
+import { Announcer } from "./responder/Announcer.ts";
+import { Prober } from "./responder/Prober.ts";
+import { QueryResponse } from "./responder/QueryResponse.ts";
+import { ARecord } from "./coder/records/ARecord.ts";
+import type { NSECRecord } from "./coder/records/NSECRecord.ts";
+import { PTRRecord } from "./coder/records/PTRRecord.ts";
+import { SRVRecord } from "./coder/records/SRVRecord.ts";
+import { TXTRecord } from "./coder/records/TXTRecord.ts";
+import type { ResourceRecord } from "./coder/ResourceRecord.ts";
+import { FakeClock } from "./fake-clock.helpers.ts";
+
+let clock: FakeClock;
 
 // Build a Responder instance without running the constructor — it would otherwise
 // open sockets and start the MDNSServer. We only need a `server` field that lets
@@ -45,11 +54,11 @@ const failedSend: TimedSendResult = { interface: "en0", reason: new Error("The f
  */
 function makeChainServer() {
   return {
-    getBoundInterfaceNames: jest.fn((): string[] => []),
-    getNetworkManager: jest.fn(() => networkManager),
-    send: jest.fn<Promise<TimedSendResult>, [unknown, string]>(async () => ({ interface: "en0", status: "fulfilled" })),
-    sendQueryBroadcast: jest.fn<Promise<TimedSendResult[]>, [unknown, CiaoService]>(async () => []),
-    shutdown: jest.fn(),
+    getBoundInterfaceNames: mock.fn((): string[] => []),
+    getNetworkManager: mock.fn(() => networkManager),
+    send: mock.fn<(...parameters: [unknown, string]) => Promise<TimedSendResult>>(async () => ({ interface: "en0", status: "fulfilled" })),
+    sendQueryBroadcast: mock.fn<(...parameters: [unknown, CiaoService]) => Promise<TimedSendResult[]>>(async () => []),
+    shutdown: mock.fn(),
   };
 }
 
@@ -57,7 +66,7 @@ type ChainServer = ReturnType<typeof makeChainServer>;
 
 // The services the fake server sent probe queries for, by instance name, in the order the queries went out.
 function probedNames(server: ChainServer): string[] {
-  return server.sendQueryBroadcast.mock.calls.map(call => call[1].getFQDN().split(".")[0]);
+  return server.sendQueryBroadcast.mock.calls.map(call => call.arguments[1].getFQDN().split(".")[0]);
 }
 
 /** The Responder internals the advertise-chain and answer rows read or drive directly. */
@@ -111,11 +120,11 @@ function makeChainResponder(): { internals: ChainResponder; server: ChainServer 
  * hands it a network manager whose interfaces do.
  */
 function makeChainService(internals: ChainResponder, name: string, options: Partial<ServiceOptions> = {}, manager = networkManager):
-{ callbacks: jest.Mock[]; service: CiaoService } {
+{ callbacks: Mock<PublishCallback>[]; service: CiaoService } {
   const service = new CiaoService(manager, { name, port: 4711, type: "http", ...options });
-  const callbacks: jest.Mock[] = [];
+  const callbacks: Mock<PublishCallback>[] = [];
   const recorded = (callback: PublishCallback): PublishCallback => {
-    const spy = jest.fn(callback);
+    const spy = mock.fn(callback);
 
     callbacks.push(spy);
     return spy;
@@ -135,8 +144,8 @@ function makeChainService(internals: ChainResponder, name: string, options: Part
 function recordTraffic(server: ChainServer): string[] {
   const traffic: string[] = [];
 
-  server.getBoundInterfaceNames.mockReturnValue(["en0"]);
-  server.send.mockImplementation(async packet => {
+  server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
+  server.send.mock.mockImplementation(async packet => {
     const records = [...(packet as DNSPacket).answers.values()];
     const typePTR = records.find(record => record.type === RType.PTR) as PTRRecord;
 
@@ -144,7 +153,7 @@ function recordTraffic(server: ChainServer): string[] {
       + (records.some(record => record.type === RType.A) ? " with addresses" : ""));
     return { interface: "en0", status: "fulfilled" };
   });
-  server.shutdown.mockImplementation(() => {
+  server.shutdown.mock.mockImplementation(() => {
     traffic.push("server shut down");
   });
 
@@ -200,7 +209,7 @@ function settleThen(announcer: Announcer, settling: "promiseReject" | "promiseRe
 
 // Moves the fake clock, running every timer that falls due and the promise jobs between them.
 async function advance(milliseconds: number): Promise<void> {
-  await jest.advanceTimersByTimeAsync(milliseconds);
+  await clock.advanceWithJobs(milliseconds);
   await drainJobs();
 }
 
@@ -243,26 +252,26 @@ function nsecTypesOf(records: Map<string, ResourceRecord>, name: string): RType[
 }
 
 // Advertises a service and runs the clock past its probing and its last announcement, so it ends ANNOUNCED.
-async function makeAnnouncedChainService(internals: ChainResponder, name: string): Promise<{ callbacks: jest.Mock[]; service: CiaoService }> {
+async function makeAnnouncedChainService(internals: ChainResponder, name: string): Promise<{ callbacks: Mock<PublishCallback>[]; service: CiaoService }> {
   const made = makeChainService(internals, name);
 
   void made.service.advertise();
   await advance(4000);
-  expect(made.service.serviceState).toBe(ServiceState.ANNOUNCED);
+  assert.equal(made.service.serviceState, ServiceState.ANNOUNCED);
 
   return made;
 }
 
-describe(Responder, () => {
+describe("Responder", () => {
   describe("handleServiceRecordUpdate - rejection handling", () => {
-    let logSpy: jest.SpyInstance;
+    let logSpy: Mock<typeof console.log>;
 
     beforeEach(() => {
-      logSpy = jest.spyOn(console, "log").mockImplementation(() => { /* swallow */ });
+      logSpy = mock.method(console, "log", () => { /* swallow */ });
     });
 
     afterEach(() => {
-      logSpy.mockRestore();
+      mock.reset();
     });
 
     // Regression: handleServiceRecordUpdate only wired the success branch of
@@ -288,10 +297,10 @@ describe(Responder, () => {
       await Promise.resolve();
       await Promise.resolve();
 
-      expect(errors).toHaveLength(1);
-      expect(errors[0]).toBe(cause);
+      assert.equal(errors.length, 1);
+      assert.equal(errors[0], cause);
       // Failure was also logged so a maintainer can see what happened.
-      expect(logSpy).toHaveBeenCalled();
+      assert.ok(logSpy.mock.callCount() > 0);
     });
 
     // The real sendResponseBroadcast is not async: it builds and encodes the packet first, and a record set too big for one packet throws right there. The
@@ -304,14 +313,16 @@ describe(Responder, () => {
       const errors: (Error | undefined)[] = [];
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      expect(() => (responder as any).handleServiceRecordUpdate(makeAnnouncedService(), { answers: [], additionals: [] }, (err?: Error) => errors.push(err)))
-        .not.toThrow();
+      const update = () => (responder as any).handleServiceRecordUpdate(makeAnnouncedService(), { answers: [], additionals: [] }, (err?: Error) => errors.push(err));
+
+      assert.doesNotThrow(update);
 
       await Promise.resolve();
       await Promise.resolve();
 
-      expect(errors).toEqual([cause]);
-      expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("failed to broadcast records update"));
+      assert.deepEqual(errors, [cause]);
+      assert.equal(logSpy.mock.calls[0].arguments.length, 1);
+      assert.match(logSpy.mock.calls[0].arguments[0], /failed to broadcast records update/);
     });
 
     it("wraps a non-Error rejection reason into an Error for the callback", async () => {
@@ -333,21 +344,21 @@ describe(Responder, () => {
       await Promise.resolve();
       await Promise.resolve();
 
-      expect(errors).toHaveLength(1);
-      expect(errors[0]).toBeInstanceOf(Error);
-      expect((errors[0] as Error).message).toBe("encode-string-failure");
+      assert.equal(errors.length, 1);
+      assert.ok(errors[0] instanceof Error);
+      assert.equal((errors[0] as Error).message, "encode-string-failure");
     });
   });
 
   describe("handleServiceRecordUpdate - log call shape", () => {
-    let logSpy: jest.SpyInstance;
+    let logSpy: Mock<typeof console.log>;
 
     beforeEach(() => {
-      logSpy = jest.spyOn(console, "log").mockImplementation(() => { /* swallow */ });
+      logSpy = mock.method(console, "log", () => { /* swallow */ });
     });
 
     afterEach(() => {
-      logSpy.mockRestore();
+      mock.reset();
     });
 
     // Regression: console.log was passed a stray trailing `true` argument that
@@ -373,30 +384,29 @@ describe(Responder, () => {
       await Promise.resolve();
       await Promise.resolve();
 
-      expect(logSpy).toHaveBeenCalledTimes(1);
-      const args = logSpy.mock.calls[0];
-      expect(args).toHaveLength(1);
-      expect(typeof args[0]).toBe("string");
+      assert.equal(logSpy.mock.callCount(), 1);
+      const args = logSpy.mock.calls[0].arguments;
+      assert.equal(args.length, 1);
+      assert.equal(typeof args[0], "string");
       // The stray-arg regression shape would have args[1] === true.
-      expect(args[1]).toBeUndefined();
+      assert.equal(args[1], undefined);
 
       // And the callback should still be notified with an Error.
-      expect(callbackErrors).toHaveLength(1);
-      expect(callbackErrors[0]).toBeInstanceOf(Error);
+      assert.equal(callbackErrors.length, 1);
+      assert.ok(callbackErrors[0] instanceof Error);
     });
   });
 
   describe("delayed multicast responses", () => {
     afterEach(() => {
-      jest.useRealTimers();
-      jest.restoreAllMocks();
+      mock.reset();
     });
 
     it("logs a failed send instead of throwing out of the timer", () => {
       // The delayed send runs from a timer, so anything other than a missing interface used to be
       // re-thrown there - an uncaught exception, and the end of the host process
-      jest.useFakeTimers();
-      const warn = jest.spyOn(console, "warn").mockImplementation(() => { /* swallow */ });
+      const clock = new FakeClock();
+      const warn = mock.method(console, "warn", () => { /* swallow */ });
       const { answer, internals, service } = makeAnsweringResponder({ ipv4: "192.0.2.1" });
       const [packet] = answer(service.getTypePTR(), QType.PTR);
 
@@ -409,26 +419,26 @@ describe(Responder, () => {
       });
       internals.enqueueDelayedMulticastResponse(packet, "en0", 0);
 
-      expect(() => jest.advanceTimersByTime(200)).not.toThrow();
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Failed to send a delayed response on en0: Cannot send packets before server is not bound!"));
+      assert.doesNotThrow(() => clock.advance(200));
+      assert.equal(warn.mock.calls[0].arguments.length, 1);
+      assert.match(warn.mock.calls[0].arguments[0], /Failed to send a delayed response on en0: Cannot send packets before server is not bound!/);
     });
   });
 
   describe("periodic broadcasts", () => {
     beforeEach(() => {
-      jest.useFakeTimers();
+      clock = new FakeClock();
     });
 
     afterEach(() => {
-      jest.useRealTimers();
-      jest.restoreAllMocks();
+      mock.reset();
     });
 
     // A responder whose server holds the named sockets of one dual-stack interface and answers each question with a fresh PTR response. A send
     // naming a socket the server does not hold throws, as the server's own send does.
     function broadcastOn(bound: string[], typePTRs = ["_hap._tcp.local."]) {
       const networkInterface = { name: "eth0", loopback: false, mac: "00:00:00:00:00:00", ipv4: "192.168.1.2", ipv4Netaddress: "192.168.1.0", ipv6: "fe80::1" };
-      const sendResponse = jest.fn((packet: unknown, name: string) => {
+      const sendResponse = mock.fn((packet: unknown, name: string) => {
         if (!bound.includes(name)) {
           throw new Error("Could not find socket for given network interface '" + name + "'");
         }
@@ -443,7 +453,7 @@ describe(Responder, () => {
         sendResponse,
       };
       (responder as any).announcedServices = new Map(typePTRs.map((typePTR, index) => [ "service" + index, { getTypePTR: () => typePTR }]));
-      const answerQuestion = jest.fn((question: Question) => {
+      const answerQuestion = mock.fn((question: Question) => {
         const response = new QueryResponse();
         response.addAnswer(new PTRRecord(question.name, "Test." + question.name));
         return [response];
@@ -459,8 +469,8 @@ describe(Responder, () => {
 
       broadcast();
 
-      expect(answerQuestion.mock.calls.map(call => call[0].name)).toEqual([ "_http._tcp.local.", "_hap._tcp.local." ]);
-      expect(sendResponse).toHaveBeenCalled();
+      assert.deepEqual(answerQuestion.mock.calls.map(call => call.arguments[0].name), [ "_http._tcp.local.", "_hap._tcp.local." ]);
+      assert.ok(sendResponse.mock.callCount() > 0);
     });
 
     it("sends nothing while no service is announced", () => {
@@ -468,44 +478,44 @@ describe(Responder, () => {
 
       broadcast();
 
-      expect(sendResponse).not.toHaveBeenCalled();
+      assert.equal(sendResponse.mock.callCount(), 0);
     });
 
     it("sends on the IPv6 socket of an interface whose IPv4 socket is not bound", () => {
       const { broadcast, sendResponse } = broadcastOn(["eth0/6"]);
 
-      expect(broadcast).not.toThrow();
-      expect(sendResponse).toHaveBeenCalled();
-      expect(sendResponse.mock.calls.map(call => call[1])).toStrictEqual(sendResponse.mock.calls.map(() => "eth0/6"));
+      assert.doesNotThrow(broadcast);
+      assert.ok(sendResponse.mock.callCount() > 0);
+      assert.deepEqual(sendResponse.mock.calls.map(call => call.arguments[1]), sendResponse.mock.calls.map(() => "eth0/6"));
     });
 
     it("sends on the IPv4 socket of an interface whose IPv4 and IPv6 sockets are bound", () => {
       const { broadcast, sendResponse } = broadcastOn(["eth0", "eth0/6"]);
 
-      expect(broadcast).not.toThrow();
-      expect(sendResponse).toHaveBeenCalled();
-      expect(sendResponse.mock.calls.map(call => call[1])).toStrictEqual(sendResponse.mock.calls.map(() => "eth0"));
+      assert.doesNotThrow(broadcast);
+      assert.ok(sendResponse.mock.callCount() > 0);
+      assert.deepEqual(sendResponse.mock.calls.map(call => call.arguments[1]), sendResponse.mock.calls.map(() => "eth0"));
     });
 
     it("contains a run that throws and arms the next one, until the Responder is shut down", () => {
       const { answerQuestion, broadcast, sendResponse, shutdownController } = broadcastOn(["eth0"]);
 
-      answerQuestion.mockImplementationOnce(() => {
+      answerQuestion.mock.mockImplementationOnce(() => {
         throw new Error("The question could not be answered.");
       });
 
-      expect(broadcast).not.toThrow();
-      expect(sendResponse).not.toHaveBeenCalled();
-      expect(jest.getTimerCount()).toBe(1);
+      assert.doesNotThrow(broadcast);
+      assert.equal(sendResponse.mock.callCount(), 0);
+      assert.equal(clock.timerCount, 1);
 
       // The next run comes within 30 seconds and goes through.
-      jest.advanceTimersByTime(30000);
-      expect(sendResponse).toHaveBeenCalledTimes(1);
+      clock.advance(30000);
+      assert.equal(sendResponse.mock.callCount(), 1);
 
-      jest.clearAllTimers();
+      clock.clear();
       shutdownController.abort();
       broadcast();
-      expect(jest.getTimerCount()).toBe(0);
+      assert.equal(clock.timerCount, 0);
     });
   });
 
@@ -520,78 +530,85 @@ describe(Responder, () => {
       createService: Responder["createService"];
       shutdown: Responder["shutdown"];
     };
-    let readInterfaces: jest.SpyInstance;
+    let readInterfaces: Mock<() => Promise<Map<string, NetworkInterface>>>;
 
     beforeEach(() => {
-      jest.useFakeTimers();
-      jest.spyOn(Math, "random").mockReturnValue(0);
+      clock = new FakeClock();
+      mock.method(Math, "random", () => 0);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      readInterfaces = jest.spyOn(NetworkManager.prototype as any, "getCurrentNetworkInterfaces").mockResolvedValue(new Map());
+      readInterfaces = mock.method(NetworkManager.prototype as any, "getCurrentNetworkInterfaces", async () => new Map());
     });
 
     afterEach(() => {
-      jest.useRealTimers();
-      jest.restoreAllMocks();
+      mock.reset();
     });
 
     it("starts the advertisement queue fulfilled when the sockets cannot be bound, with one warning", async () => {
-      const warn = jest.spyOn(console, "warn").mockImplementation(() => { /* swallow */ });
+      const warn = mock.method(console, "warn", () => { /* swallow */ });
 
-      jest.spyOn(MDNSServer.prototype, "bind").mockRejectedValue(new Error("The sockets were refused."));
+      mock.method(MDNSServer.prototype, "bind", async () => {
+        throw new Error("The sockets were refused.");
+      });
 
       const responder = new Constructed();
       const chain = track(responder.promiseChain);
 
       await advance(0);
-      expect(chain).toEqual({ state: "resolved" });
-      expect(warn.mock.calls).toEqual([[expect.stringContaining("The sockets were refused.")]]);
+      assert.deepEqual(chain, { state: "resolved" });
+      assert.equal(warn.mock.callCount(), 1);
+      assert.equal(warn.mock.calls[0].arguments.length, 1);
+      assert.match(warn.mock.calls[0].arguments[0], /The sockets were refused\./);
 
       await responder.shutdown();
     });
 
-    it.each([ "finds no interface", "fails" ])("binds and advertises on the interfaces a later check finds, when the first read %s", async first => {
-      // Every datagram the one socket is given to send, by whether it is a query or a response.
-      const sent: PacketType[] = [];
+    for (const first of [ "finds no interface", "fails" ]) {
+      it(`binds and advertises on the interfaces a later check finds, when the first read ${first}`, async () => {
+        // Every datagram the one socket is given to send, by whether it is a query or a response.
+        const sent: PacketType[] = [];
 
-      jest.spyOn(console, "warn").mockImplementation(() => { /* swallow */ });
-      jest.spyOn(dgram, "createSocket").mockImplementation(() => {
-        const socket = Object.assign(new EventEmitter(), {
-          addMembership: jest.fn(), bind: (_port: number, done: () => void) => done(), close: () => socket.emit("close"),
-          send: (message: Buffer, _port: number, _address: string, done: () => void) => {
-            sent.push(DNSPacket.decode({ address: "192.0.2.5", family: "IPv4", port: MDNSServer.MDNS_PORT }, message).type);
-            done();
-          },
-          setMulticastInterface: jest.fn(), setMulticastLoopback: jest.fn(), setMulticastTTL: jest.fn(), setRecvBufferSize: jest.fn(), setTTL: jest.fn(),
-        }) as unknown as dgram.Socket;
+        mock.method(console, "warn", () => { /* swallow */ });
+        mock.method(dgram, "createSocket", () => {
+          const socket = Object.assign(new EventEmitter(), {
+            addMembership: mock.fn(), bind: (_port: number, done: () => void) => done(), close: () => socket.emit("close"),
+            send: (message: Buffer, _port: number, _address: string, done: () => void) => {
+              sent.push(DNSPacket.decode({ address: "192.0.2.5", family: "IPv4", port: MDNSServer.MDNS_PORT }, message).type);
+              done();
+            },
+            setMulticastInterface: mock.fn(), setMulticastLoopback: mock.fn(), setMulticastTTL: mock.fn(), setRecvBufferSize: mock.fn(), setTTL: mock.fn(),
+          }) as unknown as dgram.Socket;
 
-        return socket;
+          return socket;
+        });
+
+        if (first === "fails") {
+          readInterfaces.mock.mockImplementationOnce(async () => {
+            throw new Error("The interfaces could not be read.");
+          });
+        }
+
+        const responder = new Constructed();
+        const service = responder.createService({ name: "Kitchen", port: 4711, type: "http" });
+
+        void service.advertise();
+        await advance(5000);
+        assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+        assert.deepEqual([...responder.server.getBoundInterfaceNames()], []);
+
+        readInterfaces.mock.mockImplementation(async () => new Map([[ en0.name, en0 ]]));
+        await advance(15000);
+        assert.deepEqual([...responder.server.getBoundInterfaceNames()], ["en0"]);
+        assert.deepEqual(sent, [
+          PacketType.QUERY, PacketType.QUERY, PacketType.QUERY, PacketType.RESPONSE, PacketType.RESPONSE, PacketType.RESPONSE,
+        ]);
+        assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+
+        const shutdown = track(responder.shutdown());
+
+        await advance(10);
+        assert.equal(shutdown.state, "resolved");
       });
-
-      if (first === "fails") {
-        readInterfaces.mockRejectedValueOnce(new Error("The interfaces could not be read."));
-      }
-
-      const responder = new Constructed();
-      const service = responder.createService({ name: "Kitchen", port: 4711, type: "http" });
-
-      void service.advertise();
-      await advance(5000);
-      expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
-      expect([...responder.server.getBoundInterfaceNames()]).toEqual([]);
-
-      readInterfaces.mockResolvedValue(new Map([[ en0.name, en0 ]]));
-      await advance(15000);
-      expect([...responder.server.getBoundInterfaceNames()]).toEqual(["en0"]);
-      expect(sent).toEqual([
-        PacketType.QUERY, PacketType.QUERY, PacketType.QUERY, PacketType.RESPONSE, PacketType.RESPONSE, PacketType.RESPONSE,
-      ]);
-      expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
-
-      const shutdown = track(responder.shutdown());
-
-      await advance(10);
-      expect(shutdown.state).toBe("resolved");
-    });
+    }
   });
 
   // What the listeners createService registers do with the outcome of the Responder's own handlers, which these rows replace before the service is created.
@@ -606,38 +623,38 @@ describe(Responder, () => {
     }
 
     it("reject advertise() when the advertisement rejects", async () => {
-      await expect(serviceWith({ advertiseService: () => Promise.reject(failure) }).advertise()).rejects.toBe(failure);
+      await assert.rejects(serviceWith({ advertiseService: () => Promise.reject(failure) }).advertise(), error => error === failure);
     });
 
     it("reject end() when the withdrawal rejects", async () => {
-      await expect(serviceWith({ unpublishService: () => Promise.reject(failure) }).end()).rejects.toBe(failure);
+      await assert.rejects(serviceWith({ unpublishService: () => Promise.reject(failure) }).end(), error => error === failure);
     });
 
     it("hand a republish that rejects to its callback, a reason that is no Error as one", async () => {
-      const callback = jest.fn();
+      const callback = mock.fn();
 
       serviceWith({ republishService: () => Promise.reject(failure) }).emit(InternalServiceEvent.REPUBLISH, callback);
       serviceWith({ republishService: () => Promise.reject("no error") }).emit(InternalServiceEvent.REPUBLISH, callback);
       await drainJobs();
 
-      expect(callback.mock.calls).toEqual([ [failure], [new Error("no error")] ]);
+      assert.deepEqual(callback.mock.calls.map(call => call.arguments), [ [failure], [new Error("no error")] ]);
     });
 
     it("run the handler in the call that emits, and let what it throws through", async () => {
-      const advertiseService = jest.fn(() => {
+      const advertiseService = mock.fn(() => {
         throw failure;
       });
       const advertised = track(serviceWith({ advertiseService }).advertise());
 
-      expect(advertiseService).toHaveBeenCalledTimes(1);
+      assert.equal(advertiseService.mock.callCount(), 1);
       await drainJobs();
-      expect(advertised).toEqual({ reason: failure, state: "rejected" });
+      assert.deepEqual(advertised, { reason: failure, state: "rejected" });
     });
   });
 
   describe("goodbye for a hostname shared with another service (#20)", () => {
     afterEach(() => {
-      jest.restoreAllMocks();
+      mock.reset();
     });
 
     function makeService(options: Partial<ServiceOptions>): CiaoService {
@@ -647,7 +664,7 @@ describe(Responder, () => {
 
     /** Whether the goodbye for `leaving` withdraws its address records, while `remaining` is still announced. */
     function goodbyeKeepsAddressRecords(leaving: CiaoService, remaining: CiaoService[]): boolean {
-      jest.spyOn(Announcer.prototype, "announce").mockReturnValue(new Promise(() => { /* never sent */ }));
+      mock.method(Announcer.prototype, "announce", () => new Promise(() => { /* never sent */ }));
       const responder = Object.create(Responder.prototype) as Responder;
       /* eslint-disable @typescript-eslint/no-explicit-any */
       (responder as any).server = {};
@@ -658,19 +675,19 @@ describe(Responder, () => {
     }
 
     it("keeps the address records while another service still uses the hostname", () => {
-      expect(goodbyeKeepsAddressRecords(makeService({ type: "http" }), [ makeService({ type: "ipp" }) ])).toBe(true);
+      assert.equal(goodbyeKeepsAddressRecords(makeService({ type: "http" }), [ makeService({ type: "ipp" }) ]), true);
     });
 
     it("withdraws the address records once the last service using the hostname leaves", () => {
-      expect(goodbyeKeepsAddressRecords(makeService({ type: "http" }), [])).toBe(false);
+      assert.equal(goodbyeKeepsAddressRecords(makeService({ type: "http" }), []), false);
     });
 
     it("withdraws the address records when the other service has another hostname", () => {
-      expect(goodbyeKeepsAddressRecords(makeService({ type: "http" }), [ makeService({ type: "ipp", hostname: "Kitchen" }) ])).toBe(false);
+      assert.equal(goodbyeKeepsAddressRecords(makeService({ type: "http" }), [ makeService({ type: "ipp", hostname: "Kitchen" }) ]), false);
     });
 
     it("withdraws the address records when the other service publishes different ones for the hostname", () => {
-      expect(goodbyeKeepsAddressRecords(makeService({ type: "http" }), [ makeService({ type: "ipp", restrictedAddresses: ["en0"] }) ])).toBe(false);
+      assert.equal(goodbyeKeepsAddressRecords(makeService({ type: "http" }), [ makeService({ type: "ipp", restrictedAddresses: ["en0"] }) ]), false);
     });
   });
 
@@ -685,14 +702,14 @@ describe(Responder, () => {
       /* eslint-enable @typescript-eslint/no-explicit-any */
     }
 
-    // 0 is ConflictType.NO_CONFLICT and 1 CONFLICTING_RDATA; the enum is `const`, so not importable here
+    // 0 is the value of ConflictType.NO_CONFLICT and 1 of CONFLICTING_RDATA, which the Responder keeps to itself
     it("does not take its own empty TXT record, as it comes back off the network, for a conflict", () => {
       // an empty TXT record is sent as a single empty string (RFC 6763 6.1.) and decodes as one
-      expect(conflictType([Buffer.alloc(0)])).toBe(0);
+      assert.equal(conflictType([Buffer.alloc(0)]), 0);
     });
 
     it("still takes a TXT record with data for a conflict", () => {
-      expect(conflictType([Buffer.from("v=1")])).toBe(1);
+      assert.equal(conflictType([Buffer.from("v=1")]), 1);
     });
   });
 
@@ -702,22 +719,21 @@ describe(Responder, () => {
    * announcements that follow run a few seconds more, which a row advances past where it needs the service ANNOUNCED.
    */
   describe("advertise chain on a shared Responder", () => {
-    let announceSpy: jest.SpiedFunction<Announcer["announce"]>;
+    let announceSpy: Mock<Announcer["announce"]>;
 
     beforeEach(() => {
-      jest.useFakeTimers();
-      announceSpy = jest.spyOn(Announcer.prototype, "announce");
-      jest.spyOn(Math, "random").mockReturnValue(0);
+      clock = new FakeClock();
+      announceSpy = mock.method(Announcer.prototype, "announce");
+      mock.method(Math, "random", () => 0);
     });
 
     afterEach(() => {
-      jest.useRealTimers();
-      jest.restoreAllMocks();
+      mock.reset();
     });
 
     it("a service destroyed before its step runs leaves the next service probed and announced", async () => {
       const { internals } = makeChainResponder();
-      const probe = jest.fn(async (service: CiaoService) => {
+      const probe = mock.fn(async (service: CiaoService) => {
         service.serviceState = ServiceState.PROBING;
         service.serviceState = ServiceState.PROBED;
       });
@@ -729,47 +745,47 @@ describe(Responder, () => {
 
       await destroyed.destroy();
       await drainJobs();
-      expect(advertiseDestroyed.state).toBe("resolved");
-      expect(probe).not.toHaveBeenCalled();
+      assert.equal(advertiseDestroyed.state, "resolved");
+      assert.equal(probe.mock.callCount(), 0);
 
       const next = makeChainService(internals, "Next").service;
       const advertiseNext = track(next.advertise());
 
       await drainJobs();
 
-      expect({
+      assert.deepEqual({
         advertiseNext: advertiseNext.state,
-        announcedNext: announceSpy.mock.calls.length > 0,
-        probedNext: probe.mock.calls.some(call => call[0] === next),
+        announcedNext: announceSpy.mock.callCount() > 0,
+        probedNext: probe.mock.calls.some(call => call.arguments[0] === next),
         stateNext: next.serviceState,
-      }).toEqual({ advertiseNext: "resolved", announcedNext: true, probedNext: true, stateNext: ServiceState.ANNOUNCING });
+      }, { advertiseNext: "resolved", announcedNext: true, probedNext: true, stateNext: ServiceState.ANNOUNCING });
     });
 
     it("end() during real probing cancels the Prober, resolves advertise() without announcing, and the next service is probed and announced", async () => {
       const { internals, server } = makeChainResponder();
-      const cancelSpy = jest.spyOn(Prober.prototype, "cancel");
+      const cancelSpy = mock.method(Prober.prototype, "cancel");
       const ending = makeChainService(internals, "Ending").service;
       const next = makeChainService(internals, "Next").service;
       const advertiseEnding = track(ending.advertise());
       const advertiseNext = track(next.advertise());
 
       await advance(0);
-      expect(ending.serviceState).toBe(ServiceState.PROBING);
+      assert.equal(ending.serviceState, ServiceState.PROBING);
 
       await ending.end();
       await drainJobs();
 
-      expect(cancelSpy).toHaveBeenCalledTimes(1);
-      expect(advertiseEnding.state).toBe("resolved");
-      expect(ending.serviceState).toBe(ServiceState.UNANNOUNCED);
+      assert.equal(cancelSpy.mock.callCount(), 1);
+      assert.equal(advertiseEnding.state, "resolved");
+      assert.equal(ending.serviceState, ServiceState.UNANNOUNCED);
 
       await advance(1000);
 
-      expect(advertiseNext.state).toBe("resolved");
-      expect(next.serviceState).toBe(ServiceState.ANNOUNCING);
-      expect(Array.from(internals.announcedServices.values())).toEqual([next]);
-      expect(announceSpy).toHaveBeenCalledTimes(1);
-      expect(probedNames(server)).toEqual([ "Ending", "Next", "Next", "Next" ]);
+      assert.equal(advertiseNext.state, "resolved");
+      assert.equal(next.serviceState, ServiceState.ANNOUNCING);
+      assert.deepEqual(Array.from(internals.announcedServices.values()), [next]);
+      assert.equal(announceSpy.mock.callCount(), 1);
+      assert.deepEqual(probedNames(server), [ "Ending", "Next", "Next", "Next" ]);
     });
 
     it("a probe whose sends all fail is retried after 2 s, while the service queued behind it probes at once, and each announces", async () => {
@@ -780,90 +796,129 @@ describe(Responder, () => {
         throw new Error("The queued service sent no probe query.");
       };
 
-      server.sendQueryBroadcast
-        .mockImplementationOnce(async () => [failedSend])
-        // The queued service's first probe query is held past the retry, so the retry lands while that service is still probing.
-        .mockImplementationOnce(() => new Promise(resolve => {
-          releaseQueuedSend = resolve;
-        }));
+      server.sendQueryBroadcast.mock.mockImplementationOnce(async () => [failedSend], 0);
+      // The queued service's first probe query is held past the retry, so the retry lands while that service is still probing.
+      server.sendQueryBroadcast.mock.mockImplementationOnce(() => new Promise(resolve => {
+        releaseQueuedSend = resolve;
+      }), 1);
 
       const advertiseFailing = track(failing.service.advertise());
       const advertiseQueued = track(queued.advertise());
 
       await advance(100);
-      expect(probedNames(server)).toEqual([ "Failing", "Queued" ]);
-      expect(failing.service.serviceState).toBe(ServiceState.UNANNOUNCED);
-      expect(queued.serviceState).toBe(ServiceState.PROBING);
+      assert.deepEqual(probedNames(server), [ "Failing", "Queued" ]);
+      assert.equal(failing.service.serviceState, ServiceState.UNANNOUNCED);
+      assert.equal(queued.serviceState, ServiceState.PROBING);
 
       // The retry re-enters at 2 s and waits behind the probing service, as one Prober runs at a time.
       await advance(1900);
-      expect(failing.service.serviceState).toBe(ServiceState.UNANNOUNCED);
+      assert.equal(failing.service.serviceState, ServiceState.UNANNOUNCED);
 
       releaseQueuedSend([]);
       await advance(2000);
 
-      expect(probedNames(server)).toEqual([ "Failing", "Queued", "Queued", "Queued", "Failing", "Failing", "Failing" ]);
-      expect(advertiseFailing.state).toBe("resolved");
-      expect(advertiseQueued.state).toBe("resolved");
-      expect(failing.callbacks).toHaveLength(1);
-      expect(failing.callbacks[0].mock.calls).toEqual([[]]);
-      expect(failing.service.serviceState).toBe(ServiceState.ANNOUNCING);
-      expect(queued.serviceState).toBe(ServiceState.ANNOUNCING);
+      assert.deepEqual(probedNames(server), [ "Failing", "Queued", "Queued", "Queued", "Failing", "Failing", "Failing" ]);
+      assert.equal(advertiseFailing.state, "resolved");
+      assert.equal(advertiseQueued.state, "resolved");
+      assert.equal(failing.callbacks.length, 1);
+      assert.deepEqual(failing.callbacks[0].mock.calls.map(call => call.arguments), [[]]);
+      assert.equal(failing.service.serviceState, ServiceState.ANNOUNCING);
+      assert.equal(queued.serviceState, ServiceState.ANNOUNCING);
+    });
+
+    it("a probe whose sends all fail is tried again at 2 s, and not a millisecond sooner", async () => {
+      const { internals, server } = makeChainResponder();
+      const { service } = makeChainService(internals, "Failing");
+
+      server.sendQueryBroadcast.mock.mockImplementationOnce(async () => [failedSend]);
+      void service.advertise();
+
+      // The first query goes out at once and fails, which starts the wait.
+      await advance(0);
+      assert.deepEqual(probedNames(server), ["Failing"]);
+      assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+
+      await advance(1999);
+      assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+
+      await advance(1);
+      assert.equal(service.serviceState, ServiceState.PROBING);
+    });
+
+    it("an announcement whose send fails is tried again at 2 s, and not a millisecond sooner", async () => {
+      const { internals, server } = makeChainResponder();
+      const { service } = makeChainService(internals, "Failing");
+
+      // The first announcement goes out on one bound interface and fails there, which starts the wait. Probing takes 750 ms, and the announcer's first timer
+      // has no delay, which the clock makes a millisecond.
+      server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
+      server.send.mock.mockImplementationOnce(async () => failedSend);
+      void service.advertise();
+      await advance(751);
+      assert.equal(server.send.mock.callCount(), 1);
+      assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+
+      await advance(1999);
+      assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+
+      await advance(1);
+      assert.equal(service.serviceState, ServiceState.PROBING);
     });
 
     it("a probe that keeps failing warns on the console once, at the fifth failure in a row, and again only after an announcement got through", async () => {
       const { internals, server } = makeChainResponder();
       const { service } = makeChainService(internals, "Failing");
-      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      const warn = mock.method(console, "warn", () => undefined);
 
-      server.sendQueryBroadcast.mockImplementation(async () => [failedSend]);
+      server.sendQueryBroadcast.mock.mockImplementation(async () => [failedSend]);
       void service.advertise();
 
       // Four failed attempts: at 0, 2, 4 and 6 seconds.
       await advance(7000);
-      expect(warn).not.toHaveBeenCalled();
+      assert.equal(warn.mock.callCount(), 0);
 
       await advance(2000);
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("[Failing._http._tcp.local.] Failed probing 5 times in a row"));
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Last reason: Probing failed as of socket errors!"));
+      assert.equal(warn.mock.callCount(), 1);
+      assert.equal(warn.mock.calls[0].arguments.length, 1);
+      assert.match(warn.mock.calls[0].arguments[0], /\[Failing\._http\._tcp\.local\.\] Failed probing 5 times in a row/);
+      assert.match(warn.mock.calls[0].arguments[0], /Last reason: Probing failed as of socket errors!/);
 
       await advance(20000);
-      expect(warn).toHaveBeenCalledTimes(1);
+      assert.equal(warn.mock.callCount(), 1);
 
       // The sends work again: the service is announced, and the count starts over.
-      server.sendQueryBroadcast.mockImplementation(async () => []);
+      server.sendQueryBroadcast.mock.mockImplementation(async () => []);
       await advance(6000);
-      expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+      assert.equal(service.serviceState, ServiceState.ANNOUNCED);
 
       void service.end();
       await advance(3000);
-      expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+      assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
 
-      server.sendQueryBroadcast.mockImplementation(async () => [failedSend]);
+      server.sendQueryBroadcast.mock.mockImplementation(async () => [failedSend]);
       void service.advertise();
       await advance(9000);
-      expect(warn).toHaveBeenCalledTimes(2);
+      assert.equal(warn.mock.callCount(), 2);
     });
 
     it("a probe failure count starts over when end() withdraws the advertisement", async () => {
       const { internals, server } = makeChainResponder();
       const { service } = makeChainService(internals, "Failing");
-      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      const warn = mock.method(console, "warn", () => undefined);
 
-      server.sendQueryBroadcast.mockImplementation(async () => [failedSend]);
+      server.sendQueryBroadcast.mock.mockImplementation(async () => [failedSend]);
       void service.advertise();
 
       // Four failed attempts: at 0, 2, 4 and 6 seconds. end() withdraws the advertisement before the fifth.
       await advance(7000);
       void service.end();
       await advance(3000);
-      expect(warn).not.toHaveBeenCalled();
+      assert.equal(warn.mock.callCount(), 0);
 
       // A new advertisement that fails once has failed once in a row, not five times.
       void service.advertise();
       await advance(1000);
-      expect(warn).not.toHaveBeenCalled();
+      assert.equal(warn.mock.callCount(), 0);
     });
 
     it("end() on a queued advertisement resolves it, its step probes nothing, and the service after it is unaffected", async () => {
@@ -878,21 +933,21 @@ describe(Responder, () => {
       const advertiseLast = track(last.advertise());
 
       await advance(0);
-      expect(first.serviceState).toBe(ServiceState.PROBING);
+      assert.equal(first.serviceState, ServiceState.PROBING);
 
       const endEnded = track(ended.end());
 
       await drainJobs();
-      expect(endEnded.state).toBe("resolved");
+      assert.equal(endEnded.state, "resolved");
 
       await advance(2000);
 
-      expect(advertiseEnded.state).toBe("resolved");
-      expect(ended.serviceState).toBe(ServiceState.UNANNOUNCED);
-      expect(probedNames(server)).toEqual([ "First", "First", "First", "Last", "Last", "Last" ]);
-      expect(advertiseLast.state).toBe("resolved");
-      expect(first.serviceState).toBe(ServiceState.ANNOUNCING);
-      expect(last.serviceState).toBe(ServiceState.ANNOUNCING);
+      assert.equal(advertiseEnded.state, "resolved");
+      assert.equal(ended.serviceState, ServiceState.UNANNOUNCED);
+      assert.deepEqual(probedNames(server), [ "First", "First", "First", "Last", "Last", "Last" ]);
+      assert.equal(advertiseLast.state, "resolved");
+      assert.equal(first.serviceState, ServiceState.ANNOUNCING);
+      assert.equal(last.serviceState, ServiceState.ANNOUNCING);
     });
 
     describe("a second advertise() of the same service", () => {
@@ -902,17 +957,17 @@ describe(Responder, () => {
         const firstCall = track(service.advertise());
 
         await advance(0);
-        expect(service.serviceState).toBe(ServiceState.PROBING);
+        assert.equal(service.serviceState, ServiceState.PROBING);
 
         const secondCall = track(service.advertise());
 
         await advance(1000);
         await advance(5000);
 
-        expect(firstCall.state).toBe("resolved");
-        expect(secondCall.state).toBe("resolved");
-        expect(callbacks.map(callback => callback.mock.calls)).toEqual([ [[]], [[]] ]);
-        expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(3);
+        assert.equal(firstCall.state, "resolved");
+        assert.equal(secondCall.state, "resolved");
+        assert.deepEqual(callbacks.map(callback => callback.mock.calls.map(call => call.arguments)), [ [[]], [[]] ]);
+        assert.equal(server.sendQueryBroadcast.mock.callCount(), 3);
       });
 
       it("while probing settles when the attempt it joined fails, while the first caller settles once its retry succeeds", async () => {
@@ -922,14 +977,14 @@ describe(Responder, () => {
           throw new Error("No probe query was sent.");
         };
 
-        server.sendQueryBroadcast.mockImplementationOnce(() => new Promise(resolve => {
+        server.sendQueryBroadcast.mock.mockImplementationOnce(() => new Promise(resolve => {
           failFirstSend = resolve;
         }));
 
         const firstCall = track(service.advertise());
 
         await drainJobs();
-        expect(service.serviceState).toBe(ServiceState.PROBING);
+        assert.equal(service.serviceState, ServiceState.PROBING);
 
         const secondCall = track(service.advertise());
 
@@ -937,15 +992,15 @@ describe(Responder, () => {
         failFirstSend([failedSend]);
         await drainJobs();
 
-        expect(secondCall.state).toBe("resolved");
-        expect(firstCall.state).toBe("pending");
+        assert.equal(secondCall.state, "resolved");
+        assert.equal(firstCall.state, "pending");
 
         await advance(3000);
         await advance(5000);
 
-        expect(firstCall.state).toBe("resolved");
-        expect(callbacks.map(callback => callback.mock.calls)).toEqual([ [[]], [[]] ]);
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+        assert.equal(firstCall.state, "resolved");
+        assert.deepEqual(callbacks.map(callback => callback.mock.calls.map(call => call.arguments)), [ [[]], [[]] ]);
+        assert.equal(service.serviceState, ServiceState.ANNOUNCED);
       });
 
       it("queued before the first probes settles without probing again, each callback firing once", async () => {
@@ -957,11 +1012,11 @@ describe(Responder, () => {
         await advance(1000);
         await advance(5000);
 
-        expect(firstCall.state).toBe("resolved");
-        expect(secondCall.state).toBe("resolved");
-        expect(callbacks.map(callback => callback.mock.calls)).toEqual([ [[]], [[]] ]);
-        expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(3);
-        expect(announceSpy).toHaveBeenCalledTimes(1);
+        assert.equal(firstCall.state, "resolved");
+        assert.equal(secondCall.state, "resolved");
+        assert.deepEqual(callbacks.map(callback => callback.mock.calls.map(call => call.arguments)), [ [[]], [[]] ]);
+        assert.equal(server.sendQueryBroadcast.mock.callCount(), 3);
+        assert.equal(announceSpy.mock.callCount(), 1);
       });
     });
 
@@ -973,8 +1028,8 @@ describe(Responder, () => {
         const { internals, server } = makeChainResponder();
         const { service } = await makeAnnouncedChainService(internals, "Leaving");
 
-        server.getBoundInterfaceNames.mockReturnValue(["en0"]);
-        server.send.mockImplementationOnce(() => new Promise(resolve => {
+        server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
+        server.send.mock.mockImplementationOnce(() => new Promise(resolve => {
           releaseGoodbye = resolve;
         }));
 
@@ -982,9 +1037,9 @@ describe(Responder, () => {
         const secondEnd = track(service.end());
 
         await advance(0);
-        expect(server.send).toHaveBeenCalledTimes(1);
-        expect(firstEnd.state).toBe("pending");
-        expect(secondEnd.state).toBe("pending");
+        assert.equal(server.send.mock.callCount(), 1);
+        assert.equal(firstEnd.state, "pending");
+        assert.equal(secondEnd.state, "pending");
 
         return { firstEnd, secondEnd };
       }
@@ -995,20 +1050,21 @@ describe(Responder, () => {
         releaseGoodbye({ interface: "en0", status: "fulfilled" });
         await drainJobs();
 
-        expect(firstEnd.state).toBe("resolved");
-        expect(secondEnd.state).toBe("resolved");
+        assert.equal(firstEnd.state, "resolved");
+        assert.equal(secondEnd.state, "resolved");
       });
 
       it("settles when the goodbye fails, the failure logged", async () => {
-        const logSpy = jest.spyOn(console, "log").mockImplementation(() => { /* swallow */ });
+        const logSpy = mock.method(console, "log", () => { /* swallow */ });
         const { firstEnd, secondEnd } = await sendingGoodbye();
 
         releaseGoodbye(failedSend);
         await drainJobs();
 
-        expect(firstEnd.state).toBe("resolved");
-        expect(secondEnd.state).toBe("resolved");
-        expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("failed goodbye"));
+        assert.equal(firstEnd.state, "resolved");
+        assert.equal(secondEnd.state, "resolved");
+        assert.equal(logSpy.mock.calls[0].arguments.length, 1);
+        assert.match(logSpy.mock.calls[0].arguments[0], /failed goodbye/);
       });
     });
 
@@ -1019,8 +1075,8 @@ describe(Responder, () => {
       // The ttl of the type PTR tells an announcement, which carries the record's ttl, from a goodbye, which carries zero.
       const sent: string[] = [];
 
-      server.getBoundInterfaceNames.mockReturnValue(["en0"]);
-      server.send.mockImplementation(packet => {
+      server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
+      server.send.mock.mockImplementation(packet => {
         const ptr = [...(packet as DNSPacket).answers.values()].find(record => record.type === RType.PTR)!;
 
         sent.push(ptr.ttl === 0 ? "goodbye" : "announcement");
@@ -1030,25 +1086,25 @@ describe(Responder, () => {
       // Probing ends at 750 ms, and the announcer's first packet goes out on the timer after it.
       void service.advertise();
       await advance(760);
-      expect(sent).toEqual(["announcement"]);
+      assert.deepEqual(sent, ["announcement"]);
 
       // The first announcement is still being sent when end() cancels the announcer and starts the goodbye.
       const ended = track(service.end());
 
       await advance(0);
-      expect(sent).toEqual([ "announcement", "goodbye" ]);
+      assert.deepEqual(sent, [ "announcement", "goodbye" ]);
 
       // The cancelled announcement's send completes while the goodbye is in flight, so it finds the service ANNOUNCING, under the goodbye's announcer.
       releases[0]({ interface: "en0", status: "fulfilled" });
       await drainJobs();
       releases[1]({ interface: "en0", status: "fulfilled" });
       await drainJobs();
-      expect(ended.state).toBe("resolved");
+      assert.equal(ended.state, "resolved");
 
       await advance(10000);
-      expect(sent).toEqual([ "announcement", "goodbye" ]);
-      expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-      expect(jest.getTimerCount()).toBe(0);
+      assert.deepEqual(sent, [ "announcement", "goodbye" ]);
+      assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+      assert.equal(clock.timerCount, 0);
     });
 
     it("end() of one of two services of a type keeps the type in the service type enumeration until the last one ends", async () => {
@@ -1060,17 +1116,17 @@ describe(Responder, () => {
         .flatMap(response => [...response.asPacket().answers.values()])
         .map(record => (record as PTRRecord).ptrName);
 
-      expect(enumeratedTypes()).toEqual(["_http._tcp.local."]);
+      assert.deepEqual(enumeratedTypes(), ["_http._tcp.local."]);
 
       void first.service.end();
       await advance(10);
-      expect(first.service.serviceState).toBe(ServiceState.UNANNOUNCED);
-      expect(enumeratedTypes()).toEqual(["_http._tcp.local."]);
+      assert.equal(first.service.serviceState, ServiceState.UNANNOUNCED);
+      assert.deepEqual(enumeratedTypes(), ["_http._tcp.local."]);
 
       void second.service.end();
       await advance(10);
-      expect(enumeratedTypes()).toEqual([]);
-      expect(internals.servicePointer.size).toBe(0);
+      assert.deepEqual(enumeratedTypes(), []);
+      assert.equal(internals.servicePointer.size, 0);
     });
 
     describe("while the packet correcting a ttl is being sent", () => {
@@ -1085,25 +1141,25 @@ describe(Responder, () => {
         const { service } = await makeAnnouncedChainService(internals, "Kitchen");
         let release = (): void => undefined;
 
-        server.getBoundInterfaceNames.mockReturnValue(["en0"]);
-        server.send.mockImplementationOnce(() => new Promise(resolve => {
+        server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
+        server.send.mock.mockImplementationOnce(() => new Promise(resolve => {
           release = () => resolve({ interface: "en0", status: "fulfilled" });
         }));
 
         internals.handleResponse(new DNSPacket({ answers: [new SRVRecord(service.getFQDN(), service.getHostname(), 4711, true, 10)], type: PacketType.RESPONSE }),
           endpoint);
         await advance(0);
-        expect(server.send).toHaveBeenCalledTimes(1);
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+        assert.equal(server.send.mock.callCount(), 1);
+        assert.equal(service.serviceState, ServiceState.ANNOUNCING);
 
         return { internals, release: () => release(), server, service };
       }
 
       it("a conflicting record is still resolved: the service probes again and is announced again", async () => {
-        const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => { /* swallow */ });
+        const warnSpy = mock.method(console, "warn", () => { /* swallow */ });
         const { internals, release, server, service } = await correctingTTL();
 
-        expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(3);
+        assert.equal(server.sendQueryBroadcast.mock.callCount(), 3);
 
         // Another host claims the service's name with an SRV record of its own.
         internals.handleResponse(new DNSPacket({ answers: [new SRVRecord(service.getFQDN(), "other.local.", 9999, true)], type: PacketType.RESPONSE }), endpoint);
@@ -1112,9 +1168,9 @@ describe(Responder, () => {
 
         // The republish waits a second, then probes for 750 ms and announces.
         await advance(6000);
-        expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(6);
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
-        expect(warnSpy).not.toHaveBeenCalled();
+        assert.equal(server.sendQueryBroadcast.mock.callCount(), 6);
+        assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+        assert.equal(warnSpy.mock.callCount(), 0);
       });
 
       it("advertise() rejects as for any announced service, where it stayed pending", async () => {
@@ -1125,9 +1181,9 @@ describe(Responder, () => {
         release();
         await advance(6000);
 
-        expect(advertised.state).toBe("rejected");
-        expect(String(advertised.reason)).toContain("Can't publish a service that is already announced");
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+        assert.equal(advertised.state, "rejected");
+        assert.ok(String(advertised.reason).includes("Can't publish a service that is already announced"));
+        assert.equal(service.serviceState, ServiceState.ANNOUNCED);
       });
     });
 
@@ -1153,31 +1209,33 @@ describe(Responder, () => {
       const lowTTLFor = (service: CiaoService): DNSPacket =>
         new DNSPacket({ answers: [new SRVRecord(service.getFQDN(), service.getHostname(), 4711, true, 10)], type: PacketType.RESPONSE });
 
-      it.each<[string, (service: CiaoService, internals: ChainResponder) => Promise<void>[]]>([
+      for (const [ label, withdraw ] of [
         [ "end() twice", service => [ service.end(), service.end() ] ],
         [ "end() then destroy()", service => [ service.end(), service.destroy() ] ],
         [ "end() twice, then shutdown()", (service, internals) => [ service.end(), service.end(), internals.shutdown() ] ],
         [ "end() then destroy(), then shutdown()", (service, internals) => [ service.end(), service.destroy(), internals.shutdown() ] ],
-      ])("by %s in one tick while announcing settles every call with one goodbye", async (_, withdraw) => {
-        const { internals, server } = makeChainResponder();
-        const traffic = recordTraffic(server);
-        const { service } = makeChainService(internals, "Leaving");
+      ] satisfies [string, (service: CiaoService, internals: ChainResponder) => Promise<void>[]][]) {
+        it(`by ${label} in one tick while announcing settles every call with one goodbye`, async () => {
+          const { internals, server } = makeChainResponder();
+          const traffic = recordTraffic(server);
+          const { service } = makeChainService(internals, "Leaving");
 
-        void service.advertise();
-        await advance(800);
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+          void service.advertise();
+          await advance(800);
+          assert.equal(service.serviceState, ServiceState.ANNOUNCING);
 
-        const calls = withdraw(service, internals).map(track);
+          const calls = withdraw(service, internals).map(track);
 
-        await advance(10);
-        expect(calls.map(call => call.state)).toEqual(calls.map(() => "resolved"));
+          await advance(10);
+          assert.deepEqual(calls.map(call => call.state), calls.map(() => "resolved"));
 
-        await advance(10000);
-        expect(traffic.filter(entry => entry.startsWith("goodbye"))).toEqual(["goodbye Leaving"]);
-        expect(traffic.filter(entry => entry.startsWith("announcement"))).toEqual(["announcement Leaving"]);
-        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-        expect(internals.announcedServices.size).toBe(0);
-      });
+          await advance(10000);
+          assert.deepEqual(traffic.filter(entry => entry.startsWith("goodbye")), ["goodbye Leaving"]);
+          assert.deepEqual(traffic.filter(entry => entry.startsWith("announcement")), ["announcement Leaving"]);
+          assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+          assert.equal(internals.announcedServices.size, 0);
+        });
+      }
 
       it("by end() twice in one tick while announcing leaves the service ready to be advertised again", async () => {
         const { internals, server } = makeChainResponder();
@@ -1193,9 +1251,9 @@ describe(Responder, () => {
         const advertised = track(service.advertise());
 
         await advance(5000);
-        expect(advertised.state).toBe("resolved");
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
-        expect(traffic).toEqual([ "announcement Returning", "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ]);
+        assert.equal(advertised.state, "resolved");
+        assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+        assert.deepEqual(traffic, [ "announcement Returning", "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ]);
       });
 
       it("by end() then shutdown() on an announced service sends the goodbye before the server shuts down", async () => {
@@ -1205,8 +1263,8 @@ describe(Responder, () => {
         const calls = [ track(service.end()), track(internals.shutdown()) ];
 
         await advance(10);
-        expect(traffic).toEqual([ "goodbye Leaving", "server shut down" ]);
-        expect(calls.map(call => call.state)).toEqual([ "resolved", "resolved" ]);
+        assert.deepEqual(traffic, [ "goodbye Leaving", "server shut down" ]);
+        assert.deepEqual(calls.map(call => call.state), [ "resolved", "resolved" ]);
       });
 
       it("by destroy() on an announced service sends one goodbye", async () => {
@@ -1216,9 +1274,9 @@ describe(Responder, () => {
         const destroyed = track(service.destroy());
 
         await advance(10000);
-        expect(destroyed.state).toBe("resolved");
-        expect(traffic).toEqual(["goodbye Leaving"]);
-        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+        assert.equal(destroyed.state, "resolved");
+        assert.deepEqual(traffic, ["goodbye Leaving"]);
+        assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
       });
 
       it("by end() whose goodbye fails on every socket leaves nothing for a later shutdown() to withdraw", async () => {
@@ -1226,21 +1284,21 @@ describe(Responder, () => {
         const { service } = await makeAnnouncedChainService(internals, "Leaving");
         const traffic = recordTraffic(server);
 
-        jest.spyOn(console, "log").mockImplementation(() => { /* swallow */ });
-        server.send.mockImplementationOnce(async () => failedSend);
+        mock.method(console, "log", () => { /* swallow */ });
+        server.send.mock.mockImplementationOnce(async () => failedSend);
 
         const ended = track(service.end());
 
         await advance(10);
-        expect(ended.state).toBe("resolved");
-        expect(internals.servicesWithRecordsOut.size).toBe(0);
+        assert.equal(ended.state, "resolved");
+        assert.equal(internals.servicesWithRecordsOut.size, 0);
 
         const shutdown = track(internals.shutdown());
 
         await advance(10);
-        expect(shutdown.state).toBe("resolved");
-        expect(server.send).toHaveBeenCalledTimes(1);
-        expect(traffic).toEqual(["server shut down"]);
+        assert.equal(shutdown.state, "resolved");
+        assert.equal(server.send.mock.callCount(), 1);
+        assert.deepEqual(traffic, ["server shut down"]);
       });
 
       it("by shutdown() waits until every reference to the Responder is released", async () => {
@@ -1254,14 +1312,14 @@ describe(Responder, () => {
         const first = track(internals.shutdown());
 
         await advance(10);
-        expect(first.state).toBe("resolved");
-        expect(traffic).toEqual([]);
+        assert.equal(first.state, "resolved");
+        assert.deepEqual(traffic, []);
 
         const second = track(internals.shutdown());
 
         await advance(10);
-        expect(second.state).toBe("resolved");
-        expect(traffic).toEqual([ "goodbye Shared", "server shut down" ]);
+        assert.equal(second.state, "resolved");
+        assert.deepEqual(traffic, [ "goodbye Shared", "server shut down" ]);
       });
 
       // Takes an announced service off the network by a network change, with another service being probed, so it waits for its turn to be probed again.
@@ -1286,81 +1344,87 @@ describe(Responder, () => {
           return ServiceState.PROBING;
         } ],
         [ "waiting to retry its announcement", async (internals, server, service) => {
-          server.send.mockImplementationOnce(async () => failedSend);
+          server.send.mock.mockImplementationOnce(async () => failedSend);
           service.handleNetworkInterfaceUpdate({ added: [] });
           await advance(800);
           return ServiceState.UNANNOUNCED;
         } ],
       ];
 
-      it.each(placesWithRecordsOut)("by end() while the service is %s sends one goodbye, which a second end() joins", async (_, place) => {
-        const { internals, server } = makeChainResponder();
-        const { service } = await makeAnnouncedChainService(internals, "Leaving");
-        const traffic = recordTraffic(server);
+      for (const [ label, place ] of placesWithRecordsOut) {
+        it(`by end() while the service is ${label} sends one goodbye, which a second end() joins`, async () => {
+          const { internals, server } = makeChainResponder();
+          const { service } = await makeAnnouncedChainService(internals, "Leaving");
+          const traffic = recordTraffic(server);
 
-        expect(await place(internals, server, service)).toBe(service.serviceState);
+          assert.equal(await place(internals, server, service), service.serviceState);
 
-        const first = track(service.end());
+          const first = track(service.end());
 
-        // The handlers of whatever the first call cancelled run before the second.
-        await drainJobs();
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+          // The handlers of whatever the first call cancelled run before the second.
+          await drainJobs();
+          assert.equal(service.serviceState, ServiceState.ANNOUNCING);
 
-        const second = track(service.end());
+          const second = track(service.end());
 
-        await advance(10);
-        expect([ first.state, second.state ]).toEqual([ "resolved", "resolved" ]);
+          await advance(10);
+          assert.deepEqual([ first.state, second.state ], [ "resolved", "resolved" ]);
 
-        await advance(10000);
-        expect(traffic.filter(entry => entry.endsWith("Leaving"))).toEqual(["goodbye Leaving"]);
-        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-        expect(internals.servicesWithRecordsOut.has(service)).toBe(false);
-      });
+          await advance(10000);
+          assert.deepEqual(traffic.filter(entry => entry.endsWith("Leaving")), ["goodbye Leaving"]);
+          assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+          assert.equal(internals.servicesWithRecordsOut.has(service), false);
+        });
+      }
 
-      it.each(placesWithRecordsOut)("by shutdown() while the service is %s sends the goodbye before the server shuts down", async (_, place) => {
-        const { internals, server } = makeChainResponder();
-        const { service } = await makeAnnouncedChainService(internals, "Leaving");
-        const traffic = recordTraffic(server);
+      for (const [ label, place ] of placesWithRecordsOut) {
+        it(`by shutdown() while the service is ${label} sends the goodbye before the server shuts down`, async () => {
+          const { internals, server } = makeChainResponder();
+          const { service } = await makeAnnouncedChainService(internals, "Leaving");
+          const traffic = recordTraffic(server);
 
-        await place(internals, server, service);
+          await place(internals, server, service);
 
-        const shutdown = track(internals.shutdown());
+          const shutdown = track(internals.shutdown());
 
-        await advance(10000);
-        expect(shutdown.state).toBe("resolved");
-        expect(traffic).toEqual([ "goodbye Leaving", "server shut down" ]);
-        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-      });
+          await advance(10000);
+          assert.equal(shutdown.state, "resolved");
+          assert.deepEqual(traffic, [ "goodbye Leaving", "server shut down" ]);
+          assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+        });
+      }
 
       /* A record of another name, a goodbye for the service's name (RFC 6762 10.1) and the service's own data, which another responder may hold as well (RFC 6762
        * 9), each leave the service its name. A probe takes any record of its name for an answer whatever the data, so a service being probed hears no copy of its
        * own.
        */
-      it.each(placesWithRecordsOut)("by end() while the service is %s sends one goodbye after responses that claim nothing of it", async (_, place) => {
-        const { internals, server } = makeChainResponder();
-        const { service } = makeChainService(internals, "Leaving", {}, addressed);
-        const respond = (...answers: ResourceRecord[]): void =>
-          internals.handleResponse(new DNSPacket({ additionals: [new ARecord("other.local.", "192.0.2.9", true)], answers, type: PacketType.RESPONSE }), endpoint);
+      for (const [ label, place ] of placesWithRecordsOut) {
+        it(`by end() while the service is ${label} sends one goodbye after responses that claim nothing of it`, async () => {
+          const { internals, server } = makeChainResponder();
+          const { service } = makeChainService(internals, "Leaving", {}, addressed);
+          const respond = (...answers: ResourceRecord[]): void =>
+            internals.handleResponse(new DNSPacket({ additionals: [new ARecord("other.local.", "192.0.2.9", true)], answers, type: PacketType.RESPONSE }), endpoint);
 
-        void service.advertise();
-        await advance(4000);
+          void service.advertise();
+          await advance(4000);
 
-        const traffic = recordTraffic(server);
-        const state = await place(internals, server, service);
+          const traffic = recordTraffic(server);
+          const state = await place(internals, server, service);
 
-        respond(new SRVRecord("Other._http._tcp.local.", "other.local.", 9999, true));
-        respond(new SRVRecord(service.getFQDN(), "other.local.", 9999, true, 0));
-        if (state !== ServiceState.PROBING) {
-          respond(service.srvRecord(), service.txtRecord(), ...service.allAddressRecords());
-        }
-        expect(service.serviceState).toBe(state);
+          respond(new SRVRecord("Other._http._tcp.local.", "other.local.", 9999, true));
+          respond(new SRVRecord(service.getFQDN(), "other.local.", 9999, true, 0));
+          if (state !== ServiceState.PROBING) {
+            respond(service.srvRecord(), service.txtRecord(), ...service.allAddressRecords());
+          }
+          assert.equal(service.serviceState, state);
 
-        const ended = track(service.end());
+          const ended = track(service.end());
 
-        await advance(10000);
-        expect(ended.state).toBe("resolved");
-        expect(traffic.filter(entry => entry.includes("Leaving"))).toEqual(["goodbye Leaving with addresses"]);
-      });
+          await advance(10000);
+          assert.equal(ended.state, "resolved");
+          assert.deepEqual(traffic.filter(entry => entry.includes("Leaving")), ["goodbye Leaving with addresses"]);
+        });
+      }
 
       /* The places an announced service is caught in where a goodbye would name records that are not its own to withdraw. The unique records of a goodbye tell
        * every cache to drop what it holds under their names (RFC 6762 10.2), the records of the host that won the name included, and a service that was
@@ -1370,67 +1434,71 @@ describe(Responder, () => {
         [ "in the delay after a conflict", async (internals, server, service) => {
           internals.handleResponse(conflictFor(service), endpoint);
           await drainJobs();
-          expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+          assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
         } ],
         [ "renamed while being probed again", async (internals, server, service) => {
           service.handleNetworkInterfaceUpdate({ added: [] });
           await advance(100);
           internals.handleResponse(conflictFor(service), endpoint);
-          expect(service.getFQDN()).toBe("Leaving (2)._http._tcp.local.");
-          expect(service.serviceState).toBe(ServiceState.PROBING);
+          assert.equal(service.getFQDN(), "Leaving (2)._http._tcp.local.");
+          assert.equal(service.serviceState, ServiceState.PROBING);
         } ],
         [ "queued to probe again, its name claimed meanwhile by an additional record", async (internals, server, service) => {
           // The first probe query of the service ahead is held for good, so that service keeps the queue and announces nothing.
-          server.sendQueryBroadcast.mockImplementationOnce(() => new Promise(() => undefined));
+          server.sendQueryBroadcast.mock.mockImplementationOnce(() => new Promise(() => undefined));
           await queueBehindAnother(internals, service);
           internals.handleResponse(conflictFor(service, "additionals"), endpoint);
-          expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+          assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
         } ],
         [ "waiting out the second after a lost tiebreak, its name claimed meanwhile", async (internals, server, service) => {
           service.handleNetworkInterfaceUpdate({ added: [] });
           await advance(100);
 
-          const queries = server.sendQueryBroadcast.mock.calls.length;
+          const queries = server.sendQueryBroadcast.mock.callCount();
 
           internals.handleQuery(winningProbeFor(service), endpoint);
           await advance(500);
           // No query followed the lost tiebreak, and the prober reads no response until its next one, so the claim renames nothing.
-          expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(queries);
+          assert.equal(server.sendQueryBroadcast.mock.callCount(), queries);
           internals.handleResponse(conflictFor(service), endpoint);
-          expect(service.getFQDN()).toBe("Leaving._http._tcp.local.");
-          expect(service.serviceState).toBe(ServiceState.PROBING);
+          assert.equal(service.getFQDN(), "Leaving._http._tcp.local.");
+          assert.equal(service.serviceState, ServiceState.PROBING);
         } ],
       ];
 
-      it.each(placesWithNothingToWithdraw)("by end() while the service is %s sends nothing", async (_, place) => {
-        const { internals, server } = makeChainResponder();
-        const { service } = await makeAnnouncedChainService(internals, "Leaving");
-        const traffic = recordTraffic(server);
+      for (const [ label, place ] of placesWithNothingToWithdraw) {
+        it(`by end() while the service is ${label} sends nothing`, async () => {
+          const { internals, server } = makeChainResponder();
+          const { service } = await makeAnnouncedChainService(internals, "Leaving");
+          const traffic = recordTraffic(server);
 
-        await place(internals, server, service);
+          await place(internals, server, service);
 
-        const ended = track(service.end());
+          const ended = track(service.end());
 
-        await advance(10000);
-        expect(ended.state).toBe("resolved");
-        expect(traffic).toEqual([]);
-        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-        expect(internals.servicesWithRecordsOut.size).toBe(0);
-      });
+          await advance(10000);
+          assert.equal(ended.state, "resolved");
+          assert.deepEqual(traffic, []);
+          assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+          assert.equal(internals.servicesWithRecordsOut.size, 0);
+        });
+      }
 
-      it.each(placesWithNothingToWithdraw)("by shutdown() while the service is %s only shuts the server down", async (_, place) => {
-        const { internals, server } = makeChainResponder();
-        const { service } = await makeAnnouncedChainService(internals, "Leaving");
-        const traffic = recordTraffic(server);
+      for (const [ label, place ] of placesWithNothingToWithdraw) {
+        it(`by shutdown() while the service is ${label} only shuts the server down`, async () => {
+          const { internals, server } = makeChainResponder();
+          const { service } = await makeAnnouncedChainService(internals, "Leaving");
+          const traffic = recordTraffic(server);
 
-        await place(internals, server, service);
+          await place(internals, server, service);
 
-        const shutdown = track(internals.shutdown());
+          const shutdown = track(internals.shutdown());
 
-        await advance(10000);
-        expect(shutdown.state).toBe("resolved");
-        expect(traffic).toEqual(["server shut down"]);
-      });
+          await advance(10000);
+          assert.equal(shutdown.state, "resolved");
+          assert.deepEqual(traffic, ["server shut down"]);
+        });
+      }
 
       it("by end() in the call where another host claims the name of the announcing service sends no goodbye", async () => {
         const { internals, server } = makeChainResponder();
@@ -1439,16 +1507,16 @@ describe(Responder, () => {
 
         void service.advertise();
         await advance(800);
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+        assert.equal(service.serviceState, ServiceState.ANNOUNCING);
 
         internals.handleResponse(conflictFor(service), endpoint);
 
         const ended = track(service.end());
 
         await advance(10000);
-        expect(ended.state).toBe("resolved");
-        expect(traffic).toEqual(["announcement Leaving"]);
-        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+        assert.equal(ended.state, "resolved");
+        assert.deepEqual(traffic, ["announcement Leaving"]);
+        assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
       });
 
       it("by end() whose goodbye is being sent when another host claims the name has a shutdown() wait for it", async () => {
@@ -1457,24 +1525,24 @@ describe(Responder, () => {
         let releaseGoodbye = (): void => undefined;
 
         recordTraffic(server);
-        server.send.mockImplementationOnce(() => new Promise(resolve => {
+        server.send.mock.mockImplementationOnce(() => new Promise(resolve => {
           releaseGoodbye = () => resolve({ interface: "en0", status: "fulfilled" });
         }));
 
         const ended = track(service.end());
 
         await advance(0);
-        expect(server.send).toHaveBeenCalledTimes(1);
+        assert.equal(server.send.mock.callCount(), 1);
         internals.handleResponse(conflictFor(service), endpoint);
 
         void internals.shutdown();
         await advance(10);
-        expect(server.shutdown).not.toHaveBeenCalled();
+        assert.equal(server.shutdown.mock.callCount(), 0);
 
         releaseGoodbye();
         await drainJobs();
-        expect(ended.state).toBe("resolved");
-        expect(server.shutdown).toHaveBeenCalledTimes(1);
+        assert.equal(ended.state, "resolved");
+        assert.equal(server.shutdown.mock.callCount(), 1);
       });
 
       describe("by end() in the call where a rename while being probed again fits no name", () => {
@@ -1494,12 +1562,12 @@ describe(Responder, () => {
 
           service.handleNetworkInterfaceUpdate({ added: [] });
           await advance(100);
-          expect(service.serviceState).toBe(ServiceState.PROBING);
+          assert.equal(service.serviceState, ServiceState.PROBING);
 
           const claim = (): void => {
             internals.handleResponse(conflictFor(service), endpoint);
-            expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-            expect(internals.currentProber?.getService()).toBe(service);
+            assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+            assert.equal(internals.currentProber?.getService(), service);
           };
 
           return { callbacks, claim, internals, server, service, traffic };
@@ -1513,14 +1581,14 @@ describe(Responder, () => {
           const ended = track(service.end());
 
           await advance(10);
-          expect(ended.state).toBe("resolved");
-          expect(callbacks[1]).not.toHaveBeenCalled();
+          assert.equal(ended.state, "resolved");
+          assert.equal(callbacks[1].mock.callCount(), 0);
 
           await advance(10000);
-          expect(callbacks.map(callback => callback.mock.calls)).toEqual([ [[]], [[]] ]);
-          expect(traffic).toEqual([]);
-          expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-          expect(internals.servicesWithRecordsOut.size).toBe(0);
+          assert.deepEqual(callbacks.map(callback => callback.mock.calls.map(call => call.arguments)), [ [[]], [[]] ]);
+          assert.deepEqual(traffic, []);
+          assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+          assert.equal(internals.servicesWithRecordsOut.size, 0);
         });
 
         it("lets go of the prober at once, and a later advertise() probes", async () => {
@@ -1530,18 +1598,18 @@ describe(Responder, () => {
 
           const ended = track(service.end());
 
-          expect(internals.currentProber).toBeUndefined();
+          assert.equal(internals.currentProber, undefined);
           await advance(10);
-          expect(ended.state).toBe("resolved");
+          assert.equal(ended.state, "resolved");
 
-          server.sendQueryBroadcast.mockClear();
+          server.sendQueryBroadcast.mock.resetCalls();
 
           const advertised = track(service.advertise());
 
           await advance(1000);
-          expect(advertised.state).toBe("resolved");
-          expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(3);
-          expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+          assert.equal(advertised.state, "resolved");
+          assert.equal(server.sendQueryBroadcast.mock.callCount(), 3);
+          assert.equal(service.serviceState, ServiceState.ANNOUNCING);
         });
       });
 
@@ -1568,18 +1636,18 @@ describe(Responder, () => {
           const { internals, service, successor, traffic } = await succession();
 
           await advance(1600);
-          expect([ service.serviceState, successor.serviceState ]).toEqual([ ServiceState.UNANNOUNCED, ServiceState.ANNOUNCING ]);
+          assert.deepEqual([ service.serviceState, successor.serviceState ], [ ServiceState.UNANNOUNCED, ServiceState.ANNOUNCING ]);
 
           const ended = track(service.end());
 
           await advance(10000);
-          expect(ended.state).toBe("resolved");
-          expect(traffic).not.toContain("goodbye Leaving");
-          expect(successor.serviceState).toBe(ServiceState.ANNOUNCED);
+          assert.equal(ended.state, "resolved");
+          assert.ok(!traffic.includes("goodbye Leaving"));
+          assert.equal(successor.serviceState, ServiceState.ANNOUNCED);
 
           void internals.shutdown();
           await advance(10);
-          expect(traffic.filter(entry => entry === "goodbye Leaving")).toHaveLength(1);
+          assert.equal(traffic.filter(entry => entry === "goodbye Leaving").length, 1);
         });
 
         it("by end() just before that announcement has a shutdown() wait for the goodbye being sent", async () => {
@@ -1587,50 +1655,52 @@ describe(Responder, () => {
           let releaseGoodbye = (): void => undefined;
 
           await advance(1499);
-          server.send.mockImplementationOnce(() => new Promise(resolve => {
+          server.send.mock.mockImplementationOnce(() => new Promise(resolve => {
             releaseGoodbye = () => resolve({ interface: "en0", status: "fulfilled" });
           }));
 
           const ended = track(service.end());
 
           await advance(10);
-          expect(successor.serviceState).toBe(ServiceState.ANNOUNCING);
-          expect(ended.state).toBe("pending");
+          assert.equal(successor.serviceState, ServiceState.ANNOUNCING);
+          assert.equal(ended.state, "pending");
 
           void internals.shutdown();
           await advance(10);
-          expect(traffic).toContain("goodbye Leaving");
-          expect(server.shutdown).not.toHaveBeenCalled();
+          assert.ok(traffic.includes("goodbye Leaving"));
+          assert.equal(server.shutdown.mock.callCount(), 0);
 
           releaseGoodbye();
           await drainJobs();
-          expect(ended.state).toBe("resolved");
-          expect(server.shutdown).toHaveBeenCalledTimes(1);
+          assert.equal(ended.state, "resolved");
+          assert.equal(server.shutdown.mock.callCount(), 1);
         });
       });
 
-      it.each<[string, (service: CiaoService, internals: ChainResponder) => Promise<void>, string[]]>([
+      for (const [ label, withdraw, expected ] of [
         [ "end()", service => service.end(), [] ],
         [ "shutdown()", (_, internals) => internals.shutdown(), ["server shut down"] ],
-      ])("by %s from a listener of the name change announces nothing", async (_, withdraw, expected) => {
-        const { internals, server } = makeChainResponder();
-        const traffic = recordTraffic(server);
-        const { service } = makeChainService(internals, "Kitchen");
-        const withdrawals: Settlement[] = [];
+      ] satisfies [string, (service: CiaoService, internals: ChainResponder) => Promise<void>, string[]][]) {
+        it(`by ${label} from a listener of the name change announces nothing`, async () => {
+          const { internals, server } = makeChainResponder();
+          const traffic = recordTraffic(server);
+          const { service } = makeChainService(internals, "Kitchen");
+          const withdrawals: Settlement[] = [];
 
-        service.on(ServiceEvent.NAME_CHANGED, () => withdrawals.push(track(withdraw(service, internals))));
+          service.on(ServiceEvent.NAME_CHANGED, () => withdrawals.push(track(withdraw(service, internals))));
 
-        const advertised = track(service.advertise());
+          const advertised = track(service.advertise());
 
-        // Another host holds the name, so the service is renamed and probed again, and the event follows once that probe succeeds.
-        await advance(100);
-        internals.handleResponse(conflictFor(service), endpoint);
-        await advance(10000);
-        expect(withdrawals.map(withdrawal => withdrawal.state)).toEqual(["resolved"]);
-        expect(advertised.state).toBe("resolved");
-        expect(traffic).toEqual(expected);
-        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-      });
+          // Another host holds the name, so the service is renamed and probed again, and the event follows once that probe succeeds.
+          await advance(100);
+          internals.handleResponse(conflictFor(service), endpoint);
+          await advance(10000);
+          assert.deepEqual(withdrawals.map(withdrawal => withdrawal.state), ["resolved"]);
+          assert.equal(advertised.state, "resolved");
+          assert.deepEqual(traffic, expected);
+          assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+        });
+      }
 
       describe("of a service that shares its hostname and addresses with another (#20)", () => {
         async function announcedPair(): Promise<{ first: CiaoService; internals: ChainResponder; second: CiaoService; traffic: string[] }> {
@@ -1640,7 +1710,7 @@ describe(Responder, () => {
           void first.advertise();
           void second.advertise();
           await advance(6000);
-          expect([ first.serviceState, second.serviceState ]).toEqual([ ServiceState.ANNOUNCED, ServiceState.ANNOUNCED ]);
+          assert.deepEqual([ first.serviceState, second.serviceState ], [ ServiceState.ANNOUNCED, ServiceState.ANNOUNCED ]);
 
           return { first, internals, second, traffic: recordTraffic(server) };
         }
@@ -1650,26 +1720,28 @@ describe(Responder, () => {
 
           second.handleNetworkInterfaceUpdate({ added: [] });
           await advance(300);
-          expect(second.serviceState).toBe(ServiceState.PROBING);
+          assert.equal(second.serviceState, ServiceState.PROBING);
 
           void first.end();
           await advance(10);
-          expect(traffic).toEqual(["goodbye First"]);
+          assert.deepEqual(traffic, ["goodbye First"]);
         });
 
-        it.each([ "announced", "being probed again" ])("withdraws the addresses once, with the last goodbye, on a shutdown with the other %s", async state => {
-          const { internals, second, traffic } = await announcedPair();
+        for (const state of [ "announced", "being probed again" ]) {
+          it(`withdraws the addresses once, with the last goodbye, on a shutdown with the other ${state}`, async () => {
+            const { internals, second, traffic } = await announcedPair();
 
-          if (state === "being probed again") {
-            second.handleNetworkInterfaceUpdate({ added: [] });
-            await advance(300);
-            expect(second.serviceState).toBe(ServiceState.PROBING);
-          }
+            if (state === "being probed again") {
+              second.handleNetworkInterfaceUpdate({ added: [] });
+              await advance(300);
+              assert.equal(second.serviceState, ServiceState.PROBING);
+            }
 
-          void internals.shutdown();
-          await advance(10);
-          expect(traffic).toEqual([ "goodbye First", "goodbye Second with addresses", "server shut down" ]);
-        });
+            void internals.shutdown();
+            await advance(10);
+            assert.deepEqual(traffic, [ "goodbye First", "goodbye Second with addresses", "server shut down" ]);
+          });
+        }
       });
 
       /* Between the call that ends a probe or an announcement and the last handler waiting on it lie several promise jobs, each a place an end() can land. A
@@ -1677,32 +1749,34 @@ describe(Responder, () => {
        */
       const jobCounts = [ 0, 1, 2, 3, 4, 5, 6, 7, 8 ];
 
-      it.each(jobCounts)("by end() %d promise jobs after the last probe query settles, with a goodbye exactly when an announcement had started", async jobs => {
-        const { internals, server } = makeChainResponder();
-        const traffic = recordTraffic(server);
-        const { service } = makeChainService(internals, "Leaving");
-        const advertised = track(service.advertise());
-        let ended = undefined as Settlement | undefined;
-        let announcing = false;
+      for (const jobs of jobCounts) {
+        it(`by end() ${jobs} promise jobs after the last probe query settles, with a goodbye exactly when an announcement had started`, async () => {
+          const { internals, server } = makeChainResponder();
+          const traffic = recordTraffic(server);
+          const { service } = makeChainService(internals, "Leaving");
+          const advertised = track(service.advertise());
+          let ended = undefined as Settlement | undefined;
+          let announcing = false;
 
-        await advance(749);
-        expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(3);
+          await advance(749);
+          assert.equal(server.sendQueryBroadcast.mock.callCount(), 3);
 
-        jest.advanceTimersByTime(1);
-        await afterJobs(jobs, () => {
-          announcing = announceSpy.mock.calls.length > 0;
-          ended = track(service.end());
+          clock.advance(1);
+          await afterJobs(jobs, () => {
+            announcing = announceSpy.mock.callCount() > 0;
+            ended = track(service.end());
+          });
+
+          await advance(10000);
+          assert.equal(ended?.state, "resolved");
+          assert.equal(advertised.state, "resolved");
+          assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+          assert.deepEqual(traffic, announcing ? ["goodbye Leaving"] : []);
         });
+      }
 
-        await advance(10000);
-        expect(ended?.state).toBe("resolved");
-        expect(advertised.state).toBe("resolved");
-        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-        expect(traffic).toEqual(announcing ? ["goodbye Leaving"] : []);
-      });
-
-      it.each([ "resolves", "fails" ].flatMap(outcome => jobCounts.map((jobs): [number, string] => [ jobs, outcome ])))(
-        "by end() %d promise jobs after the last announcement %s settles with one goodbye", async (jobs, outcome) => {
+      for (const [ jobs, outcome ] of [ "resolves", "fails" ].flatMap(outcome => jobCounts.map((jobs): [number, string] => [ jobs, outcome ]))) {
+        it(`by end() ${jobs} promise jobs after the last announcement ${outcome} settles with one goodbye`, async () => {
           const { internals, server } = makeChainResponder();
           const traffic = recordTraffic(server);
           const { service } = makeChainService(internals, "Leaving");
@@ -1710,7 +1784,7 @@ describe(Responder, () => {
 
           void service.advertise();
           await advance(3000);
-          expect(traffic).toEqual([ "announcement Leaving", "announcement Leaving" ]);
+          assert.deepEqual(traffic, [ "announcement Leaving", "announcement Leaving" ]);
 
           settleThen(service.currentAnnouncer!, outcome === "resolves" ? "promiseResolve" : "promiseReject", () => void afterJobs(jobs, () => {
             ended = track(service.end());
@@ -1718,40 +1792,43 @@ describe(Responder, () => {
           traffic.length = 0;
 
           if (outcome === "fails") {
-            server.send.mockImplementationOnce(async () => failedSend);
+            server.send.mock.mockImplementationOnce(async () => failedSend);
           }
 
           await advance(20000);
-          expect(ended?.state).toBe("resolved");
-          expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-          expect(traffic).toEqual([ ...(outcome === "resolves" ? ["announcement Leaving"] : []), "goodbye Leaving" ]);
+          assert.equal(ended?.state, "resolved");
+          assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+          assert.deepEqual(traffic, [ ...(outcome === "resolves" ? ["announcement Leaving"] : []), "goodbye Leaving" ]);
         });
+      }
 
       // An end() nobody awaits is followed by an advertise() in the same tick, or a few promise jobs later, and the service is wanted again.
       describe("followed by advertise() leaves the service announced, with one goodbye between", () => {
         const returned = [ "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ];
 
-        it.each([ 0, 1, 2, 3 ])("%d promise jobs after an end() while announcing", async jobs => {
-          const { internals, server } = makeChainResponder();
-          const traffic = recordTraffic(server);
-          const { service } = makeChainService(internals, "Returning");
-          let advertised = undefined as Settlement | undefined;
+        for (const jobs of [ 0, 1, 2, 3 ]) {
+          it(`${jobs} promise jobs after an end() while announcing`, async () => {
+            const { internals, server } = makeChainResponder();
+            const traffic = recordTraffic(server);
+            const { service } = makeChainService(internals, "Returning");
+            let advertised = undefined as Settlement | undefined;
 
-          void service.advertise();
-          await advance(800);
-          traffic.length = 0;
+            void service.advertise();
+            await advance(800);
+            traffic.length = 0;
 
-          const ended = track(service.end());
+            const ended = track(service.end());
 
-          await afterJobs(jobs, () => {
-            advertised = track(service.advertise());
+            await afterJobs(jobs, () => {
+              advertised = track(service.advertise());
+            });
+            await advance(10000);
+
+            assert.deepEqual([ ended.state, advertised?.state ], [ "resolved", "resolved" ]);
+            assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+            assert.deepEqual(traffic, returned);
           });
-          await advance(10000);
-
-          expect([ ended.state, advertised?.state ]).toEqual([ "resolved", "resolved" ]);
-          expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
-          expect(traffic).toEqual(returned);
-        });
+        }
 
         it("while the goodbye is being sent", async () => {
           const { internals, server } = makeChainResponder();
@@ -1759,37 +1836,37 @@ describe(Responder, () => {
           const traffic = recordTraffic(server);
           let releaseGoodbye = (): void => undefined;
 
-          server.send.mockImplementationOnce(() => new Promise(resolve => {
+          server.send.mock.mockImplementationOnce(() => new Promise(resolve => {
             releaseGoodbye = () => resolve({ interface: "en0", status: "fulfilled" });
           }));
 
           const ended = track(service.end());
 
           await advance(0);
-          expect(server.send).toHaveBeenCalledTimes(1);
+          assert.equal(server.send.mock.callCount(), 1);
 
           const advertised = track(service.advertise());
 
           await drainJobs();
-          expect([ ended.state, advertised.state ]).toEqual([ "pending", "pending" ]);
+          assert.deepEqual([ ended.state, advertised.state ], [ "pending", "pending" ]);
 
           releaseGoodbye();
           await advance(10000);
-          expect([ ended.state, advertised.state ]).toEqual([ "resolved", "resolved" ]);
-          expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
+          assert.deepEqual([ ended.state, advertised.state ], [ "resolved", "resolved" ]);
+          assert.equal(service.serviceState, ServiceState.ANNOUNCED);
           // The held goodbye went to the held send, so what is recorded is all that followed it.
-          expect(traffic).toEqual(returned.slice(1));
+          assert.deepEqual(traffic, returned.slice(1));
         });
       });
 
       /* The end of whatever holds an announced service: the probe a network change starts, its last announcement and the packet correcting a ttl. The action
        * runs in the very call that ends it, ahead of every handler waiting on it.
        */
-      it.each<[string, (internals: ChainResponder, service: CiaoService, act: () => void) => Promise<void>]>([
+      for (const [ label, reachEnd ] of [
         [ "its repeated probe", async (_, service, act) => {
           service.handleNetworkInterfaceUpdate({ added: [] });
           await advance(749);
-          jest.advanceTimersByTime(1);
+          clock.advance(1);
           act();
         } ],
         [ "its last announcement", async (_, service, act) => {
@@ -1801,35 +1878,37 @@ describe(Responder, () => {
           internals.handleResponse(lowTTLFor(service), endpoint);
           settleThen(service.currentAnnouncer!, "promiseResolve", act);
         } ],
-      ])("by end() up to 3 promise jobs after the end of %s, with advertise() up to 3 after that, leaves the service announced", async (_, reachEnd) => {
-        const outcomes: unknown[] = [];
-        const expected: unknown[] = [];
+      ] satisfies [string, (internals: ChainResponder, service: CiaoService, act: () => void) => Promise<void>][]) {
+        it(`by end() up to 3 promise jobs after the end of ${label}, with advertise() up to 3 after that, leaves the service announced`, async () => {
+          const outcomes: unknown[] = [];
+          const expected: unknown[] = [];
 
-        for (const endJobs of [ 0, 1, 2, 3 ]) {
-          for (const advertiseJobs of [ 0, 1, 2, 3 ]) {
-            const { internals, server } = makeChainResponder();
-            const { service } = await makeAnnouncedChainService(internals, "Returning");
-            const traffic = recordTraffic(server);
-            const calls: Settlement[] = [];
+          for (const endJobs of [ 0, 1, 2, 3 ]) {
+            for (const advertiseJobs of [ 0, 1, 2, 3 ]) {
+              const { internals, server } = makeChainResponder();
+              const { service } = await makeAnnouncedChainService(internals, "Returning");
+              const traffic = recordTraffic(server);
+              const calls: Settlement[] = [];
 
-            await reachEnd(internals, service, () => void afterJobs(endJobs, () => {
-              calls.push(track(service.end()));
-              void afterJobs(advertiseJobs, () => calls.push(track(service.advertise())));
-            }));
-            await advance(10000);
+              await reachEnd(internals, service, () => void afterJobs(endJobs, () => {
+                calls.push(track(service.end()));
+                void afterJobs(advertiseJobs, () => calls.push(track(service.advertise())));
+              }));
+              await advance(10000);
 
-            outcomes.push({
-              advertiseJobs, endJobs, calls: calls.map(call => call.state), state: service.serviceState, withdrawn: traffic.slice(traffic.indexOf("goodbye Returning")),
-            });
-            expected.push({
-              advertiseJobs, endJobs, calls: [ "resolved", "resolved" ], state: ServiceState.ANNOUNCED,
-              withdrawn: [ "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ],
-            });
+              outcomes.push({
+                advertiseJobs, endJobs, calls: calls.map(call => call.state), state: service.serviceState, withdrawn: traffic.slice(traffic.indexOf("goodbye Returning")),
+              });
+              expected.push({
+                advertiseJobs, endJobs, calls: [ "resolved", "resolved" ], state: ServiceState.ANNOUNCED,
+                withdrawn: [ "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ],
+              });
+            }
           }
-        }
 
-        expect(outcomes).toEqual(expected);
-      });
+          assert.deepEqual(outcomes, expected);
+        });
+      }
 
       it("by end() while the packet correcting a ttl is being sent sends one goodbye, and the service stays withdrawn", async () => {
         const { internals, server } = makeChainResponder();
@@ -1838,40 +1917,42 @@ describe(Responder, () => {
 
         internals.handleResponse(lowTTLFor(service), endpoint);
         await advance(0);
-        expect(traffic).toEqual(["announcement Leaving"]);
+        assert.deepEqual(traffic, ["announcement Leaving"]);
         traffic.length = 0;
 
         internals.handleResponse(lowTTLFor(service), endpoint);
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+        assert.equal(service.serviceState, ServiceState.ANNOUNCING);
 
         const ended = track(service.end());
 
         await advance(10000);
-        expect(ended.state).toBe("resolved");
-        expect(traffic).toEqual(["goodbye Leaving"]);
-        expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+        assert.equal(ended.state, "resolved");
+        assert.deepEqual(traffic, ["goodbye Leaving"]);
+        assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
       });
 
-      it.each([ 0, 1, 2, 3 ])("by end() during the ttl packet, with advertise() %d promise jobs after it, leaves the service announced", async jobs => {
-        const { internals, server } = makeChainResponder();
-        const { service } = await makeAnnouncedChainService(internals, "Returning");
-        const traffic = recordTraffic(server);
-        let advertised = undefined as Settlement | undefined;
+      for (const jobs of [ 0, 1, 2, 3 ]) {
+        it(`by end() during the ttl packet, with advertise() ${jobs} promise jobs after it, leaves the service announced`, async () => {
+          const { internals, server } = makeChainResponder();
+          const { service } = await makeAnnouncedChainService(internals, "Returning");
+          const traffic = recordTraffic(server);
+          let advertised = undefined as Settlement | undefined;
 
-        internals.handleResponse(lowTTLFor(service), endpoint);
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+          internals.handleResponse(lowTTLFor(service), endpoint);
+          assert.equal(service.serviceState, ServiceState.ANNOUNCING);
 
-        const ended = track(service.end());
+          const ended = track(service.end());
 
-        await afterJobs(jobs, () => {
-          advertised = track(service.advertise());
+          await afterJobs(jobs, () => {
+            advertised = track(service.advertise());
+          });
+          await advance(10000);
+
+          assert.deepEqual([ ended.state, advertised?.state ], [ "resolved", "resolved" ]);
+          assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+          assert.deepEqual(traffic, [ "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ]);
         });
-        await advance(10000);
-
-        expect([ ended.state, advertised?.state ]).toEqual([ "resolved", "resolved" ]);
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
-        expect(traffic).toEqual([ "goodbye Returning", "announcement Returning", "announcement Returning", "announcement Returning" ]);
-      });
+      }
     });
 
     describe("in the job where an announcement fails", () => {
@@ -1886,8 +1967,8 @@ describe(Responder, () => {
 
         void service.advertise();
         await advance(749);
-        server.send.mockImplementationOnce(async () => failedSend);
-        announceSpy.mockImplementationOnce(function(this: Announcer) {
+        server.send.mock.mockImplementationOnce(async () => failedSend);
+        announceSpy.mock.mockImplementationOnce(function(this: Announcer) {
           const announcement = realAnnounce.call(this);
 
           settleThen(this, "promiseReject", () => act(internals, service));
@@ -1905,46 +1986,46 @@ describe(Responder, () => {
         });
 
         await advance(10000);
-        expect(advertised?.state).toBe("resolved");
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
-        expect(traffic).toEqual([ "announcement Failing", "announcement Failing", "announcement Failing" ]);
+        assert.equal(advertised?.state, "resolved");
+        assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+        assert.deepEqual(traffic, [ "announcement Failing", "announcement Failing", "announcement Failing" ]);
       });
 
       it("a republish calls back without an error, and the service is announced", async () => {
-        const callback = jest.fn();
+        const callback = mock.fn();
         let republished = undefined as Settlement | undefined;
         const { service, traffic } = await whenAnnouncementFails((internals, failing) => {
           republished = track(internals.republishService(failing, callback));
         });
 
         await advance(10000);
-        expect(republished?.state).toBe("resolved");
-        expect(callback.mock.calls).toEqual([[]]);
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCED);
-        expect(traffic).toEqual([ "announcement Failing", "announcement Failing", "announcement Failing" ]);
+        assert.equal(republished?.state, "resolved");
+        assert.deepEqual(callback.mock.calls.map(call => call.arguments), [[]]);
+        assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+        assert.deepEqual(traffic, [ "announcement Failing", "announcement Failing", "announcement Failing" ]);
       });
     });
 
     it("the republish delayed after a conflict leaves alone an advertisement made meanwhile", async () => {
       const { internals } = makeChainResponder();
       const { service } = await makeAnnouncedChainService(internals, "Conflicted");
-      const cancelSpy = jest.spyOn(Announcer.prototype, "cancel");
-      const callback = jest.fn();
+      const cancelSpy = mock.method(Announcer.prototype, "cancel");
+      const callback = mock.fn();
       const republished = track(internals.republishService(service, callback, true));
       const advertised = track(service.advertise());
 
       // The advertisement probes for 750 ms and is announcing by the time the republish falls due at one second.
       await advance(900);
-      expect(advertised.state).toBe("resolved");
-      expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+      assert.equal(advertised.state, "resolved");
+      assert.equal(service.serviceState, ServiceState.ANNOUNCING);
 
       const announcer = service.currentAnnouncer;
 
       await advance(200);
-      expect(republished.state).toBe("resolved");
-      expect(callback.mock.calls).toEqual([[]]);
-      expect(cancelSpy).not.toHaveBeenCalled();
-      expect(service.currentAnnouncer).toBe(announcer);
+      assert.equal(republished.state, "resolved");
+      assert.deepEqual(callback.mock.calls.map(call => call.arguments), [[]]);
+      assert.equal(cancelSpy.mock.callCount(), 0);
+      assert.equal(service.currentAnnouncer, announcer);
     });
 
     it("a second shutdown() changes nothing: it leaves a newer Responder with the same options registered, and shuts the server down once", async () => {
@@ -1958,15 +2039,15 @@ describe(Responder, () => {
         const firstShutdown = old.internals.shutdown();
 
         await firstShutdown;
-        expect(instances.has("")).toBe(false);
+        assert.equal(instances.has(""), false);
 
         // getResponder() registers a new Responder under the options the old one had.
         instances.set("", newer.internals);
 
-        expect(old.internals.shutdown()).toBe(firstShutdown);
+        assert.equal(old.internals.shutdown(), firstShutdown);
         await drainJobs();
-        expect(instances.get("")).toBe(newer.internals);
-        expect(old.server.shutdown).toHaveBeenCalledTimes(1);
+        assert.equal(instances.get(""), newer.internals);
+        assert.equal(old.server.shutdown.mock.callCount(), 1);
       } finally {
         instances.delete("");
       }
@@ -1976,26 +2057,26 @@ describe(Responder, () => {
       const { internals, server } = makeChainResponder();
       const { callbacks, service } = makeChainService(internals, "Retrying");
 
-      server.sendQueryBroadcast.mockImplementation(async () => [failedSend]);
+      server.sendQueryBroadcast.mock.mockImplementation(async () => [failedSend]);
 
       const advertised = track(service.advertise());
 
       await advance(0);
-      expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(1);
-      expect(jest.getTimerCount()).toBe(1);
+      assert.equal(server.sendQueryBroadcast.mock.callCount(), 1);
+      assert.equal(clock.timerCount, 1);
 
       const shutdown = track(internals.shutdown());
 
       await drainJobs();
 
-      expect(advertised.state).toBe("resolved");
-      expect(callbacks[0].mock.calls).toEqual([[]]);
-      expect(shutdown.state).toBe("resolved");
-      expect(server.shutdown).toHaveBeenCalledTimes(1);
-      expect(jest.getTimerCount()).toBe(0);
+      assert.equal(advertised.state, "resolved");
+      assert.deepEqual(callbacks[0].mock.calls.map(call => call.arguments), [[]]);
+      assert.equal(shutdown.state, "resolved");
+      assert.equal(server.shutdown.mock.callCount(), 1);
+      assert.equal(clock.timerCount, 0);
 
       await advance(5000);
-      expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(1);
+      assert.equal(server.sendQueryBroadcast.mock.callCount(), 1);
     });
 
     it("shutdown() with one goodbye failing and one still pending sends the pending goodbye before the server shuts down, then rejects", async () => {
@@ -2010,34 +2091,33 @@ describe(Responder, () => {
       };
 
       // The goodbyes go out on one bound interface in the order the services were announced: the first fails at once, the second is held.
-      server.getBoundInterfaceNames.mockReturnValue(["en0"]);
-      server.send
-        .mockImplementationOnce(async () => failedSend)
-        .mockImplementationOnce(() => new Promise(resolve => {
-          releasePendingGoodbye = resolve;
-        }));
-      server.shutdown.mockImplementation(() => {
+      server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
+      server.send.mock.mockImplementationOnce(async () => failedSend, 0);
+      server.send.mock.mockImplementationOnce(() => new Promise(resolve => {
+        releasePendingGoodbye = resolve;
+      }), 1);
+      server.shutdown.mock.mockImplementation(() => {
         order.push("server shut down");
       });
 
       const shutdown = track(internals.shutdown());
 
       await advance(0);
-      expect(server.send).toHaveBeenCalledTimes(2);
-      expect(server.shutdown).not.toHaveBeenCalled();
-      expect(shutdown.state).toBe("pending");
+      assert.equal(server.send.mock.callCount(), 2);
+      assert.equal(server.shutdown.mock.callCount(), 0);
+      assert.equal(shutdown.state, "pending");
 
       order.push("pending goodbye sent");
       releasePendingGoodbye({ interface: "en0", status: "fulfilled" });
       await drainJobs();
 
-      expect(order).toEqual([ "pending goodbye sent", "server shut down" ]);
-      expect(shutdown.state).toBe("rejected");
-      expect(shutdown.reason).toEqual(new Error("Goodbye failed as of socket errors!"));
+      assert.deepEqual(order, [ "pending goodbye sent", "server shut down" ]);
+      assert.equal(shutdown.state, "rejected");
+      assert.deepEqual(shutdown.reason, new Error("Goodbye failed as of socket errors!"));
 
       // Each goodbye's send races a timeout that expires on its own, so the row reads the timers once that has passed.
       await advance(MDNSServer.SEND_TIMEOUT);
-      expect(jest.getTimerCount()).toBe(0);
+      assert.equal(clock.timerCount, 0);
     });
 
     it("shutdown() while advertisements are queued behind a probing service: none of them probes, and every advertise() resolves", async () => {
@@ -2047,91 +2127,91 @@ describe(Responder, () => {
       const advertisements = [ probing, ...queued ].map(service => track(service.advertise()));
 
       await advance(0);
-      expect(probing.serviceState).toBe(ServiceState.PROBING);
+      assert.equal(probing.serviceState, ServiceState.PROBING);
 
       void internals.shutdown();
       await drainJobs();
 
-      expect(advertisements.map(advertisement => advertisement.state)).toEqual([ "resolved", "resolved", "resolved" ]);
+      assert.deepEqual(advertisements.map(advertisement => advertisement.state), [ "resolved", "resolved", "resolved" ]);
 
       await advance(5000);
 
-      expect(probedNames(server)).toEqual(["Probing"]);
-      expect(announceSpy).not.toHaveBeenCalled();
-      expect([ probing, ...queued ].map(service => service.serviceState)).toEqual([ ServiceState.UNANNOUNCED, ServiceState.UNANNOUNCED, ServiceState.UNANNOUNCED ]);
-      expect(jest.getTimerCount()).toBe(0);
+      assert.deepEqual(probedNames(server), ["Probing"]);
+      assert.equal(announceSpy.mock.callCount(), 0);
+      assert.deepEqual([ probing, ...queued ].map(service => service.serviceState), [ ServiceState.UNANNOUNCED, ServiceState.UNANNOUNCED, ServiceState.UNANNOUNCED ]);
+      assert.equal(clock.timerCount, 0);
     });
 
     it("end() with a probe query in flight, then an immediate advertise(): the cancelled Prober sends nothing more and renames nothing", async () => {
       const { internals, server } = makeChainResponder();
-      const sendProbeRequest = jest.spyOn(Prober.prototype as unknown as { sendProbeRequest(): void }, "sendProbeRequest");
+      const sendProbeRequest = mock.method(Prober.prototype as unknown as { sendProbeRequest(): void }, "sendProbeRequest");
       const { service } = makeChainService(internals, "Kitchen");
       // An announced service under the same name, so a conflict check by any Prober renames the probing service.
       const twin = new CiaoService(networkManager, { name: "Kitchen", port: 4712, type: "http" });
-      const nameChanges = jest.fn();
+      const nameChanges = mock.fn();
       let releaseCancelledSend: (results: TimedSendResult[]) => void = () => {
         throw new Error("The cancelled Prober sent no probe query.");
       };
 
       service.on(ServiceEvent.NAME_CHANGED, nameChanges);
       internals.announcedServices.set(twin.getLowerCasedFQDN(), twin);
-      server.sendQueryBroadcast.mockImplementationOnce(() => new Promise(resolve => {
+      server.sendQueryBroadcast.mock.mockImplementationOnce(() => new Promise(resolve => {
         releaseCancelledSend = resolve;
       }));
 
       void service.advertise();
       await advance(0);
 
-      const cancelledProber = sendProbeRequest.mock.contexts[0];
+      const cancelledProber = sendProbeRequest.mock.calls[0].this;
 
       await service.end();
       void service.advertise();
       await drainJobs();
-      expect(service.serviceState).toBe(ServiceState.PROBING);
+      assert.equal(service.serviceState, ServiceState.PROBING);
       // The new Prober's first query is due at once and has not gone out, so this is its timer and nothing else.
-      expect(jest.getTimerCount()).toBe(1);
+      assert.equal(clock.timerCount, 1);
 
       releaseCancelledSend([]);
       await drainJobs();
 
-      expect(service.getFQDN()).toBe("Kitchen._http._tcp.local.");
-      expect(jest.getTimerCount()).toBe(1);
+      assert.equal(service.getFQDN(), "Kitchen._http._tcp.local.");
+      assert.equal(clock.timerCount, 1);
 
       // The new Prober's own conflict check renames the service, once.
       await advance(5000);
-      expect(sendProbeRequest.mock.contexts.filter(context => context === cancelledProber)).toHaveLength(1);
-      expect(nameChanges.mock.calls).toEqual([["Kitchen (2)"]]);
+      assert.equal(sendProbeRequest.mock.calls.filter(call => call.this === cancelledProber).length, 1);
+      assert.deepEqual(nameChanges.mock.calls.map(call => call.arguments), [["Kitchen (2)"]]);
     });
 
     describe("a republish", () => {
-      let exitSpy: jest.SpiedFunction<typeof process.exit>;
+      let exitSpy: Mock<typeof process.exit>;
 
       beforeEach(() => {
-        exitSpy = jest.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+        exitSpy = mock.method(process, "exit", (() => undefined) as never);
       });
 
       it("after a conflict, with its delay pending when shutdown() lands, calls back with no error and probes nothing", async () => {
         const { internals, server } = makeChainResponder();
         const { service } = await makeAnnouncedChainService(internals, "Conflicted");
         const traffic = recordTraffic(server);
-        const callback = jest.fn();
-        const probesBefore = server.sendQueryBroadcast.mock.calls.length;
+        const callback = mock.fn();
+        const probesBefore = server.sendQueryBroadcast.mock.callCount();
 
         void internals.republishService(service, callback, true);
         await drainJobs();
-        expect(jest.getTimerCount()).toBe(1);
+        assert.equal(clock.timerCount, 1);
 
         void internals.shutdown();
         await drainJobs();
 
-        expect(callback.mock.calls).toEqual([[]]);
+        assert.deepEqual(callback.mock.calls.map(call => call.arguments), [[]]);
 
         // The republish is called without the conflict that leads to it, which would leave nothing to withdraw, so the records are still out and the
         // shutdown says goodbye for them.
         await advance(0);
-        expect(traffic).toEqual([ "goodbye Conflicted", "server shut down" ]);
-        expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(probesBefore);
-        expect(jest.getTimerCount()).toBe(0);
+        assert.deepEqual(traffic, [ "goodbye Conflicted", "server shut down" ]);
+        assert.equal(server.sendQueryBroadcast.mock.callCount(), probesBefore);
+        assert.equal(clock.timerCount, 0);
       });
 
       it("after a network change, queued behind a probing service when shutdown() lands, calls back with no error and probes nothing", async () => {
@@ -2141,18 +2221,18 @@ describe(Responder, () => {
 
         void probing.advertise();
         await advance(0);
-        expect(probing.serviceState).toBe(ServiceState.PROBING);
+        assert.equal(probing.serviceState, ServiceState.PROBING);
 
         changed.service.handleNetworkInterfaceUpdate({ added: [] });
         await drainJobs();
-        expect(changed.service.serviceState).toBe(ServiceState.UNANNOUNCED);
+        assert.equal(changed.service.serviceState, ServiceState.UNANNOUNCED);
 
         void internals.shutdown();
         await drainJobs();
 
-        expect(changed.callbacks.map(callback => callback.mock.calls)).toEqual([ [[]], [[]] ]);
-        expect(exitSpy).not.toHaveBeenCalled();
-        expect(probedNames(server)).toEqual([ "Changed", "Changed", "Changed", "Probing" ]);
+        assert.deepEqual(changed.callbacks.map(callback => callback.mock.calls.map(call => call.arguments)), [ [[]], [[]] ]);
+        assert.equal(exitSpy.mock.callCount(), 0);
+        assert.deepEqual(probedNames(server), [ "Changed", "Changed", "Changed", "Probing" ]);
       });
 
       it("after a network change, outside shutdown, probes and announces the service again", async () => {
@@ -2162,78 +2242,78 @@ describe(Responder, () => {
         changed.service.handleNetworkInterfaceUpdate({ added: [] });
         await advance(1000);
 
-        expect(changed.callbacks.map(callback => callback.mock.calls)).toEqual([ [[]], [[]] ]);
-        expect(exitSpy).not.toHaveBeenCalled();
-        expect(probedNames(server)).toEqual([ "Changed", "Changed", "Changed", "Changed", "Changed", "Changed" ]);
-        expect(changed.service.serviceState).toBe(ServiceState.ANNOUNCING);
+        assert.deepEqual(changed.callbacks.map(callback => callback.mock.calls.map(call => call.arguments)), [ [[]], [[]] ]);
+        assert.equal(exitSpy.mock.callCount(), 0);
+        assert.deepEqual(probedNames(server), [ "Changed", "Changed", "Changed", "Changed", "Changed", "Changed" ]);
+        assert.equal(changed.service.serviceState, ServiceState.ANNOUNCING);
       });
     });
 
     it("a probe retry whose service a later advertise() has announced meanwhile calls back and leaves that announcement alone", async () => {
       const { internals, server } = makeChainResponder();
-      const cancelSpy = jest.spyOn(Announcer.prototype, "cancel");
+      const cancelSpy = mock.method(Announcer.prototype, "cancel");
       const { callbacks, service } = makeChainService(internals, "Retried");
 
-      server.sendQueryBroadcast.mockImplementationOnce(async () => [failedSend]);
+      server.sendQueryBroadcast.mock.mockImplementationOnce(async () => [failedSend]);
 
       const firstCall = track(service.advertise());
 
       await advance(100);
-      expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+      assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
 
       const secondCall = track(service.advertise());
 
       await advance(1000);
-      expect(secondCall.state).toBe("resolved");
-      expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+      assert.equal(secondCall.state, "resolved");
+      assert.equal(service.serviceState, ServiceState.ANNOUNCING);
 
       const announcer = service.currentAnnouncer;
 
       // The retry of the first call falls due at 2 s.
       await advance(1000);
 
-      expect(firstCall.state).toBe("resolved");
-      expect(callbacks.map(callback => callback.mock.calls)).toEqual([ [[]], [[]] ]);
-      expect(cancelSpy).not.toHaveBeenCalled();
-      expect(service.currentAnnouncer).toBe(announcer);
-      expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(4);
+      assert.equal(firstCall.state, "resolved");
+      assert.deepEqual(callbacks.map(callback => callback.mock.calls.map(call => call.arguments)), [ [[]], [[]] ]);
+      assert.equal(cancelSpy.mock.callCount(), 0);
+      assert.equal(service.currentAnnouncer, announcer);
+      assert.equal(server.sendQueryBroadcast.mock.callCount(), 4);
     });
 
     it("an announce retry whose service a later advertise() is announcing meanwhile leaves that announcement alone and probes nothing", async () => {
       const { internals, server } = makeChainResponder();
-      const cancelSpy = jest.spyOn(Announcer.prototype, "cancel");
-      const retrySpy = jest.spyOn(internals, "advertiseAfter");
+      const cancelSpy = mock.method(Announcer.prototype, "cancel");
+      const retrySpy = mock.method(internals, "advertiseAfter");
       const { callbacks, service } = makeChainService(internals, "Reannounced");
 
       // The first announcement goes out on one bound interface and fails there, at 750 ms once probing has finished, so its retry falls due at 2750 ms.
-      server.getBoundInterfaceNames.mockReturnValue(["en0"]);
-      server.send.mockImplementationOnce(async () => failedSend);
+      server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
+      server.send.mock.mockImplementationOnce(async () => failedSend);
 
       const firstCall = track(service.advertise());
 
       await advance(800);
-      expect(firstCall.state).toBe("resolved");
-      expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-      expect(retrySpy).toHaveBeenCalledTimes(1);
+      assert.equal(firstCall.state, "resolved");
+      assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+      assert.equal(retrySpy.mock.callCount(), 1);
 
       // The first call settled when announcing began, so only the retry's own promise shows that the retry ran before the reads below.
-      const retry = track(retrySpy.mock.results[0].value);
+      const retry = track(retrySpy.mock.calls[0].result!);
       const secondCall = track(service.advertise());
 
       await advance(1000);
-      expect(secondCall.state).toBe("resolved");
-      expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+      assert.equal(secondCall.state, "resolved");
+      assert.equal(service.serviceState, ServiceState.ANNOUNCING);
 
       const announcer = service.currentAnnouncer;
 
       await advance(1000);
 
-      expect(retry.state).toBe("resolved");
-      expect(callbacks.map(callback => callback.mock.calls)).toEqual([ [[]], [[]] ]);
-      expect(cancelSpy).not.toHaveBeenCalled();
-      expect(service.currentAnnouncer).toBe(announcer);
-      expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(6);
-      expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+      assert.equal(retry.state, "resolved");
+      assert.deepEqual(callbacks.map(callback => callback.mock.calls.map(call => call.arguments)), [ [[]], [[]] ]);
+      assert.equal(cancelSpy.mock.callCount(), 0);
+      assert.equal(service.currentAnnouncer, announcer);
+      assert.equal(server.sendQueryBroadcast.mock.callCount(), 6);
+      assert.equal(service.serviceState, ServiceState.ANNOUNCING);
     });
 
     /* A conflict with an announced service of the same name renames the probing one. Its Prober checks for that conflict once its first query is out, and
@@ -2244,7 +2324,7 @@ describe(Responder, () => {
         const { internals } = makeChainResponder();
         const { service } = makeChainService(internals, "a".repeat(61));
         const twin = new CiaoService(networkManager, { name: "a".repeat(61), port: 4712, type: "http" });
-        const nameChanges = jest.fn();
+        const nameChanges = mock.fn();
 
         service.on(ServiceEvent.NAME_CHANGED, nameChanges);
         internals.announcedServices.set(twin.getLowerCasedFQDN(), twin);
@@ -2253,10 +2333,10 @@ describe(Responder, () => {
 
         await advance(2000);
 
-        expect(advertised.state).toBe("resolved");
-        expect(nameChanges.mock.calls).toEqual([["a".repeat(59) + " (2)"]]);
-        expect(service.getFQDN()).toBe("a".repeat(59) + " (2)._http._tcp.local.");
-        expect(service.serviceState).toBe(ServiceState.ANNOUNCING);
+        assert.equal(advertised.state, "resolved");
+        assert.deepEqual(nameChanges.mock.calls.map(call => call.arguments), [["a".repeat(59) + " (2)"]]);
+        assert.equal(service.getFQDN(), "a".repeat(59) + " (2)._http._tcp.local.");
+        assert.equal(service.serviceState, ServiceState.ANNOUNCING);
       });
 
       // A domain of four 59-octet labels leaves an instance label two octets within the 255 of the FQDN, room for "a" and none for " (2)".
@@ -2266,7 +2346,7 @@ describe(Responder, () => {
         const stuck = makeChainService(internals, "a", { domain }).service;
         const twin = new CiaoService(networkManager, { domain, name: "a", port: 4712, type: "http" });
         const queued = makeChainService(internals, "Queued").service;
-        const probe = jest.spyOn(internals, "probe");
+        const probe = mock.method(internals, "probe");
         const before = [ stuck.getFQDN(), stuck.getHostname() ];
 
         internals.announcedServices.set(twin.getLowerCasedFQDN(), twin);
@@ -2276,29 +2356,28 @@ describe(Responder, () => {
 
         await advance(0);
 
-        const stuckProbe = track(probe.mock.results[0].value);
+        const stuckProbe = track(probe.mock.calls[0].result!);
 
         await advance(1000);
 
-        expect(stuckProbe.state).toBe("rejected");
-        expect(String(stuckProbe.reason)).toContain("The service name 'a' has no prefix that fits with the number ' (2)'");
-        expect([ stuck.getFQDN(), stuck.getHostname() ]).toEqual(before);
-        expect(stuck.serviceState).toBe(ServiceState.UNANNOUNCED);
-        expect(advertiseStuck.state).toBe("pending");
-        expect(advertiseQueued.state).toBe("resolved");
-        expect(queued.serviceState).toBe(ServiceState.ANNOUNCING);
+        assert.equal(stuckProbe.state, "rejected");
+        assert.ok(String(stuckProbe.reason).includes("The service name 'a' has no prefix that fits with the number ' (2)'"));
+        assert.deepEqual([ stuck.getFQDN(), stuck.getHostname() ], before);
+        assert.equal(stuck.serviceState, ServiceState.UNANNOUNCED);
+        assert.equal(advertiseStuck.state, "pending");
+        assert.equal(advertiseQueued.state, "resolved");
+        assert.equal(queued.serviceState, ServiceState.ANNOUNCING);
       });
     });
 
-    /* Node reports an unhandled rejection only after a real turn of the event loop, so this row runs on real timers and ends on one. The listener that
-     * reads it is jest-circus's own on the real process, which charges the rejection to the running test and fails it: a listener added through the
-     * test's process object never hears the event, as jest hands each test a copy of that object.
+    /* Node reports an unhandled rejection only after a real turn of the event loop, so this row runs on real timers and ends on one: the runner then hears the
+     * rejection while the row still runs and fails the row, where a later one would fail the file.
      */
     describe("announcement waits of a service", () => {
       const realTurn = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 10));
 
       beforeEach(() => {
-        jest.useRealTimers();
+        mock.reset();
       });
 
       it("updateTxt() and a network update after the last announcement raise no unhandled rejection when the announcer is then cancelled", async () => {
@@ -2307,8 +2386,8 @@ describe(Responder, () => {
         let announcementReason: unknown = undefined;
 
         // The one announcement goes out on a bound interface and its send is held, so the announcer has sent its last announcement and is pending.
-        server.getBoundInterfaceNames.mockReturnValue(["en0"]);
-        server.send.mockImplementation(() => new Promise(() => undefined));
+        server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
+        server.send.mock.mockImplementation(() => new Promise(() => undefined));
         service.rebuildServiceRecords();
         service.serviceState = ServiceState.ANNOUNCING;
 
@@ -2320,14 +2399,14 @@ describe(Responder, () => {
           announcementReason = reason;
         });
         await realTurn();
-        expect(announcer.hasSentLastAnnouncement()).toBe(true);
+        assert.equal(announcer.hasSentLastAnnouncement(), true);
 
         service.updateTxt({ version: "2" });
         service.handleNetworkInterfaceUpdate({ added: [] });
         await announcer.cancel();
         await realTurn();
 
-        expect(announcementReason).toBe(Announcer.CANCEL_REASON);
+        assert.equal(announcementReason, Announcer.CANCEL_REASON);
       });
     });
   });
@@ -2339,12 +2418,12 @@ describe(Responder, () => {
         .flatMap(packet => [ ...packet.answers.values(), ...packet.additionals.values() ]);
       const sections = (packets: DNSPacket[]) => packets.map(packet => ({ additionals: typesOf(packet.additionals), answers: typesOf(packet.answers) }));
 
-      expect(cnameRecords.filter(record => ([ RType.A, RType.AAAA, RType.SRV, RType.TXT ] as RType[]).includes(record.type))).toEqual([]);
-      expect(sections(answer(service.getHostname(), QType.ANY))).toEqual([{ additionals: [RType.NSEC], answers: [ RType.A, RType.AAAA ] }]);
-      expect(sections(answer(service.getFQDN(), QType.ANY)))
-        .toEqual([{ additionals: [ RType.A, RType.AAAA, RType.NSEC, RType.NSEC ], answers: [ RType.TXT, RType.SRV ] }]);
-      expect(sections(answer(service.getTypePTR(), QType.PTR)))
-        .toEqual([{ additionals: [ RType.TXT, RType.SRV, RType.A, RType.AAAA, RType.NSEC, RType.NSEC ], answers: [RType.PTR] }]);
+      assert.deepEqual(cnameRecords.filter(record => ([ RType.A, RType.AAAA, RType.SRV, RType.TXT ] as RType[]).includes(record.type)), []);
+      assert.deepEqual(sections(answer(service.getHostname(), QType.ANY)), [{ additionals: [RType.NSEC], answers: [ RType.A, RType.AAAA ] }]);
+      assert.deepEqual(sections(answer(service.getFQDN(), QType.ANY)),
+        [{ additionals: [ RType.A, RType.AAAA, RType.NSEC, RType.NSEC ], answers: [ RType.TXT, RType.SRV ] }]);
+      assert.deepEqual(sections(answer(service.getTypePTR(), QType.PTR)),
+        [{ additionals: [ RType.TXT, RType.SRV, RType.A, RType.AAAA, RType.NSEC, RType.NSEC ], answers: [RType.PTR] }]);
     });
 
     /* RFC 6762 6.1: a name the service owns uniquely answers a question for a type it holds no record of with an NSEC record, its bitmap the types that
@@ -2352,37 +2431,41 @@ describe(Responder, () => {
      */
     const MX = 15 as QType;
 
-    it.each<[string, Partial<NetworkInterface>, QType, RType[]]>([
+    for (const [ label, addresses, type, listed ] of [
       ["an AAAA question on an IPv4-only interface", { ipv4: "192.0.2.1" }, QType.AAAA, [RType.A]],
       ["an A question on an IPv6-only interface", { ipv6: "fe80::1" }, QType.A, [RType.AAAA]],
-    ])("%s gets one answer, the address NSEC listing the address type the interface carries", (_, addresses, type, listed) => {
-      const { answer, service } = makeAnsweringResponder(addresses);
-      const packets = answer(service.getHostname(), type);
-
-      expect(packets.map(packet => typesOf(packet.answers))).toEqual([[RType.NSEC]]);
-      expect(nsecTypesOf(packets[0].answers, service.getHostname())).toEqual(listed);
-    });
-
-    it.each<[string, Partial<NetworkInterface>, RType[]]>([
-      ["an interface carrying both address types", { ipv4: "192.0.2.1", ipv6: "fe80::1" }, [ RType.A, RType.AAAA ]],
-      ["an IPv4-only interface", { ipv4: "192.0.2.1" }, [RType.A]],
-    ])("an MX and a CNAME question on the hostname get the address NSEC as the answer on %s, listing its address types", (_, addresses, listed) => {
-      const { answer, service } = makeAnsweringResponder(addresses);
-
-      for (const type of [ MX, QType.CNAME ]) {
+    ] satisfies [string, Partial<NetworkInterface>, QType, RType[]][]) {
+      it(`${label} gets one answer, the address NSEC listing the address type the interface carries`, () => {
+        const { answer, service } = makeAnsweringResponder(addresses);
         const packets = answer(service.getHostname(), type);
 
-        expect(packets.map(packet => typesOf(packet.answers))).toEqual([[RType.NSEC]]);
-        expect(nsecTypesOf(packets[0].answers, service.getHostname())).toEqual(listed);
-      }
-    });
+        assert.deepEqual(packets.map(packet => typesOf(packet.answers)), [[RType.NSEC]]);
+        assert.deepEqual(nsecTypesOf(packets[0].answers, service.getHostname()), listed);
+      });
+    }
+
+    for (const [ label, addresses, listed ] of [
+      ["an interface carrying both address types", { ipv4: "192.0.2.1", ipv6: "fe80::1" }, [ RType.A, RType.AAAA ]],
+      ["an IPv4-only interface", { ipv4: "192.0.2.1" }, [RType.A]],
+    ] satisfies [string, Partial<NetworkInterface>, RType[]][]) {
+      it(`an MX and a CNAME question on the hostname get the address NSEC as the answer on ${label}, listing its address types`, () => {
+        const { answer, service } = makeAnsweringResponder(addresses);
+
+        for (const type of [ MX, QType.CNAME ]) {
+          const packets = answer(service.getHostname(), type);
+
+          assert.deepEqual(packets.map(packet => typesOf(packet.answers)), [[RType.NSEC]]);
+          assert.deepEqual(nsecTypesOf(packets[0].answers, service.getHostname()), listed);
+        }
+      });
+    }
 
     it("an MX question on the instance name gets the service NSEC as the answer, listing TXT and SRV", () => {
       const { answer, service } = makeAnsweringResponder({ ipv4: "192.0.2.1", ipv6: "fe80::1" });
       const packets = answer(service.getFQDN(), MX);
 
-      expect(packets.map(packet => typesOf(packet.answers))).toEqual([[RType.NSEC]]);
-      expect(nsecTypesOf(packets[0].answers, service.getFQDN())).toEqual([ RType.TXT, RType.SRV ]);
+      assert.deepEqual(packets.map(packet => typesOf(packet.answers)), [[RType.NSEC]]);
+      assert.deepEqual(nsecTypesOf(packets[0].answers, service.getFQDN()), [ RType.TXT, RType.SRV ]);
     });
 
     it("the address NSEC in the additionals of A, AAAA, SRV and PTR answers lists the address types of the asking interface alone", () => {
@@ -2391,10 +2474,10 @@ describe(Responder, () => {
       const additionalNSEC = (responder: ReturnType<typeof makeAnsweringResponder>, name: string, type: QType) =>
         nsecTypesOf(responder.answer(name, type)[0].additionals, responder.service.getHostname());
 
-      expect(additionalNSEC(ipv4Only, ipv4Only.service.getHostname(), QType.A)).toEqual([RType.A]);
-      expect(additionalNSEC(ipv6Only, ipv6Only.service.getHostname(), QType.AAAA)).toEqual([RType.AAAA]);
-      expect(additionalNSEC(ipv4Only, ipv4Only.service.getFQDN(), QType.SRV)).toEqual([RType.A]);
-      expect(additionalNSEC(ipv6Only, ipv6Only.service.getTypePTR(), QType.PTR)).toEqual([RType.AAAA]);
+      assert.deepEqual(additionalNSEC(ipv4Only, ipv4Only.service.getHostname(), QType.A), [RType.A]);
+      assert.deepEqual(additionalNSEC(ipv6Only, ipv6Only.service.getHostname(), QType.AAAA), [RType.AAAA]);
+      assert.deepEqual(additionalNSEC(ipv4Only, ipv4Only.service.getFQDN(), QType.SRV), [RType.A]);
+      assert.deepEqual(additionalNSEC(ipv6Only, ipv6Only.service.getTypePTR(), QType.PTR), [RType.AAAA]);
     });
 
     // The MDNSServer names an interface's IPv6 socket "<name>/6", and a question asked there is answered from the records of the interface it belongs to.
@@ -2402,15 +2485,15 @@ describe(Responder, () => {
       const { answer, service } = makeAnsweringResponder({ ipv4: "192.0.2.1", ipv6: "fe80::1" }, "en0/6");
       const packets = answer(service.getHostname(), QType.ANY);
 
-      expect(packets.map(packet => typesOf(packet.answers))).toEqual([[ RType.A, RType.AAAA ]]);
-      expect(nsecTypesOf(packets[0].additionals, service.getHostname())).toEqual([ RType.A, RType.AAAA ]);
+      assert.deepEqual(packets.map(packet => typesOf(packet.answers)), [[ RType.A, RType.AAAA ]]);
+      assert.deepEqual(nsecTypesOf(packets[0].additionals, service.getHostname()), [ RType.A, RType.AAAA ]);
     });
 
     it("an MX question on the type PTR name or a subtype PTR name gets no answer", () => {
       const { answer, service } = makeAnsweringResponder({ ipv4: "192.0.2.1", ipv6: "fe80::1" });
 
-      expect(answer(service.getTypePTR(), MX)).toEqual([]);
-      expect(answer(service.getLowerCasedSubtypePTRs()![0], MX)).toEqual([]);
+      assert.deepEqual(answer(service.getTypePTR(), MX), []);
+      assert.deepEqual(answer(service.getLowerCasedSubtypePTRs()![0], MX), []);
     });
   });
 });

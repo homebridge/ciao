@@ -1,9 +1,10 @@
-import { QType } from "./DNSPacket";
-import { Question } from "./Question";
-import { runRecordEncodingTest } from "./test-utils";
+import { describe, it } from "node:test";
+import { QType } from "./DNSPacket.ts";
+import { Question } from "./Question.ts";
+import { runRecordEncodingTest } from "./round-trip.helpers.ts";
 
 
-describe(Question, () => {
+describe("Question", () => {
   it("should run automatic coder tests", () => {
     runRecordEncodingTest(new Question("test.local.", QType.AAAA));
     runRecordEncodingTest(new Question("asfdf._test._tcp.local.", QType.A));

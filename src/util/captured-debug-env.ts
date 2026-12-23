@@ -3,7 +3,7 @@
  *
  * ⚠️ This module must be imported before `debug` anywhere it is used, and
  * `src/index.ts` does exactly that - see the import-order test in
- * `captured-debug-env.spec.ts`, which exists because nothing else would catch a
+ * `captured-debug-env.test.ts`, which exists because nothing else would catch a
  * reorder.
  *
  * `debug` initialises itself with `enable(load())`, and its node implementation of

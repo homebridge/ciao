@@ -1,11 +1,12 @@
 // ⚠️ MUST stay above the `debug` import: loading `debug` deletes an empty DEBUG from
 // the environment, so the value has to be read before that happens. Pinned by the
-// import-order test in util/captured-debug-env.spec.ts (homebridge/ciao#72).
+// import-order test in util/captured-debug-env.test.ts (homebridge/ciao#72).
 import { capturedDebugEnv } from "./util/captured-debug-env.ts";
 import createDebug from "debug";
 import { prereleaseDebugNamespaces } from "./util/prerelease-debug.ts";
 
-// The built package is a CommonJS module and reads its version here. A run from source is an ES module, which has no `require`, and reports no version.
+// The built package is a CommonJS module and reads its version here. The source runs as an ES module, which has no `require` of its own, and reports no version.
+// Under `node -e` and in the REPL, Node defines a global `require` that reads the path from the working directory, so importing the source from the root fails there.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const version: string = typeof require === "undefined" ? "" : require("../package.json").version;
 // enable debug output if beta version or running bonjour conformance testing,

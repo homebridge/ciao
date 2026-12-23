@@ -1,7 +1,13 @@
-import { DNSPacket } from "../coder/DNSPacket";
-import { ARecord } from "../coder/records/ARecord";
-import { QueryResponse } from "./QueryResponse";
-import { AnswerState, QueuedResponse } from "./QueuedResponse";
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import { DNSPacket } from "../coder/DNSPacket.ts";
+import { ARecord } from "../coder/records/ARecord.ts";
+import { QueryResponse } from "./QueryResponse.ts";
+import type { AnswerState } from "./QueuedResponse.ts";
+import { QueuedResponse } from "./QueuedResponse.ts";
+import { FakeClock } from "../fake-clock.helpers.ts";
+
+let clock: FakeClock;
 
 // What the Responder answered from when a row's responses were built, for the rows that read nothing of it.
 const answerState: AnswerState = { departures: 0, generations: 1 };
@@ -16,7 +22,7 @@ function addressesOf(packet: DNSPacket): string[] {
   return [...packet.answers.values()].map(record => (record as ARecord).ipAddress);
 }
 
-describe(QueuedResponse, () => {
+describe("QueuedResponse", () => {
   it("should not fire after cancel", async () => {
     const packet = DNSPacket.createDNSResponsePacketsFromRRSet({
       answers: [new ARecord("test.local", "192.168.1.1", true)],
@@ -25,88 +31,89 @@ describe(QueuedResponse, () => {
     const response = new QueuedResponse(packet, "en0", answerState);
     response.calculateRandomDelay();
 
-    const callback = jest.fn();
+    const callback = mock.fn();
     response.scheduleResponse(callback);
 
     response.cancel();
 
     await new Promise(resolve => setTimeout(resolve, 200));
 
-    expect(callback).not.toHaveBeenCalled();
+    assert.equal(callback.mock.callCount(), 0);
   });
 
   describe("on a fake clock", () => {
     beforeEach(() => {
-      jest.useFakeTimers();
+      clock = new FakeClock();
     });
 
     afterEach(() => {
-      jest.useRealTimers();
-      jest.restoreAllMocks();
+      mock.reset();
     });
 
-    it.each([ [ 0, 20 ], [ 0.5, 70 ] ])("should fire after a delay between 20 and 120 ms (random %d gives %d ms)", (random, delay) => {
-      jest.spyOn(Math, "random").mockReturnValue(random);
+    for (const [ random, delay ] of [ [ 0, 20 ], [ 0.5, 70 ] ]) {
+      it(`should fire after a delay between 20 and 120 ms (random ${random} gives ${delay} ms)`, () => {
+        mock.method(Math, "random", () => random);
 
-      const response = new QueuedResponse(responsePacket("192.168.1.1"), "en0", answerState);
-      const callback = jest.fn();
+        const response = new QueuedResponse(responsePacket("192.168.1.1"), "en0", answerState);
+        const callback = mock.fn();
 
-      response.calculateRandomDelay();
-      expect(response.getTimeTillSent()).toBe(delay);
+        response.calculateRandomDelay();
+        assert.equal(response.getTimeTillSent(), delay);
 
-      response.scheduleResponse(callback);
-      jest.advanceTimersByTime(delay - 1);
-      expect(callback).not.toHaveBeenCalled();
-      expect(response.getTimeSinceCreation()).toBe(delay - 1);
+        response.scheduleResponse(callback);
+        clock.advance(delay - 1);
+        assert.equal(callback.mock.callCount(), 0);
+        assert.equal(response.getTimeSinceCreation(), delay - 1);
 
-      jest.advanceTimersByTime(1);
-      expect(callback).toHaveBeenCalledTimes(1);
-      expect(response.getTimeTillSent()).toBe(0);
-    });
+        clock.advance(1);
+        assert.equal(callback.mock.callCount(), 1);
+        assert.equal(response.getTimeTillSent(), 0);
+      });
+    }
 
     it("should say a wait is timely while the later response goes out within 500 ms of this one's creation", () => {
-      jest.spyOn(Math, "random").mockReturnValue(1);
+      mock.method(Math, "random", () => 1);
 
       const early = new QueuedResponse(responsePacket("192.168.1.1"), "en0", answerState);
 
-      jest.advanceTimersByTime(380);
+      clock.advance(380);
 
       // Created 380 ms later with a delay of 120 ms, it goes out exactly 500 ms after the early one was created.
       const inTime = new QueuedResponse(responsePacket("192.168.1.2"), "en0", answerState);
 
       inTime.calculateRandomDelay();
-      expect(early.delayWouldBeInTimelyManner(inTime)).toBe(true);
+      assert.equal(early.delayWouldBeInTimelyManner(inTime), true);
 
-      jest.advanceTimersByTime(1);
+      clock.advance(1);
 
       const tooLate = new QueuedResponse(responsePacket("192.168.1.3"), "en0", answerState);
 
       tooLate.calculateRandomDelay();
-      expect(early.delayWouldBeInTimelyManner(tooLate)).toBe(false);
+      assert.equal(early.delayWouldBeInTimelyManner(tooLate), false);
     });
 
     it("should merge into a later response for the same interface, and never fire itself", () => {
-      jest.spyOn(Math, "random").mockReturnValue(0);
+      mock.method(Math, "random", () => 0);
 
       const early = new QueuedResponse(responsePacket("192.168.1.1"), "en0", answerState);
-      const earlyCallback = jest.fn();
+      const earlyCallback = mock.fn();
 
       early.calculateRandomDelay();
       early.scheduleResponse(earlyCallback);
-      jest.advanceTimersByTime(10);
+      clock.advance(10);
 
       const later = new QueuedResponse(responsePacket("192.168.1.2"), "en0", answerState);
 
       later.calculateRandomDelay();
 
-      expect(early.combineWithNextPacketIfPossible(later)).toBe(true);
-      expect(early.delayed).toBe(true);
-      expect(addressesOf(later.getPacket()).sort()).toEqual([ "192.168.1.1", "192.168.1.2" ]);
+      assert.equal(early.combineWithNextPacketIfPossible(later), true);
+      assert.equal(early.delayed, true);
+      assert.deepEqual(addressesOf(later.getPacket()).sort(), [ "192.168.1.1", "192.168.1.2" ]);
       // The merged response is as old as the oldest answer it carries.
-      expect(later.getTimeSinceCreation()).toBe(10);
+      assert.equal(later.getTimeSinceCreation(), 10);
 
-      jest.advanceTimersByTime(500);
-      expect(earlyCallback).not.toHaveBeenCalled();
+      clock.advance(500);
+      assert.equal(earlyCallback.mock.callCount(), 0);
     });
 
     // A record of either response may have changed since the older of the two was built, so the merged one reads as current only while the older one would.
@@ -114,21 +121,21 @@ describe(QueuedResponse, () => {
       const early = new QueuedResponse(responsePacket("192.168.1.1"), "en0", { departures: 2, generations: 7 });
       const later = new QueuedResponse(responsePacket("192.168.1.2"), "en0", { departures: 3, generations: 5 });
 
-      expect(later.isCurrent({ departures: 3, generations: 5 })).toBe(true);
-      expect(early.combineWithNextPacketIfPossible(later)).toBe(true);
+      assert.equal(later.isCurrent({ departures: 3, generations: 5 }), true);
+      assert.equal(early.combineWithNextPacketIfPossible(later), true);
 
-      expect(later.isCurrent({ departures: 2, generations: 5 })).toBe(true);
-      expect(later.isCurrent({ departures: 3, generations: 5 })).toBe(false);
-      expect(later.isCurrent({ departures: 2, generations: 7 })).toBe(false);
+      assert.equal(later.isCurrent({ departures: 2, generations: 5 }), true);
+      assert.equal(later.isCurrent({ departures: 3, generations: 5 }), false);
+      assert.equal(later.isCurrent({ departures: 2, generations: 7 }), false);
     });
 
     it("should not merge into a later response for another interface", () => {
       const early = new QueuedResponse(responsePacket("192.168.1.1"), "en0", answerState);
       const later = new QueuedResponse(responsePacket("192.168.1.2"), "en1", answerState);
 
-      expect(early.combineWithNextPacketIfPossible(later)).toBe(false);
-      expect(early.delayed).toBeUndefined();
-      expect(addressesOf(later.getPacket())).toEqual(["192.168.1.2"]);
+      assert.equal(early.combineWithNextPacketIfPossible(later), false);
+      assert.equal(early.delayed, undefined);
+      assert.deepEqual(addressesOf(later.getPacket()), ["192.168.1.2"]);
     });
 
     it("should not merge into a later response when the two do not fit one packet", () => {
@@ -138,8 +145,8 @@ describe(QueuedResponse, () => {
       const early = new QueuedResponse(big(0), "en0", answerState);
       const later = new QueuedResponse(big(100), "en0", answerState);
 
-      expect(early.combineWithNextPacketIfPossible(later)).toBe(false);
-      expect(later.getPacket().answers.size).toBe(30);
+      assert.equal(early.combineWithNextPacketIfPossible(later), false);
+      assert.equal(later.getPacket().answers.size, 30);
     });
 
     it("should take in a unique response for the same interface only", () => {
@@ -148,11 +155,11 @@ describe(QueuedResponse, () => {
 
       unique.addAnswer(new ARecord("test.local", "192.168.1.2", true));
 
-      expect(queued.combineWithUniqueResponseIfPossible(unique, "en1")).toBe(false);
-      expect(addressesOf(queued.getPacket())).toEqual(["192.168.1.1"]);
+      assert.equal(queued.combineWithUniqueResponseIfPossible(unique, "en1"), false);
+      assert.deepEqual(addressesOf(queued.getPacket()), ["192.168.1.1"]);
 
-      expect(queued.combineWithUniqueResponseIfPossible(unique, "en0")).toBe(true);
-      expect(addressesOf(queued.getPacket()).sort()).toEqual([ "192.168.1.1", "192.168.1.2" ]);
+      assert.equal(queued.combineWithUniqueResponseIfPossible(unique, "en0"), true);
+      assert.deepEqual(addressesOf(queued.getPacket()).sort(), [ "192.168.1.1", "192.168.1.2" ]);
     });
 
     it("should not take in a unique response whose packet header differs, as a legacy unicast response's id does", () => {
@@ -162,7 +169,7 @@ describe(QueuedResponse, () => {
       legacy.addAnswer(new ARecord("test.local", "192.168.1.2", true));
       legacy.markLegacyUnicastResponse(0x1234);
 
-      expect(queued.combineWithUniqueResponseIfPossible(legacy, "en0")).toBe(false);
+      assert.equal(queued.combineWithUniqueResponseIfPossible(legacy, "en0"), false);
     });
   });
 });

@@ -116,11 +116,14 @@ npm install
 npm test
 ```
 
-2. Run the tests that exercise responder behavior. The tests live next to the source, as `src/**/*.spec.ts`. Example:
+2. Run the tests that exercise responder behavior. The tests live next to the source, as `src/**/*.test.ts`. Example:
 
 ```bash
-# Run mdns/responder tests only (example pattern)
-npm test -- -t MDNSServer
+# Run the tests whose names match a pattern
+node --test --test-name-pattern=MDNSServer "src/**/*.test.ts"
+
+# Run the tests of one file
+node --test src/MDNSServer.test.ts
 ```
 
 3. If you added a new test, ensure it is deterministic and documents what behavior/RFC it verifies.

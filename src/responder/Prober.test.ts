@@ -1,10 +1,18 @@
-import { CiaoService, ServiceOptions, ServiceState } from "../CiaoService";
-import { DNSPacket, DNSProbeQueryDefinition, PacketType, QType } from "../coder/DNSPacket";
-import { Question } from "../coder/Question";
-import { EndpointInfo, MDNSServer, TimedSendResult } from "../MDNSServer";
-import { NetworkManager } from "../NetworkManager";
-import { Responder } from "../Responder";
-import { Prober } from "./Prober";
+import assert from "node:assert/strict";
+import type { Mock } from "node:test";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import type { ServiceOptions } from "../CiaoService.ts";
+import { CiaoService, ServiceState } from "../CiaoService.ts";
+import type { DNSProbeQueryDefinition } from "../coder/DNSPacket.ts";
+import { DNSPacket, PacketType, QType } from "../coder/DNSPacket.ts";
+import { Question } from "../coder/Question.ts";
+import type { EndpointInfo, MDNSServer, TimedSendResult } from "../MDNSServer.ts";
+import type { NetworkManager } from "../NetworkManager.ts";
+import type { Responder } from "../Responder.ts";
+import { Prober } from "./Prober.ts";
+import { FakeClock } from "../fake-clock.helpers.ts";
+
+let clock: FakeClock;
 
 const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
 
@@ -37,29 +45,26 @@ function fakeService() {
   };
 }
 
-describe(Prober, () => {
+describe("Prober", () => {
   describe("send failure handling", () => {
-    let errorSpy: jest.SpyInstance;
-    let logSpy: jest.SpyInstance;
-    let warnSpy: jest.SpyInstance;
+    let errorSpy: Mock<typeof console.error>;
+    let logSpy: Mock<typeof console.log>;
+    let warnSpy: Mock<typeof console.warn>;
 
     beforeEach(() => {
-      errorSpy = jest.spyOn(console, "error").mockImplementation(() => {
+      errorSpy = mock.method(console, "error", () => {
         // keep any unexpected error out of the test output
       });
-      logSpy = jest.spyOn(console, "log").mockImplementation(() => {
+      logSpy = mock.method(console, "log", () => {
         // as above
       });
-      warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {
+      warnSpy = mock.method(console, "warn", () => {
         // as above
       });
     });
 
     afterEach(() => {
-      errorSpy.mockRestore();
-      logSpy.mockRestore();
-      warnSpy.mockRestore();
-      jest.useRealTimers();
+      mock.reset();
     });
 
     // Regression: sendQueryBroadcast builds and encodes the packet synchronously, so
@@ -69,7 +74,7 @@ describe(Prober, () => {
     it("rejects the probe promise when the query cannot be built", async () => {
       const thrown = new Error("Probe query packet exceeds the mtu size (1600>1440).");
       const server = {
-        sendQueryBroadcast: jest.fn(() => {
+        sendQueryBroadcast: mock.fn(() => {
           throw thrown;
         }),
       };
@@ -79,13 +84,13 @@ describe(Prober, () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const prober = new Prober(responder as any, server as any, service as any);
 
-      jest.useFakeTimers();
+      const clock = new FakeClock();
       const probing = prober.probe();
       // probe() arms the first query behind a random jitter of up to PROBE_INTERVAL
-      jest.advanceTimersByTime(250);
+      clock.advance(250);
 
-      await expect(probing).rejects.toBe(thrown);
-      expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(1);
+      await assert.rejects(probing, error => error === thrown);
+      assert.equal(server.sendQueryBroadcast.mock.callCount(), 1);
     });
 
     // Regression (homebridge/ciao#72): a failing probe is retried every 2 seconds by the
@@ -94,7 +99,7 @@ describe(Prober, () => {
     // whatever actually broke is reported by MDNSServer - the console gets nothing.
     it("keeps a failing probe off the console", async () => {
       const server = {
-        sendQueryBroadcast: jest.fn(() => {
+        sendQueryBroadcast: mock.fn(() => {
           throw new Error("Probe query packet exceeds the mtu size (1600>1440).");
         }),
       };
@@ -103,17 +108,17 @@ describe(Prober, () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const prober = new Prober(responder as any, server as any, fakeService() as any);
 
-      jest.useFakeTimers();
+      const clock = new FakeClock();
       const probing = prober.probe();
       probing.catch(() => {
         // the rejection is the caller's channel - asserted in the test above
       });
-      jest.advanceTimersByTime(250);
+      clock.advance(250);
       await Promise.resolve();
 
-      expect(errorSpy).not.toHaveBeenCalled();
-      expect(logSpy).not.toHaveBeenCalled();
-      expect(warnSpy).not.toHaveBeenCalled();
+      assert.equal(errorSpy.mock.callCount(), 0);
+      assert.equal(logSpy.mock.callCount(), 0);
+      assert.equal(warnSpy.mock.callCount(), 0);
     });
 
     it("does not let the throw escape the timer callback", () => {
@@ -127,13 +132,13 @@ describe(Prober, () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const prober = new Prober(responder as any, server as any, fakeService() as any);
 
-      jest.useFakeTimers();
+      const clock = new FakeClock();
       const probing = prober.probe();
       probing.catch(() => {
         // expected - asserted in the test above
       });
 
-      expect(() => jest.advanceTimersByTime(250)).not.toThrow();
+      assert.doesNotThrow(() => clock.advance(250));
     });
   });
 
@@ -146,23 +151,23 @@ describe(Prober, () => {
       const responder = { getAnnouncedServices: () => [ announced ] };
       /* eslint-disable @typescript-eslint/no-explicit-any */
       const prober = new Prober(responder as any, {} as any, probing);
-      const handleNameChange = jest.spyOn(prober as any, "handleNameChange").mockImplementation(() => { /* no-op */ });
+      const handleNameChange = mock.method(prober as any, "handleNameChange", () => { /* no-op */ });
       (prober as any).checkLocalConflicts();
       /* eslint-enable @typescript-eslint/no-explicit-any */
-      return handleNameChange.mock.calls.length > 0;
+      return handleNameChange.mock.callCount() > 0;
     }
 
     it("lets two services of different types keep the same name", () => {
       // both derive the hostname "Living-Room.local." from the name
-      expect(hasLocalConflict(makeService({ type: "http" }), makeService({ type: "ipp" }))).toBe(false);
+      assert.equal(hasLocalConflict(makeService({ type: "http" }), makeService({ type: "ipp" })), false);
     });
 
     it("still renames a service whose name and type are taken", () => {
-      expect(hasLocalConflict(makeService({}), makeService({ port: 4712 }))).toBe(true);
+      assert.equal(hasLocalConflict(makeService({}), makeService({ port: 4712 })), true);
     });
 
     it("still renames a service whose hostname is taken with other addresses", () => {
-      expect(hasLocalConflict(makeService({ type: "http" }), makeService({ type: "ipp", disabledIpv6: true }))).toBe(true);
+      assert.equal(hasLocalConflict(makeService({ type: "http" }), makeService({ type: "ipp", disabledIpv6: true })), true);
     });
   });
 
@@ -177,22 +182,21 @@ describe(Prober, () => {
 
     interface HeldQuery {
       prober: Prober;
-      rejection: jest.Mock;
+      rejection: Mock<() => void>;
       release: (results: TimedSendResult[]) => void;
-      server: { sendQueryBroadcast: jest.Mock<Promise<TimedSendResult[]>, [DNSProbeQueryDefinition, CiaoService]> };
+      server: { sendQueryBroadcast: Mock<(...parameters: [DNSProbeQueryDefinition, CiaoService]) => Promise<TimedSendResult[]>> };
       service: CiaoService;
       twin: CiaoService;
     }
 
     beforeEach(() => {
-      jest.useFakeTimers();
+      clock = new FakeClock();
       // The first query goes out at once rather than after its random delay.
-      jest.spyOn(Math, "random").mockReturnValue(0);
+      mock.method(Math, "random", () => 0);
     });
 
     afterEach(() => {
-      jest.useRealTimers();
-      jest.restoreAllMocks();
+      mock.reset();
     });
 
     /* Starts a Prober on a service named "Kitchen" over a fake server and runs the clock until the second probe query is out and held open. The twin shares
@@ -201,19 +205,18 @@ describe(Prober, () => {
     async function probingWithSecondQueryHeld(): Promise<HeldQuery> {
       const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, type: "http" });
       const twin = new CiaoService(networkManager, { name: "Kitchen", port: 4712, type: "http" });
-      const rejection = jest.fn();
+      const rejection = mock.fn();
       const server = {
-        sendQueryBroadcast: jest.fn<Promise<TimedSendResult[]>, [DNSProbeQueryDefinition, CiaoService]>(async () => []),
+        sendQueryBroadcast: mock.fn<(...parameters: [DNSProbeQueryDefinition, CiaoService]) => Promise<TimedSendResult[]>>(async () => []),
       };
       let release: (results: TimedSendResult[]) => void = () => {
         throw new Error("The Prober sent no second probe query.");
       };
 
-      server.sendQueryBroadcast
-        .mockImplementationOnce(async () => [])
-        .mockImplementationOnce(() => new Promise(resolve => {
-          release = resolve;
-        }));
+      // The second query is held open, and every other resolves at once.
+      server.sendQueryBroadcast.mock.mockImplementationOnce(() => new Promise(resolve => {
+        release = resolve;
+      }), 1);
 
       // The Responder rebuilds a service's records and moves it to PROBING before it hands the service to a Prober.
       service.rebuildServiceRecords();
@@ -226,38 +229,40 @@ describe(Prober, () => {
       prober.probe().catch(rejection);
 
       // The first query resolves at once, and the second goes out a probe interval later.
-      await jest.advanceTimersByTimeAsync(250);
-      expect(server.sendQueryBroadcast).toHaveBeenCalledTimes(2);
+      await clock.advanceWithJobs(250);
+      assert.equal(server.sendQueryBroadcast.mock.callCount(), 2);
 
       return { prober, rejection, release, server, service, twin };
     }
 
-    it.each<[string, TimedSendResult[]]>([
+    for (const [ label, results ] of [
       [ "is sent", [] ],
       [ "fails", [failedSend] ],
-    ])("a tiebreak lost with the second query held, which then %s, leaves one timer and probes again one second after the loss", async (_outcome, results) => {
-      const held = await probingWithSecondQueryHeld();
-      const opponentQuery = new DNSPacket({
-        authorities: [ held.twin.ptrRecord(), held.twin.txtRecord(), held.twin.srvRecord() ],
-        questions: [new Question(held.twin.getFQDN(), QType.ANY, true)],
-        type: PacketType.QUERY,
+    ] satisfies [string, TimedSendResult[]][]) {
+      it(`a tiebreak lost with the second query held, which then ${label}, leaves one timer and probes again one second after the loss`, async () => {
+        const held = await probingWithSecondQueryHeld();
+        const opponentQuery = new DNSPacket({
+          authorities: [ held.twin.ptrRecord(), held.twin.txtRecord(), held.twin.srvRecord() ],
+          questions: [new Question(held.twin.getFQDN(), QType.ANY, true)],
+          type: PacketType.QUERY,
+        });
+
+        held.prober.handleQuery(opponentQuery, endpoint);
+        assert.equal(clock.timerCount, 1);
+
+        held.release(results);
+        await clock.advanceWithJobs(0);
+
+        assert.equal(clock.timerCount, 1);
+        assert.equal(held.rejection.mock.callCount(), 0);
+
+        await clock.advanceWithJobs(999);
+        assert.equal(held.server.sendQueryBroadcast.mock.callCount(), 2);
+
+        await clock.advanceWithJobs(1);
+        assert.equal(held.server.sendQueryBroadcast.mock.callCount(), 3);
       });
-
-      held.prober.handleQuery(opponentQuery, endpoint);
-      expect(jest.getTimerCount()).toBe(1);
-
-      held.release(results);
-      await jest.advanceTimersByTimeAsync(0);
-
-      expect(jest.getTimerCount()).toBe(1);
-      expect(held.rejection).not.toHaveBeenCalled();
-
-      await jest.advanceTimersByTimeAsync(999);
-      expect(held.server.sendQueryBroadcast).toHaveBeenCalledTimes(2);
-
-      await jest.advanceTimersByTimeAsync(1);
-      expect(held.server.sendQueryBroadcast).toHaveBeenCalledTimes(3);
-    });
+    }
 
     it("a goodbye for the probed name is no conflict, while a live record beside it still renames the service", async () => {
       const held = await probingWithSecondQueryHeld();
@@ -269,32 +274,32 @@ describe(Prober, () => {
       additionalGoodbye.ttl = 0;
 
       held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [additionalGoodbye], answers: [goodbye] }), endpoint);
-      expect(held.service.getFQDN()).toBe("Kitchen._http._tcp.local.");
-      expect(held.service.serviceState).toBe(ServiceState.PROBING);
+      assert.equal(held.service.getFQDN(), "Kitchen._http._tcp.local.");
+      assert.equal(held.service.serviceState, ServiceState.PROBING);
 
       held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [held.twin.txtRecord()], answers: [goodbye] }), endpoint);
-      expect(held.service.getFQDN()).toBe("Kitchen (2)._http._tcp.local.");
+      assert.equal(held.service.getFQDN(), "Kitchen (2)._http._tcp.local.");
     });
 
     it("a rename with the second query held leaves one timer, and the next query goes out one second later with the renamed records", async () => {
       const held = await probingWithSecondQueryHeld();
 
       held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [held.twin.srvRecord()] }), endpoint);
-      expect(held.service.getFQDN()).toBe("Kitchen (2)._http._tcp.local.");
+      assert.equal(held.service.getFQDN(), "Kitchen (2)._http._tcp.local.");
 
       held.release([]);
-      await jest.advanceTimersByTimeAsync(0);
-      expect(jest.getTimerCount()).toBe(1);
+      await clock.advanceWithJobs(0);
+      assert.equal(clock.timerCount, 1);
 
-      await jest.advanceTimersByTimeAsync(999);
-      expect(held.server.sendQueryBroadcast).toHaveBeenCalledTimes(2);
+      await clock.advanceWithJobs(999);
+      assert.equal(held.server.sendQueryBroadcast.mock.callCount(), 2);
 
-      await jest.advanceTimersByTimeAsync(1);
+      await clock.advanceWithJobs(1);
 
-      const probedNames = held.server.sendQueryBroadcast.mock.calls[2][0].authorities?.map(record => record.name);
+      const probedNames = held.server.sendQueryBroadcast.mock.calls[2].arguments[0].authorities?.map(record => record.name) ?? [];
 
-      expect(probedNames).toContain("Kitchen (2)._http._tcp.local.");
-      expect(probedNames).not.toContain("Kitchen._http._tcp.local.");
+      assert.ok(probedNames.includes("Kitchen (2)._http._tcp.local."));
+      assert.ok(!probedNames.includes("Kitchen._http._tcp.local."));
     });
   });
 });

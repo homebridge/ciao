@@ -1,5 +1,7 @@
-import { splitLabels } from "../util/dns-labels";
-import { DNSLabelCoder, NonCompressionLabelCoder } from "./DNSLabelCoder";
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { splitLabels } from "../util/dns-labels.ts";
+import { DNSLabelCoder, NonCompressionLabelCoder } from "./DNSLabelCoder.ts";
 
 function bufferFromArrayMix(data: (string | number)[]): Buffer {
   const bufferArray: number[] = [];
@@ -16,7 +18,7 @@ function bufferFromArrayMix(data: (string | number)[]): Buffer {
   return Buffer.from(bufferArray);
 }
 
-describe(DNSLabelCoder, () => {
+describe("DNSLabelCoder", () => {
   describe("name compression", () => {
     it("should encode name compression", () => {
       const coder = new DNSLabelCoder();
@@ -26,15 +28,15 @@ describe(DNSLabelCoder, () => {
       let length = 0;
 
       length += coder.getNameLength("c.b.a."); // #7
-      expect(length).toBe(7);
+      assert.equal(length, 7);
       length += coder.getNameLength("f.b.a."); // #4
-      expect(length).toBe(11);
+      assert.equal(length, 11);
       length += coder.getNameLength("x.c.b.a."); // #4
-      expect(length).toBe(15);
+      assert.equal(length, 15);
       length += coder.getNameLength("s.x.c.b.a."); // #4
-      expect(length).toBe(19);
+      assert.equal(length, 19);
       length += coder.getNameLength("."); // #1
-      expect(length).toBe(20);
+      assert.equal(length, 20);
 
       const buffer = Buffer.alloc(length);
       coder.initBuf(buffer);
@@ -52,7 +54,7 @@ describe(DNSLabelCoder, () => {
         1, "s", 0xC0, 11,
         0,
       ]);
-      expect(buffer.toString("hex")).toBe(expected.toString("hex"));
+      assert.equal(buffer.toString("hex"), expected.toString("hex"));
 
       DNSLabelCoder.DISABLE_COMPRESSION = previous;
     });
@@ -87,8 +89,8 @@ describe(DNSLabelCoder, () => {
       coder.initRRLocation(0, 6, 30);
 
       const decoded = coder.decodeName(20);
-      expect(decoded.data).toBe("X.");
-      expect(decoded.readBytes).toBe(2); // pointer is exactly 2 bytes
+      assert.equal(decoded.data, "X.");
+      assert.equal(decoded.readBytes, 2); // pointer is exactly 2 bytes
     });
 
     // Regression: computeLabelSuffixLength credited a shared top-level label
@@ -97,59 +99,63 @@ describe(DNSLabelCoder, () => {
     // inside "My Bridge._hap._tcp.local.") was encoded as a bare pointer to it.
     // Two child bridges named that way put out one PTR instead of two and two SRV
     // records claiming the same name with different ports.
-    it.each([
+    for (const [ first, second ] of [
       [ "My Bridge._hap._tcp.local.", "Bridge._hap._tcp.local." ], // shares 3 labels, not 4
       [ "Ceiling Lights.local.", "Lights.local." ], // shares 1 label, not 2
       [ "Xlocal.", "local." ], // shares nothing at all
       [ "foo.local.", "local." ], // genuinely shares 1 label - must still compress
       [ "foo.local.", "bar.local." ], // genuinely shares 1 label
       [ "foo.local.", "foo.local." ], // identical - must still compress to a full pointer
-    ])("round trips %s alongside %s", (first, second) => {
-      const names = [ first, second ];
+    ]) {
+      it(`round trips ${first} alongside ${second}`, () => {
+        const names = [ first, second ];
 
-      const lengthCoder = new DNSLabelCoder();
-      const length = names.reduce((total, name) => total + lengthCoder.getNameLength(name), 0);
+        const lengthCoder = new DNSLabelCoder();
+        const length = names.reduce((total, name) => total + lengthCoder.getNameLength(name), 0);
 
-      const buffer = Buffer.alloc(length);
-      const encoder = new DNSLabelCoder();
-      encoder.initBuf(buffer);
+        const buffer = Buffer.alloc(length);
+        const encoder = new DNSLabelCoder();
+        encoder.initBuf(buffer);
 
-      const offsets: number[] = [];
-      let offset = 0;
-      for (const name of names) {
-        offsets.push(offset);
-        offset += encoder.encodeName(name, offset);
-      }
-      expect(offset).toBe(length); // the length pass and the encode pass must agree
+        const offsets: number[] = [];
+        let offset = 0;
+        for (const name of names) {
+          offsets.push(offset);
+          offset += encoder.encodeName(name, offset);
+        }
+        assert.equal(offset, length); // the length pass and the encode pass must agree
 
-      const decoder = new DNSLabelCoder();
-      decoder.initBuf(buffer);
-      expect(offsets.map(at => decoder.decodeName(at).data)).toEqual(names);
-    });
+        const decoder = new DNSLabelCoder();
+        decoder.initBuf(buffer);
+        assert.deepEqual(offsets.map(at => decoder.decodeName(at).data), names);
+      });
+    }
 
     // A dotted instance name shares the type's labels with another instance and never more: compressing on characters would read the escaped dot before
     // "Lamp" as a label boundary and write the second name as a bare pointer into the first one's label.
-    it.each([
+    for (const [ first, second ] of [
       [ "Kitchen\\.Lamp._hap._tcp.local.", "Lamp._hap._tcp.local." ],
       [ "A\\.Lamp._hap._tcp.local.", "B\\.Lamp._hap._tcp.local." ],
       [ "My Bridge._hap._tcp.local.", "Bridge._hap._tcp.local." ],
-    ])("writes %s and then %s as its own label and a pointer to the three type labels they share", (first, second) => {
-      const lengthCoder = new DNSLabelCoder();
-      const length = lengthCoder.getNameLength(first) + lengthCoder.getNameLength(second);
+    ]) {
+      it(`writes ${first} and then ${second} as its own label and a pointer to the three type labels they share`, () => {
+        const lengthCoder = new DNSLabelCoder();
+        const length = lengthCoder.getNameLength(first) + lengthCoder.getNameLength(second);
 
-      const buffer = Buffer.alloc(length);
-      const encoder = new DNSLabelCoder();
-      encoder.initBuf(buffer);
+        const buffer = Buffer.alloc(length);
+        const encoder = new DNSLabelCoder();
+        encoder.initBuf(buffer);
 
-      const firstLength = encoder.encodeName(first, 0);
-      const secondLength = encoder.encodeName(second, firstLength);
-      expect(firstLength + secondLength).toBe(length);
-      expect(secondLength).toBe(1 + Buffer.byteLength(splitLabels(second)[0]) + 2);
+        const firstLength = encoder.encodeName(first, 0);
+        const secondLength = encoder.encodeName(second, firstLength);
+        assert.equal(firstLength + secondLength, length);
+        assert.equal(secondLength, 1 + Buffer.byteLength(splitLabels(second)[0]) + 2);
 
-      const decoder = new DNSLabelCoder();
-      decoder.initBuf(buffer);
-      expect([ decoder.decodeName(0).data, decoder.decodeName(firstLength).data ]).toEqual([ first, second ]);
-    });
+        const decoder = new DNSLabelCoder();
+        decoder.initBuf(buffer);
+        assert.deepEqual([ decoder.decodeName(0).data, decoder.decodeName(firstLength).data ], [ first, second ]);
+      });
+    }
 
     it("should decode name compression", () => {
       const coder = new DNSLabelCoder();
@@ -178,14 +184,14 @@ describe(DNSLabelCoder, () => {
       const decodedArpa = coder.decodeName(64);
       const decodedRoot = coder.decodeName(92);
 
-      expect(decodedFIsiArpa.data).toBe("F.ISI.ARPA.");
-      expect(decodedFIsiArpa.readBytes).toBe(12);
-      expect(decodedFooFIsiArpa.data).toBe("FOO.F.ISI.ARPA.");
-      expect(decodedFooFIsiArpa.readBytes).toBe(6);
-      expect(decodedArpa.data).toBe("ARPA.");
-      expect(decodedArpa.readBytes).toBe(2);
-      expect(decodedRoot.data).toBe(".");
-      expect(decodedRoot.readBytes).toBe(1);
+      assert.equal(decodedFIsiArpa.data, "F.ISI.ARPA.");
+      assert.equal(decodedFIsiArpa.readBytes, 12);
+      assert.equal(decodedFooFIsiArpa.data, "FOO.F.ISI.ARPA.");
+      assert.equal(decodedFooFIsiArpa.readBytes, 6);
+      assert.equal(decodedArpa.data, "ARPA.");
+      assert.equal(decodedArpa.readBytes, 2);
+      assert.equal(decodedRoot.data, ".");
+      assert.equal(decodedRoot.readBytes, 1);
     });
   });
 
@@ -208,22 +214,22 @@ describe(DNSLabelCoder, () => {
       const buffer = Buffer.alloc(length);
       coder.initBuf(buffer);
 
-      expect(coder.encodeName(name, 0)).toBe(length);
-      expect(wireLabels(buffer)).toEqual(labels);
+      assert.equal(coder.encodeName(name, 0), length);
+      assert.deepEqual(wireLabels(buffer), labels);
     });
 
     it("should write a dotted instance as one label without compression, in the bytes its length counts", () => {
       const length = new DNSLabelCoder().getUncompressedNameLength(name);
       const buffer = Buffer.alloc(length);
 
-      expect(new NonCompressionLabelCoder().getNameLength(name)).toBe(length);
-      expect(DNSLabelCoder.encodeUncompressedName(name, buffer, 0)).toBe(length);
-      expect(wireLabels(buffer)).toEqual(labels);
+      assert.equal(new NonCompressionLabelCoder().getNameLength(name), length);
+      assert.equal(DNSLabelCoder.encodeUncompressedName(name, buffer, 0), length);
+      assert.deepEqual(wireLabels(buffer), labels);
     });
 
     // Each name is written and read back, so a label holding a dot or a backslash comes back escaped as it went out, and an escape of any other
     // character comes back as the character alone.
-    it.each([
+    for (const [ written, decoded ] of [
       [ "Mr\\. Coffee._hap._tcp.local.", "Mr\\. Coffee._hap._tcp.local." ],
       [ "Foo\\\\Bar._hap._tcp.local.", "Foo\\\\Bar._hap._tcp.local." ],
       [ "A\\.B\\\\C.local.", "A\\.B\\\\C.local." ],
@@ -231,16 +237,18 @@ describe(DNSLabelCoder, () => {
       [ "end\\..local.", "end\\..local." ],
       [ "a\\Xb.local.", "aXb.local." ],
       [ "My Device._hap._tcp.local.", "My Device._hap._tcp.local." ],
-    ])("should decode %s as %s", (written, decoded) => {
-      const coder = new DNSLabelCoder();
-      const buffer = Buffer.alloc(coder.getNameLength(written));
-      coder.initBuf(buffer);
-      coder.encodeName(written, 0);
+    ]) {
+      it(`should decode ${written} as ${decoded}`, () => {
+        const coder = new DNSLabelCoder();
+        const buffer = Buffer.alloc(coder.getNameLength(written));
+        coder.initBuf(buffer);
+        coder.encodeName(written, 0);
 
-      const decoder = new DNSLabelCoder();
-      decoder.initBuf(buffer);
-      expect(decoder.decodeName(0).data).toBe(decoded);
-    });
+        const decoder = new DNSLabelCoder();
+        decoder.initBuf(buffer);
+        assert.equal(decoder.decodeName(0).data, decoded);
+      });
+    }
   });
 
   describe("name decoding limits", () => {
@@ -264,14 +272,14 @@ describe(DNSLabelCoder, () => {
       const coder = coderFor(labels(63, 63, 63, 61)); // 64 * 3 + 62 + 1 = 255
 
       const decoded = coder.decodeName(0);
-      expect(decoded.data.length).toBe(254); // 63 * 3 + 61 characters, 4 dots
-      expect(decoded.readBytes).toBe(255);
+      assert.equal(decoded.data.length, 254); // 63 * 3 + 61 characters, 4 dots
+      assert.equal(decoded.readBytes, 255);
     });
 
     it("rejects a name longer than 255 bytes", () => {
       const coder = coderFor(labels(63, 63, 63, 62)); // 256 bytes
 
-      expect(() => coder.decodeName(0)).toThrow(/maximum length/);
+      assert.throws(() => coder.decodeName(0), /maximum length/);
     });
 
     it("rejects a name which only gets too long through a pointer", () => {
@@ -283,11 +291,11 @@ describe(DNSLabelCoder, () => {
         62, ...Buffer.alloc(62, "d"), 0xC0, 0, // 63 + 193 = 256 bytes at 322, too long
       ]);
 
-      expect(coder.decodeName(193).readBytes).toBe(2);
-      expect(coder.decodeName(195).data).toBe("b".repeat(60) + "." + coder.decodeName(0).data);
-      expect(coder.decodeName(258).readBytes).toBe(64);
+      assert.equal(coder.decodeName(193).readBytes, 2);
+      assert.equal(coder.decodeName(195).data, "b".repeat(60) + "." + coder.decodeName(0).data);
+      assert.equal(coder.decodeName(258).readBytes, 64);
       // the name at 0 was read and remembered through the pointers above, the limit must still hold
-      expect(() => coder.decodeName(322)).toThrow(/maximum length/);
+      assert.throws(() => coder.decodeName(322), /maximum length/);
     });
 
     it("rejects too long chains of compression pointers", () => {
@@ -299,9 +307,9 @@ describe(DNSLabelCoder, () => {
       }
       const coder = coderFor(bytes);
 
-      expect(coder.decodeName(1 + 127 * 2).data).toBe("."); // 128 pointers
-      expect(() => coder.decodeName(1 + 128 * 2)).toThrow(/compression pointers/); // 129 pointers
-      expect(() => coder.decodeName(1 + 199 * 2)).toThrow(/compression pointers/);
+      assert.equal(coder.decodeName(1 + 127 * 2).data, "."); // 128 pointers
+      assert.throws(() => coder.decodeName(1 + 128 * 2), /compression pointers/); // 129 pointers
+      assert.throws(() => coder.decodeName(1 + 199 * 2), /compression pointers/);
     });
 
     it("decodes the same name pointed to from different names", () => {
@@ -313,8 +321,7 @@ describe(DNSLabelCoder, () => {
         0xC0, 2, // "local." at 21
       ]);
 
-      expect([ 9, 13, 17, 21, 0 ].map(offset => coder.decodeName(offset).data))
-        .toEqual([ "b.a.local.", "c.a.local.", "d.b.a.local.", "local.", "a.local." ]);
+      assert.deepEqual([ 9, 13, 17, 21, 0 ].map(offset => coder.decodeName(offset).data), [ "b.a.local.", "c.a.local.", "d.b.a.local.", "local.", "a.local." ]);
     });
   });
 });

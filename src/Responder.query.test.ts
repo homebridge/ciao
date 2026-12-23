@@ -1,11 +1,19 @@
-import { CiaoService, InternalServiceEvent, PublishCallback, ServiceOptions, ServiceState, UnpublishCallback } from "./CiaoService";
-import { DNSPacket, PacketType, QClass, QType, RType } from "./coder/DNSPacket";
-import { Question } from "./coder/Question";
-import { ResourceRecord } from "./coder/ResourceRecord";
-import { EndpointInfo, MDNSServer } from "./MDNSServer";
-import { NetworkInterface, NetworkManager } from "./NetworkManager";
-import { Responder } from "./Responder";
-import { InterfaceNotFoundError } from "./util/errors";
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import type { PublishCallback, ServiceOptions, UnpublishCallback } from "./CiaoService.ts";
+import { CiaoService, InternalServiceEvent, ServiceState } from "./CiaoService.ts";
+import type { QClass } from "./coder/DNSPacket.ts";
+import { DNSPacket, PacketType, QType, RType } from "./coder/DNSPacket.ts";
+import { Question } from "./coder/Question.ts";
+import type { ResourceRecord } from "./coder/ResourceRecord.ts";
+import type { EndpointInfo } from "./MDNSServer.ts";
+import { MDNSServer } from "./MDNSServer.ts";
+import type { NetworkInterface, NetworkManager } from "./NetworkManager.ts";
+import { Responder } from "./Responder.ts";
+import { InterfaceNotFoundError } from "./util/errors.ts";
+import { FakeClock } from "./fake-clock.helpers.ts";
+
+let clock: FakeClock;
 
 /* How the Responder sends its answers to a query (RFC 6762 6.): at once or after a random delay, by multicast or by unicast, alone or merged with an answer
  * already waiting. The Responder is built without its constructor, which would bind sockets, around a server that records what it is asked to send, and it
@@ -90,14 +98,13 @@ function typesOf(records: Map<string, ResourceRecord>): RType[] {
 
 describe("Responder.handleQuery", () => {
   beforeEach(() => {
-    jest.useFakeTimers();
+    clock = new FakeClock();
     // Every random delay is its shortest: 20 ms for a delayed response.
-    jest.spyOn(Math, "random").mockReturnValue(0);
+    mock.method(Math, "random", () => 0);
   });
 
   afterEach(() => {
-    jest.useRealTimers();
-    jest.restoreAllMocks();
+    mock.reset();
   });
 
   it("answers a question for a record it alone holds at once, by multicast on the interface asked on", () => {
@@ -105,39 +112,41 @@ describe("Responder.handleQuery", () => {
 
     responder.handleQuery(query([new Question(service.getFQDN(), QType.SRV)]), multicastQuerier);
 
-    expect(sent).toHaveLength(1);
-    expect(sent[0][1]).toBe("en0");
-    expect(typesOf(sent[0][0].answers)).toEqual([RType.SRV]);
-    expect(sent[0][0].id).toBe(0);
-    expect(sent[0][0].questions.size).toBe(0);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0][1], "en0");
+    assert.deepEqual(typesOf(sent[0][0].answers), [RType.SRV]);
+    assert.equal(sent[0][0].id, 0);
+    assert.equal(sent[0][0].questions.size, 0);
   });
 
   it("delays the answer to a question for a shared record by 20 to 120 ms", () => {
     const { responder, sent, service } = makeQueryResponder();
 
     responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR)]), multicastQuerier);
-    expect(sent).toHaveLength(0);
+    assert.equal(sent.length, 0);
 
-    jest.advanceTimersByTime(19);
-    expect(sent).toHaveLength(0);
+    clock.advance(19);
+    assert.equal(sent.length, 0);
 
-    jest.advanceTimersByTime(1);
-    expect(sent).toHaveLength(1);
-    expect(sent[0][1]).toBe("en0");
-    expect(typesOf(sent[0][0].answers)).toEqual([RType.PTR]);
+    clock.advance(1);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0][1], "en0");
+    assert.deepEqual(typesOf(sent[0][0].answers), [RType.PTR]);
     // RFC 6763 12.1: the SRV, TXT and address records follow the PTR as additionals.
-    expect(typesOf(sent[0][0].additionals)).toEqual(expect.arrayContaining([ RType.SRV, RType.TXT, RType.A ]));
+    assert.ok(typesOf(sent[0][0].additionals).includes(RType.SRV));
+    assert.ok(typesOf(sent[0][0].additionals).includes(RType.TXT));
+    assert.ok(typesOf(sent[0][0].additionals).includes(RType.A));
   });
 
   it("delays the answers to a query with more than one question, even when each record is uniquely held", () => {
     const { responder, sent, service } = makeQueryResponder();
 
     responder.handleQuery(query([ new Question(service.getFQDN(), QType.SRV), new Question(service.getFQDN(), QType.TXT) ]), multicastQuerier);
-    expect(sent).toHaveLength(0);
+    assert.equal(sent.length, 0);
 
-    jest.advanceTimersByTime(20);
-    expect(sent).toHaveLength(1);
-    expect(typesOf(sent[0][0].answers).sort()).toEqual([ RType.TXT, RType.SRV ].sort());
+    clock.advance(20);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(typesOf(sent[0][0].answers).sort(), [ RType.TXT, RType.SRV ].sort());
   });
 
   it("answers a probe query at once, whatever it asks", () => {
@@ -145,7 +154,7 @@ describe("Responder.handleQuery", () => {
     const probe = new DNSPacket({ authorities: [service.srvRecord()], questions: [new Question(service.getTypePTR(), QType.PTR)], type: PacketType.QUERY });
 
     responder.handleQuery(probe, multicastQuerier);
-    expect(sent).toHaveLength(1);
+    assert.equal(sent.length, 1);
   });
 
   it("merges two delayed answers for one interface into a single packet", () => {
@@ -154,9 +163,9 @@ describe("Responder.handleQuery", () => {
     responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR)]), multicastQuerier);
     responder.handleQuery(query([new Question(Responder.SERVICE_TYPE_ENUMERATION_NAME, QType.PTR)]), multicastQuerier);
 
-    jest.advanceTimersByTime(200);
-    expect(sent).toHaveLength(1);
-    expect([...sent[0][0].answers.values()].map(record => record.name).sort()).toEqual([ "_hap._tcp.local.", "_services._dns-sd._udp.local." ]);
+    clock.advance(200);
+    assert.equal(sent.length, 1);
+    assert.deepEqual([...sent[0][0].answers.values()].map(record => record.name).sort(), [ "_hap._tcp.local.", "_services._dns-sd._udp.local." ]);
   });
 
   it("sends a unique answer with a delayed answer already waiting for that interface, where both fit one packet", () => {
@@ -164,20 +173,20 @@ describe("Responder.handleQuery", () => {
 
     responder.handleQuery(query([new Question(Responder.SERVICE_TYPE_ENUMERATION_NAME, QType.PTR)]), multicastQuerier);
     responder.handleQuery(query([new Question(service.getFQDN(), QType.TXT)]), multicastQuerier);
-    expect(sent).toHaveLength(0);
+    assert.equal(sent.length, 0);
 
-    jest.advanceTimersByTime(20);
-    expect(sent).toHaveLength(1);
-    expect(typesOf(sent[0][0].answers).sort()).toEqual([ RType.PTR, RType.TXT ].sort());
+    clock.advance(20);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(typesOf(sent[0][0].answers).sort(), [ RType.PTR, RType.TXT ].sort());
   });
 
   it("leaves out an answer the query lists as known, and sends nothing when every answer is known", () => {
     const { responder, sent, service } = makeQueryResponder();
 
     responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR)], [service.ptrRecord()]), multicastQuerier);
-    jest.advanceTimersByTime(200);
+    clock.advance(200);
 
-    expect(sent).toHaveLength(0);
+    assert.equal(sent.length, 0);
   });
 
   it("answers a question asking for a unicast response to the querier's address, at once", () => {
@@ -185,11 +194,11 @@ describe("Responder.handleQuery", () => {
 
     responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR, true)]), multicastQuerier);
 
-    expect(sent).toHaveLength(1);
-    expect(sent[0][1]).toBe(multicastQuerier);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0][1], multicastQuerier);
     // A unicast response to a multicast querier keeps the id zero, the cache-flush bits and the full ttl.
-    expect(sent[0][0].id).toBe(0);
-    expect([...sent[0][0].answers.values()][0].ttl).toBe(4500);
+    assert.equal(sent[0][0].id, 0);
+    assert.equal([...sent[0][0].answers.values()][0].ttl, 4500);
   });
 
   it("answers a legacy unicast query (RFC 6762 6.7) to its source port, with the id and question repeated, a ttl of 10 and no cache-flush bit", () => {
@@ -197,17 +206,17 @@ describe("Responder.handleQuery", () => {
 
     responder.handleQuery(query([new Question(service.getFQDN(), QType.SRV)]), legacyQuerier);
 
-    expect(sent).toHaveLength(1);
-    expect(sent[0][1]).toBe(legacyQuerier);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0][1], legacyQuerier);
 
     const packet = sent[0][0];
     const records = [ ...packet.answers.values(), ...packet.additionals.values() ];
 
-    expect(packet.id).toBe(0x1234);
-    expect([...packet.questions.values()].map(question => question.name)).toEqual([service.getFQDN()]);
-    expect(packet.legacyUnicastEncodingEnabled()).toBe(true);
-    expect(records.length).toBeGreaterThan(1);
-    expect(records.every(record => record.ttl === 10 && !record.flushFlag)).toBe(true);
+    assert.equal(packet.id, 0x1234);
+    assert.deepEqual([...packet.questions.values()].map(question => question.name), [service.getFQDN()]);
+    assert.equal(packet.legacyUnicastEncodingEnabled(), true);
+    assert.ok(records.length > 1);
+    assert.equal(records.every(record => record.ttl === 10 && !record.flushFlag), true);
   });
 
   it("answers an A question on the bare label of a hostname, without its domain", () => {
@@ -215,8 +224,8 @@ describe("Responder.handleQuery", () => {
 
     responder.handleQuery(query([new Question("Kitchen", QType.A)]), multicastQuerier);
 
-    expect(sent).toHaveLength(1);
-    expect([...sent[0][0].answers.values()].map(record => [ record.type, record.name ])).toEqual([[ RType.A, "Kitchen.local." ]]);
+    assert.equal(sent.length, 1);
+    assert.deepEqual([...sent[0][0].answers.values()].map(record => [ record.type, record.name ]), [[ RType.A, "Kitchen.local." ]]);
   });
 
   it("answers no question of another class than IN or ANY", () => {
@@ -224,9 +233,9 @@ describe("Responder.handleQuery", () => {
 
     // Class 3 is CH (Chaos), which a decoded question may carry though ciao names no such class.
     responder.handleQuery(query([new Question(service.getFQDN(), QType.SRV, false, 3 as QClass)]), multicastQuerier);
-    jest.advanceTimersByTime(200);
+    clock.advance(200);
 
-    expect(sent).toHaveLength(0);
+    assert.equal(sent.length, 0);
   });
 
   /* An answer waiting out its delay was gathered when the question arrived. By the time it is sent the services may have changed, and a response only holds
@@ -236,18 +245,20 @@ describe("Responder.handleQuery", () => {
     // The browse question for Kitchen's type, whose answer carries every record of the service.
     const browse = (service: CiaoService): DNSPacket => query([new Question(service.getTypePTR(), QType.PTR)]);
 
-    it.each<[string, (service: CiaoService) => void]>([
+    for (const [ label, withdraw ] of [
       [ "end()", service => void service.end() ],
       [ "a network change, which has it probed again", service => service.handleNetworkInterfaceUpdate({ added: [] }) ],
-    ])("is not sent after %s", (_, withdraw) => {
-      const { responder, sent, service } = makeQueryResponder();
+    ] satisfies [string, (service: CiaoService) => void][]) {
+      it(`is not sent after ${label}`, () => {
+        const { responder, sent, service } = makeQueryResponder();
 
-      responder.handleQuery(browse(service), multicastQuerier);
-      withdraw(service);
-      jest.advanceTimersByTime(200);
+        responder.handleQuery(browse(service), multicastQuerier);
+        withdraw(service);
+        clock.advance(200);
 
-      expect(sent).toHaveLength(0);
-    });
+        assert.equal(sent.length, 0);
+      });
+    }
 
     // Kitchen's records were built once, so one more build of Pantry's leaves the services that answer with as many builds between them as before.
     it("is not sent after end() when another service's updateTxt() follows it", () => {
@@ -257,9 +268,9 @@ describe("Responder.handleQuery", () => {
       responder.handleQuery(browse(service), multicastQuerier);
       void service.end();
       pantry.updateTxt({ a: "2" }, true);
-      jest.advanceTimersByTime(200);
+      clock.advance(200);
 
-      expect(sent).toHaveLength(0);
+      assert.equal(sent.length, 0);
     });
 
     it("keeps what another service still answers with after end() of the first", () => {
@@ -268,27 +279,29 @@ describe("Responder.handleQuery", () => {
 
       responder.handleQuery(browse(service), multicastQuerier);
       void service.end();
-      jest.advanceTimersByTime(200);
+      clock.advance(200);
 
-      expect(sent).toHaveLength(1);
+      assert.equal(sent.length, 1);
 
       const names = [ ...sent[0][0].answers.values(), ...sent[0][0].additionals.values() ].map(record => record.name);
 
-      expect([...sent[0][0].answers.keys()]).toEqual([pantry.ptrRecord().asString()]);
-      expect(new Set(names)).toEqual(new Set([ service.getTypePTR(), pantry.getFQDN(), pantry.getHostname() ]));
+      assert.deepEqual([...sent[0][0].answers.keys()], [pantry.ptrRecord().asString()]);
+      assert.deepEqual(new Set(names), new Set([ service.getTypePTR(), pantry.getFQDN(), pantry.getHostname() ]));
     });
 
-    it.each([ true, false ])("leaves out the TXT record an updateTxt() replaced (silent: %s), and keeps the others", silent => {
-      const { responder, sent, service } = makeQueryResponder();
+    for (const silent of [ true, false ]) {
+      it(`leaves out the TXT record an updateTxt() replaced (silent: ${silent}), and keeps the others`, () => {
+        const { responder, sent, service } = makeQueryResponder();
 
-      responder.handleQuery(browse(service), multicastQuerier);
-      service.updateTxt({ a: "2" }, silent);
-      jest.advanceTimersByTime(20);
+        responder.handleQuery(browse(service), multicastQuerier);
+        service.updateTxt({ a: "2" }, silent);
+        clock.advance(20);
 
-      expect(sent).toHaveLength(1);
-      expect(typesOf(sent[0][0].answers)).toEqual([RType.PTR]);
-      expect(typesOf(sent[0][0].additionals)).toEqual([ RType.SRV, RType.A, RType.NSEC, RType.NSEC ]);
-    });
+        assert.equal(sent.length, 1);
+        assert.deepEqual(typesOf(sent[0][0].answers), [RType.PTR]);
+        assert.deepEqual(typesOf(sent[0][0].additionals), [ RType.SRV, RType.A, RType.NSEC, RType.NSEC ]);
+      });
+    }
 
     it("is not sent when the TXT record an updateTxt() replaced was its only answer", () => {
       const { responder, sent, service } = makeQueryResponder();
@@ -296,9 +309,9 @@ describe("Responder.handleQuery", () => {
       // The second question, for a name nobody here owns, is what has the answer to the first delayed.
       responder.handleQuery(query([ new Question(service.getFQDN(), QType.TXT), new Question("Pantry._hap._tcp.local.", QType.TXT) ]), multicastQuerier);
       service.updateTxt({ a: "2" }, true);
-      jest.advanceTimersByTime(200);
+      clock.advance(200);
 
-      expect(sent).toHaveLength(0);
+      assert.equal(sent.length, 0);
     });
 
     it("keeps the current TXT record when a question asked after an updateTxt() joins an answer queued before it", () => {
@@ -309,11 +322,11 @@ describe("Responder.handleQuery", () => {
       responder.handleQuery(browse(service), multicastQuerier);
       service.updateTxt({ a: "2" }, true);
       responder.handleQuery(query([ new Question(service.getFQDN(), QType.TXT), new Question("Pantry._hap._tcp.local.", QType.TXT) ]), multicastQuerier);
-      jest.advanceTimersByTime(200);
+      clock.advance(200);
 
       const txtRecords = sent.flatMap(([packet]) => [ ...packet.answers.values(), ...packet.additionals.values() ]).filter(record => record.type === RType.TXT);
 
-      expect(txtRecords.map(record => record.dataAsString())).toEqual([service.txtRecord().dataAsString()]);
+      assert.deepEqual(txtRecords.map(record => record.dataAsString()), [service.txtRecord().dataAsString()]);
     });
 
     it("leaves out the address the interface no longer carries, and the NSEC listing its type", () => {
@@ -323,11 +336,11 @@ describe("Responder.handleQuery", () => {
       // A change that comes in during an announcement rebuilds the records of a service that goes on answering.
       en0.ipv4 = undefined;
       service.rebuildServiceRecords();
-      jest.advanceTimersByTime(200);
+      clock.advance(200);
 
-      expect(sent).toHaveLength(1);
-      expect(typesOf(sent[0][0].answers)).toEqual([RType.PTR]);
-      expect([...sent[0][0].additionals.values()].map(record => [ record.type, record.name ])).toEqual([
+      assert.equal(sent.length, 1);
+      assert.deepEqual(typesOf(sent[0][0].answers), [RType.PTR]);
+      assert.deepEqual([...sent[0][0].additionals.values()].map(record => [ record.type, record.name ]), [
         [ RType.TXT, service.getFQDN() ], [ RType.SRV, service.getFQDN() ], [ RType.AAAA, service.getHostname() ], [ RType.NSEC, service.getFQDN() ],
       ]);
     });
@@ -341,18 +354,18 @@ describe("Responder.handleQuery", () => {
       // Only Kitchen's records are built again, so Pantry goes on answering with the addresses it had.
       en0.uniqueLocalIpv6 = "fd00::6";
       service.rebuildServiceRecords();
-      jest.advanceTimersByTime(200);
+      clock.advance(200);
 
-      expect(sent).toHaveLength(1);
+      assert.equal(sent.length, 1);
 
       const records = [ ...sent[0][0].answers.values(), ...sent[0][0].additionals.values() ];
       const typesHeldFor = (name: string): RType[] => records.filter(record => record.name === name).map(record => record.type);
 
-      expect(typesHeldFor(service.getHostname())).toEqual([ RType.A, RType.NSEC ]);
-      expect(typesHeldFor(service.getFQDN())).toEqual([ RType.TXT, RType.SRV, RType.NSEC ]);
-      expect(typesHeldFor(service.getTypePTR())).toEqual([ RType.PTR, RType.PTR ]);
-      expect(typesHeldFor(pantry.getHostname())).toEqual([ RType.A, RType.AAAA, RType.AAAA, RType.NSEC ]);
-      expect(typesHeldFor(pantry.getFQDN())).toEqual([ RType.TXT, RType.SRV, RType.NSEC ]);
+      assert.deepEqual(typesHeldFor(service.getHostname()), [ RType.A, RType.NSEC ]);
+      assert.deepEqual(typesHeldFor(service.getFQDN()), [ RType.TXT, RType.SRV, RType.NSEC ]);
+      assert.deepEqual(typesHeldFor(service.getTypePTR()), [ RType.PTR, RType.PTR ]);
+      assert.deepEqual(typesHeldFor(pantry.getHostname()), [ RType.A, RType.AAAA, RType.AAAA, RType.NSEC ]);
+      assert.deepEqual(typesHeldFor(pantry.getFQDN()), [ RType.TXT, RType.SRV, RType.NSEC ]);
     });
   });
 
@@ -372,57 +385,59 @@ describe("Responder.handleQuery", () => {
     // Queues the answer to the questions, then runs the change, and hands back the bytes queued and the bytes sent.
     function queuedAndSent(responder: QueryResponder, sent: SentResponse[], questions: Question[], interfaceName: string, change: () => void): [ Buffer, Buffer ] {
       responder.handleQuery(query(questions), { ...multicastQuerier, interface: interfaceName });
-      expect(responder.delayedMulticastResponses).toHaveLength(1);
+      assert.equal(responder.delayedMulticastResponses.length, 1);
 
       const queued = responder.delayedMulticastResponses[0].getPacket().encode();
 
       change();
-      jest.advanceTimersByTime(20);
-      expect(sent.map(([ , destination ]) => destination)).toEqual([interfaceName]);
+      clock.advance(20);
+      assert.deepEqual(sent.map(([ , destination ]) => destination), [interfaceName]);
 
       return [ queued, sent[0][0].encode() ];
     }
 
-    it.each([ "en0", "en0/6" ])("is sent byte for byte on %s after another service's updateTxt()", interfaceName => {
-      for (const questionsFor of [ everyQuestion, (kitchen: CiaoService) => [new Question(kitchen.getTypePTR(), QType.PTR)] ]) {
-        const { announce, responder, sent, service } = makeQueryResponder({ subtypes: ["primary"] }, addresses);
-        const other = announce({ hostname: "other", name: "Pantry", port: 4712, type: "http" });
-        const [ queued, bytes ] = queuedAndSent(responder, sent, questionsFor(service), interfaceName, () => other.updateTxt({ a: "2" }, true));
+    for (const interfaceName of [ "en0", "en0/6" ]) {
+      it(`is sent byte for byte on ${interfaceName} after another service's updateTxt()`, () => {
+        for (const questionsFor of [ everyQuestion, (kitchen: CiaoService) => [new Question(kitchen.getTypePTR(), QType.PTR)] ]) {
+          const { announce, responder, sent, service } = makeQueryResponder({ subtypes: ["primary"] }, addresses);
+          const other = announce({ hostname: "other", name: "Pantry", port: 4712, type: "http" });
+          const [ queued, bytes ] = queuedAndSent(responder, sent, questionsFor(service), interfaceName, () => other.updateTxt({ a: "2" }, true));
 
-        expect(bytes).toEqual(queued);
-        // The packet held a record of every type, or the row would show less than it says.
-        expect(new Set([ ...typesOf(sent[0][0].answers), ...typesOf(sent[0][0].additionals) ]))
-          .toEqual(new Set([ RType.PTR, RType.SRV, RType.TXT, RType.A, RType.AAAA, RType.NSEC ]));
-      }
-    });
+          assert.deepEqual(bytes, queued);
+          // The packet held a record of every type, or the row would show less than it says.
+          assert.deepEqual(new Set([ ...typesOf(sent[0][0].answers), ...typesOf(sent[0][0].additionals) ]),
+            new Set([ RType.PTR, RType.SRV, RType.TXT, RType.A, RType.AAAA, RType.NSEC ]));
+        }
+      });
+    }
 
     it("is sent without asking a single question when nothing changed since it was queued", () => {
       const { announce, responder, sent, service } = makeQueryResponder({ subtypes: ["primary"] }, addresses);
-      const answerQuestion = jest.spyOn(responder, "answerQuestion");
+      const answerQuestion = mock.method(responder, "answerQuestion");
 
       announce({ hostname: "other", name: "Pantry", port: 4712, type: "http" });
 
-      const [ queued, bytes ] = queuedAndSent(responder, sent, everyQuestion(service), "en0", () => answerQuestion.mockClear());
+      const [ queued, bytes ] = queuedAndSent(responder, sent, everyQuestion(service), "en0", () => answerQuestion.mock.resetCalls());
 
-      expect(bytes).toEqual(queued);
-      expect(answerQuestion).not.toHaveBeenCalled();
+      assert.deepEqual(bytes, queued);
+      assert.equal(answerQuestion.mock.callCount(), 0);
     });
 
     it("is checked after another service's updateTxt(), each name and type in it asked for once, and keeps every record", () => {
       const { announce, responder, sent, service } = makeQueryResponder({ subtypes: ["primary"] }, addresses);
       const other = announce({ hostname: "other", name: "Pantry", port: 4712, type: "http" });
-      const answerQuestion = jest.spyOn(responder, "answerQuestion");
+      const answerQuestion = mock.method(responder, "answerQuestion");
       const [ queued, bytes ] = queuedAndSent(responder, sent, everyQuestion(service), "en0", () => {
         other.updateTxt({ a: "2" }, true);
-        answerQuestion.mockClear();
+        answerQuestion.mock.resetCalls();
       });
       const records = [ ...sent[0][0].answers.values(), ...sent[0][0].additionals.values() ];
-      const asked = answerQuestion.mock.calls.map(([question]) => (question as Question).asString());
+      const asked = answerQuestion.mock.calls.map(call => (call.arguments[0] as Question).asString());
 
-      expect(bytes).toEqual(queued);
-      expect(asked.length).toBeGreaterThan(0);
+      assert.deepEqual(bytes, queued);
+      assert.ok(asked.length > 0);
       // The three IPv6 addresses are asked for with one question between them.
-      expect(asked.sort()).toEqual([...new Set(records.map(record => new Question(record.name, record.type as number as QType).asString()))].sort());
+      assert.deepEqual(asked.sort(), [...new Set(records.map(record => new Question(record.name, record.type as number as QType).asString()))].sort());
     });
 
     it("is checked when it was merged with an answer queued on the other side of a change", () => {
@@ -430,16 +445,16 @@ describe("Responder.handleQuery", () => {
 
       responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR)]), multicastQuerier);
       service.updateTxt({ a: "2" }, true);
-      jest.advanceTimersByTime(10);
+      clock.advance(10);
       responder.handleQuery(query([new Question(Responder.SERVICE_TYPE_ENUMERATION_NAME, QType.PTR)]), multicastQuerier);
-      expect(responder.delayedMulticastResponses).toHaveLength(1);
+      assert.equal(responder.delayedMulticastResponses.length, 1);
 
-      jest.advanceTimersByTime(20);
-      expect(sent).toHaveLength(1);
-      expect([...sent[0][0].answers.values()].map(record => record.name).sort()).toEqual([ "_hap._tcp.local.", "_services._dns-sd._udp.local." ]);
+      clock.advance(20);
+      assert.equal(sent.length, 1);
+      assert.deepEqual([...sent[0][0].answers.values()].map(record => record.name).sort(), [ "_hap._tcp.local.", "_services._dns-sd._udp.local." ]);
       // The merged answer went through the check: the TXT record of the first one was replaced after it was queued.
-      expect(typesOf(sent[0][0].additionals)).not.toContain(RType.TXT);
-      expect(typesOf(sent[0][0].additionals)).toContain(RType.SRV);
+      assert.ok(!typesOf(sent[0][0].additionals).includes(RType.TXT));
+      assert.ok(typesOf(sent[0][0].additionals).includes(RType.SRV));
     });
   });
 
@@ -448,14 +463,14 @@ describe("Responder.handleQuery", () => {
       const { responder, sent, service } = makeQueryResponder();
 
       responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR)], [], true), multicastQuerier);
-      jest.advanceTimersByTime(200);
-      expect(sent).toHaveLength(0);
+      clock.advance(200);
+      assert.equal(sent.length, 0);
 
       // The second packet carries no question, only the known answer the first had no room for.
       responder.handleQuery(query([], [service.ptrRecord()]), multicastQuerier);
-      jest.advanceTimersByTime(200);
-      expect(sent).toHaveLength(0);
-      expect(jest.getTimerCount()).toBe(0);
+      clock.advance(200);
+      assert.equal(sent.length, 0);
+      assert.equal(clock.timerCount, 0);
     });
 
     it("answers the question once the last packet arrives without the answer among its known answers", () => {
@@ -463,44 +478,44 @@ describe("Responder.handleQuery", () => {
 
       responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR)], [], true), multicastQuerier);
       responder.handleQuery(query([], [service.txtRecord()]), multicastQuerier);
-      jest.advanceTimersByTime(200);
+      clock.advance(200);
 
-      expect(sent).toHaveLength(1);
-      expect(typesOf(sent[0][0].answers)).toEqual([RType.PTR]);
+      assert.equal(sent.length, 1);
+      assert.deepEqual(typesOf(sent[0][0].answers), [RType.PTR]);
       // The TXT record the querier knows is left out of the additionals.
-      expect(typesOf(sent[0][0].additionals)).not.toContain(RType.TXT);
+      assert.ok(!typesOf(sent[0][0].additionals).includes(RType.TXT));
     });
 
     it("answers a truncated query with what arrived when its next packet does not come within half a second", () => {
       const { responder, sent, service } = makeQueryResponder();
 
       responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR)], [], true), multicastQuerier);
-      jest.advanceTimersByTime(399);
-      expect(sent).toHaveLength(0);
+      clock.advance(399);
+      assert.equal(sent.length, 0);
 
       // The wait is 400 ms with Math.random at zero, then 20 ms for the delayed answer of a shared record.
-      jest.advanceTimersByTime(21);
-      expect(sent).toHaveLength(1);
-      expect(typesOf(sent[0][0].answers)).toEqual([RType.PTR]);
+      clock.advance(21);
+      assert.equal(sent.length, 1);
+      assert.deepEqual(typesOf(sent[0][0].answers), [RType.PTR]);
 
       // A packet arriving now starts a query of its own, and it carries no question to answer.
       responder.handleQuery(query([], [service.txtRecord()]), multicastQuerier);
-      jest.advanceTimersByTime(200);
-      expect(sent).toHaveLength(1);
+      clock.advance(200);
+      assert.equal(sent.length, 1);
     });
 
     it("leaves out the answers a timed-out truncated query listed as known", () => {
       const { responder, sent, service } = makeQueryResponder();
 
       responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR)], [service.ptrRecord()], true), multicastQuerier);
-      jest.advanceTimersByTime(1000);
+      clock.advance(1000);
 
-      expect(sent).toHaveLength(0);
+      assert.equal(sent.length, 0);
     });
 
     it("forgets a truncated query that is still waiting when the Responder shuts down", async () => {
       const { responder, sent, service } = makeQueryResponder();
-      const shutdown = jest.fn();
+      const shutdown = mock.fn();
       Object.assign(responder, {
         optionsString: "truncated-query-shutdown",
         refCount: 1,
@@ -512,17 +527,17 @@ describe("Responder.handleQuery", () => {
       responder.announcedServices.clear();
       await (responder as unknown as Responder).shutdown();
 
-      expect(shutdown).toHaveBeenCalledTimes(1);
+      assert.equal(shutdown.mock.callCount(), 1);
       // The query's timer is stopped, so the shut-down Responder answers nothing later.
-      expect(jest.getTimerCount()).toBe(0);
-      expect((responder as unknown as { truncatedQueries: Map<string, unknown> }).truncatedQueries.size).toBe(0);
-      jest.advanceTimersByTime(1000);
-      expect(sent).toHaveLength(0);
+      assert.equal(clock.timerCount, 0);
+      assert.equal((responder as unknown as { truncatedQueries: Map<string, unknown> }).truncatedQueries.size, 0);
+      clock.advance(1000);
+      assert.equal(sent.length, 0);
     });
 
     it("drops the answer of a timed-out truncated query, without throwing out of the timer, when its interface has gone", () => {
       const { responder, service } = makeQueryResponder();
-      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      const warn = mock.method(console, "warn", () => undefined);
       // The interface went away while the query waited for its next packet, so its socket is gone, and the send throws as MDNSServer.send does.
       (responder as unknown as { server: { sendResponse: () => void } }).server.sendResponse = () => {
         throw new InterfaceNotFoundError("Could not find socket for given network interface 'en0'");
@@ -531,22 +546,22 @@ describe("Responder.handleQuery", () => {
       // An SRV record is unique, so its answer goes out at once, from the timer of the truncated query.
       responder.handleQuery(query([new Question(service.getFQDN(), QType.SRV)], [], true), multicastQuerier);
 
-      expect(() => jest.advanceTimersByTime(500)).not.toThrow();
-      expect(warn).not.toHaveBeenCalled();
+      assert.doesNotThrow(() => clock.advance(500));
+      assert.equal(warn.mock.callCount(), 0);
     });
 
     it("logs any other error answering a timed-out truncated query, without throwing out of the timer", () => {
       const { responder, service } = makeQueryResponder();
-      const warn = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+      const warn = mock.method(console, "warn", () => undefined);
       (responder as unknown as { server: { sendResponse: () => void } }).server.sendResponse = () => {
         throw new Error("encode failed");
       };
 
       responder.handleQuery(query([new Question(service.getFQDN(), QType.SRV)], [], true), multicastQuerier);
 
-      expect(() => jest.advanceTimersByTime(500)).not.toThrow();
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0][0]).toContain("encode failed");
+      assert.doesNotThrow(() => clock.advance(500));
+      assert.equal(warn.mock.callCount(), 1);
+      assert.ok(warn.mock.calls[0].arguments[0].includes("encode failed"));
     });
   });
 });

@@ -1,15 +1,18 @@
-import { DNSPacket, OpCode, PacketDefinition, PacketFlags, PacketType, QClass, QType, RCode, RType, udpPayloadSizeFromEnv } from "./DNSPacket";
-import { Question } from "./Question";
-import { AAAARecord } from "./records/AAAARecord";
-import { ARecord } from "./records/ARecord";
-import { CNAMERecord } from "./records/CNAMERecord";
-import { NSECRecord } from "./records/NSECRecord";
-import { PTRRecord } from "./records/PTRRecord";
-import { SRVRecord } from "./records/SRVRecord";
-import { TXTRecord } from "./records/TXTRecord";
-import { runPacketEncodingTest } from "./test-utils";
+import assert from "node:assert/strict";
+import { afterEach, describe, it, mock } from "node:test";
+import type { OpCode, PacketDefinition, PacketFlags, RCode } from "./DNSPacket.ts";
+import { DNSPacket, PacketType, QClass, QType, RType, udpPayloadSizeFromEnv } from "./DNSPacket.ts";
+import { Question } from "./Question.ts";
+import { AAAARecord } from "./records/AAAARecord.ts";
+import { ARecord } from "./records/ARecord.ts";
+import { CNAMERecord } from "./records/CNAMERecord.ts";
+import { NSECRecord } from "./records/NSECRecord.ts";
+import { PTRRecord } from "./records/PTRRecord.ts";
+import { SRVRecord } from "./records/SRVRecord.ts";
+import { TXTRecord } from "./records/TXTRecord.ts";
+import { runPacketEncodingTest } from "./round-trip.helpers.ts";
 
-describe(DNSPacket, () => {
+describe("DNSPacket", () => {
   it("should encode responses", () => {
     const aRecord = new ARecord("example.org", "192.168.0.0");
     aRecord.flushFlag = true;
@@ -70,20 +73,20 @@ describe(DNSPacket, () => {
       answers,
     }, udpPayloadSize);
 
-    expect(packets.length).toBeGreaterThan(1);
+    assert.ok(packets.length > 1);
 
     // no packet may exceed the payload size, and none may be left empty
     for (const packet of packets) {
-      expect(packet.encode().length).toBeLessThanOrEqual(udpPayloadSize);
-      expect(packet.questions.size + packet.answers.size).toBeGreaterThan(0);
+      assert.ok(packet.encode().length <= udpPayloadSize);
+      assert.ok(packet.questions.size + packet.answers.size > 0);
     }
 
     // every answer must survive the split exactly once, and every packet except the
     // last must be marked truncated
     const carried = packets.reduce((total, packet) => total + packet.answers.size, 0);
-    expect(carried).toBe(answers.length);
-    packets.slice(0, -1).forEach(packet => expect(packet.flags.truncation).toBe(true));
-    expect(packets[packets.length - 1].flags.truncation).toBeFalsy();
+    assert.equal(carried, answers.length);
+    packets.slice(0, -1).forEach(packet => assert.equal(packet.flags.truncation, true));
+    assert.ok(!packets[packets.length - 1].flags.truncation);
   });
 
   it("retains the records asked for, in order, in a packet that still encodes and decodes to them", () => {
@@ -105,14 +108,14 @@ describe(DNSPacket, () => {
     const typesIn = (section: DNSPacket["answers"]) => [...section.values()].map(record => record.type);
 
     packet.retainRecords(() => true);
-    expect(packet.encode()).toEqual(whole);
+    assert.deepEqual(packet.encode(), whole);
 
     packet.retainRecords(record => record.type !== RType.TXT && record.type !== RType.A);
 
     const decoded = DNSPacket.decode(context, packet.encode());
 
-    expect(typesIn(decoded.answers)).toEqual([ RType.PTR, RType.SRV ]);
-    expect(typesIn(decoded.additionals)).toEqual([ RType.AAAA, RType.NSEC ]);
+    assert.deepEqual(typesIn(decoded.answers), [ RType.PTR, RType.SRV ]);
+    assert.deepEqual(typesIn(decoded.additionals), [ RType.AAAA, RType.NSEC ]);
   });
 
   it("estimates the length of a packet that lost records by the ones it kept", () => {
@@ -123,10 +126,10 @@ describe(DNSPacket, () => {
     const packet = packetOf(kept, new PTRRecord("_hap._tcp.local.", "Pantry._hap._tcp.local."));
 
     // Asking for the estimate stores it in the packet.
-    expect(estimatedLength(packet)).toBeGreaterThan(estimatedLength(packetOf(kept)));
+    assert.ok(estimatedLength(packet) > estimatedLength(packetOf(kept)));
 
     packet.retainRecords(record => record === kept);
-    expect(estimatedLength(packet)).toBe(estimatedLength(packetOf(kept)));
+    assert.equal(estimatedLength(packet), estimatedLength(packetOf(kept)));
   });
 
   // a name over the limits makes the whole packet invalid. Dropping just the record it is in would let
@@ -143,8 +146,8 @@ describe(DNSPacket, () => {
       ...ptrRecord([ 0xC0, 12 ], [ labelLength, ...Buffer.alloc(labelLength, "x"), 0xC0, 12 ]),
     ]);
 
-    expect(DNSPacket.decode(context, packet(61)).answers.size).toBe(2); // 62 + 193 = 255 bytes
-    expect(() => DNSPacket.decode(context, packet(62))).toThrow(/maximum length/); // 256 bytes
+    assert.equal(DNSPacket.decode(context, packet(61)).answers.size, 2); // 62 + 193 = 255 bytes
+    assert.throws(() => DNSPacket.decode(context, packet(62)), /maximum length/); // 256 bytes
   });
 
   describe("canBeCombinedWith", () => {
@@ -159,52 +162,59 @@ describe(DNSPacket, () => {
       zero: true,
     };
 
-    it.each(Object.keys(everyFlag))("combines queries that both set %s, and never one that sets it with one that does not", flag => {
-      const plain = new DNSPacket({ type: PacketType.QUERY });
-      const flagged = new DNSPacket({ flags: { [flag]: true }, type: PacketType.QUERY });
+    for (const flag of Object.keys(everyFlag)) {
+      it(`combines queries that both set ${flag}, and never one that sets it with one that does not`, () => {
+        const plain = new DNSPacket({ type: PacketType.QUERY });
+        const flagged = new DNSPacket({ flags: { [flag]: true }, type: PacketType.QUERY });
 
-      expect(plain.canBeCombinedWith(flagged)).toBe(false);
-      expect(flagged.canBeCombinedWith(plain)).toBe(false);
-      expect(flagged.canBeCombinedWith(new DNSPacket({ flags: { [flag]: true }, type: PacketType.QUERY }))).toBe(true);
-    });
+        assert.equal(plain.canBeCombinedWith(flagged), false);
+        assert.equal(flagged.canBeCombinedWith(plain), false);
+        assert.equal(flagged.canBeCombinedWith(new DNSPacket({ flags: { [flag]: true }, type: PacketType.QUERY })), true);
+      });
+    }
 
     // The two packets of a case differ in the named field alone. The constructor sets the authoritative answer flag on every response, so the query a response
     // is weighed against sets it as well.
-    it.each<[string, PacketDefinition, PacketDefinition]>([
+    for (const [ label, first, second ] of [
       ["id", { type: PacketType.QUERY }, { id: 1, type: PacketType.QUERY }],
       ["type", { flags: { authoritativeAnswer: true }, type: PacketType.QUERY }, { type: PacketType.RESPONSE }],
       ["opcode", { type: PacketType.QUERY }, { opcode: 5 as OpCode, type: PacketType.QUERY }],
       ["rcode", { type: PacketType.QUERY }, { rCode: 3 as RCode, type: PacketType.QUERY }],
-    ])("never combines packets that differ in their %s alone", (_field, first, second) => {
-      const packet = new DNSPacket(first);
-      const other = new DNSPacket(second);
+    ] satisfies [string, PacketDefinition, PacketDefinition][]) {
+      it(`never combines packets that differ in their ${label} alone`, () => {
+        const packet = new DNSPacket(first);
+        const other = new DNSPacket(second);
 
-      expect(other.flags).toEqual(packet.flags);
-      expect(packet.canBeCombinedWith(other)).toBe(false);
-      expect(other.canBeCombinedWith(packet)).toBe(false);
-      expect(packet.canBeCombinedWith(new DNSPacket(first))).toBe(true);
-    });
+        assert.deepEqual(other.flags, packet.flags);
+        assert.equal(packet.canBeCombinedWith(other), false);
+        assert.equal(other.canBeCombinedWith(packet), false);
+        assert.equal(packet.canBeCombinedWith(new DNSPacket(first)), true);
+      });
+    }
   });
 });
 
-describe(udpPayloadSizeFromEnv, () => {
+describe("udpPayloadSizeFromEnv", () => {
   afterEach(() => {
-    jest.restoreAllMocks();
+    mock.reset();
   });
 
   it("should use the default of 1440 bytes when CIAO_UPS is not set or empty", () => {
-    expect(udpPayloadSizeFromEnv(undefined)).toBe(1440);
-    expect(udpPayloadSizeFromEnv("")).toBe(1440);
+    assert.equal(udpPayloadSizeFromEnv(undefined), 1440);
+    assert.equal(udpPayloadSizeFromEnv(""), 1440);
   });
 
   it("should use the number of bytes CIAO_UPS gives", () => {
-    expect(udpPayloadSizeFromEnv("1232")).toBe(1232);
+    assert.equal(udpPayloadSizeFromEnv("1232"), 1232);
   });
 
-  it.each([ "abc", "0", "-5" ])("should refuse CIAO_UPS=%s with a warning and use the default", value => {
-    const warn = jest.spyOn(console, "warn").mockImplementation(() => { /* swallow */ });
+  for (const value of [ "abc", "0", "-5" ]) {
+    it(`should refuse CIAO_UPS=${value} with a warning and use the default`, () => {
+      const warn = mock.method(console, "warn", () => { /* swallow */ });
 
-    expect(udpPayloadSizeFromEnv(value)).toBe(1440);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining("Ignoring CIAO_UPS='" + value + "'"));
-  });
+      assert.equal(udpPayloadSizeFromEnv(value), 1440);
+      assert.equal(warn.mock.calls[0].arguments.length, 1);
+      assert.ok(warn.mock.calls[0].arguments[0].includes("Ignoring CIAO_UPS='" + value + "'"));
+    });
+  }
 });

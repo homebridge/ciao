@@ -1,5 +1,4 @@
 import assert from "assert";
-import deepEqual from "fast-deep-equal";
 import { AddressInfo } from "net";
 import { dnsTypeToString } from "./dns-string-utils";
 import { DNSLabelCoder, NonCompressionLabelCoder } from "./DNSLabelCoder";
@@ -329,10 +328,22 @@ export class DNSPacket {
   public canBeCombinedWith(packet: DNSPacket, udpPayloadSize = DNSPacket.UDP_PAYLOAD_SIZE_IPV4): boolean {
     // packet header must be identical
     return this.id === packet.id && this.type === packet.type
-      && this.opcode === packet.opcode && deepEqual(this.flags, packet.flags)
+      && this.opcode === packet.opcode && DNSPacket.flagsEquality(this.flags, packet.flags)
       && this.rcode === packet.rcode
       // and the data must fit into a udpPayloadSize sized packet
       && this.getEncodingLength() + packet.getEncodingLength() <= udpPayloadSize;
+  }
+
+  private static flagsEquality(a: PacketFlags, b: PacketFlags): boolean {
+    // Two combined packets share one header, so every flag is compared, the ones mdns does not use among them. A flag that is not set is missing, and reads
+    // as undefined on both sides.
+    return a.authoritativeAnswer === b.authoritativeAnswer
+      && a.truncation === b.truncation
+      && a.recursionDesired === b.recursionDesired
+      && a.recursionAvailable === b.recursionAvailable
+      && a.zero === b.zero
+      && a.authenticData === b.authenticData
+      && a.checkingDisabled === b.checkingDisabled;
   }
 
   public combineWith(packet: DNSPacket): void {

@@ -3,9 +3,9 @@ import assert from "assert";
 import childProcess from "child_process";
 import createDebug from "debug";
 import { EventEmitter } from "events";
-import deepEqual from "fast-deep-equal";
 import net from "net";
 import os, { NetworkInterfaceInfo } from "os";
+import { isDeepStrictEqual } from "util";
 import { canonicalizeIPv6, getNetAddress } from "./util/domain-formatter";
 import { errorMessage, errorStack } from "./util/errors";
 import Timeout = NodeJS.Timeout;
@@ -268,7 +268,7 @@ export class NetworkManager extends EventEmitter {
       const currentInterface = this.currentInterfaces.get(name);
 
       if (currentInterface) { // the interface could potentially have changed
-        if (!deepEqual(currentInterface, networkInterface)) {
+        if (!isDeepStrictEqual(currentInterface, networkInterface)) {
           // indeed the interface changed
           const change: InterfaceChange = {
             name: name,

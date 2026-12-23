@@ -1,4 +1,3 @@
-import "source-map-support/register"; // registering node-source-map-support for typescript stack traces
 // ⚠️ MUST stay above the `debug` import: loading `debug` deletes an empty DEBUG from
 // the environment, so the value has to be read before that happens. Pinned by the
 // import-order test in util/captured-debug-env.spec.ts (homebridge/ciao#72).

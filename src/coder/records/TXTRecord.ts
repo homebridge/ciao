@@ -54,8 +54,7 @@ export class TXTRecord extends ResourceRecord {
   }
 
   public dataEquals(record: TXTRecord): boolean {
-    // deepEquals on buffers doesn't really work; Buffer.compare avoids
-    // the per-byte hex stringification of the previous implementation.
+    // Each string is a buffer, which is compared by its bytes: === would only tell whether both records hold the same buffer object.
     if (this.txt.length !== record.txt.length) {
       return false;
     }

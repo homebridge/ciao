@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/ban-ts-comment */
 import { NetworkManager, NetworkManagerEvent, NetworkInterface, NetworkUpdate, InterfaceName } from "./NetworkManager";
 import childProcess, { ExecException } from "child_process";
-import os from "os";
+import os, { NetworkInterfaceInfo } from "os";
 
 const execMock = jest.spyOn(childProcess, "exec");
 
@@ -436,6 +436,66 @@ describe(NetworkManager, () => {
       await jest.advanceTimersByTimeAsync(0);
 
       expect(jest.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe("a check after the first read of the interfaces", () => {
+    const loopback: NetworkInterfaceInfo[] = [
+      { address: "127.0.0.1", cidr: "127.0.0.1/8", family: "IPv4", internal: true, mac: "00:00:00:00:00:00", netmask: "255.0.0.0" },
+    ];
+    const ipv4: NetworkInterfaceInfo = {
+      address: "192.0.2.1", cidr: "192.0.2.1/24", family: "IPv4", internal: false, mac: "00:00:5e:00:53:01", netmask: "255.255.255.0",
+    };
+    const uniqueLocalIpv6: NetworkInterfaceInfo = {
+      address: "fd00::1", cidr: "fd00::1/64", family: "IPv6", internal: false, mac: "00:00:5e:00:53:01", netmask: "ffff:ffff:ffff:ffff::", scopeid: 0,
+    };
+    let manager: NetworkManager | undefined;
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      manager?.shutdown();
+      manager = undefined;
+      jest.useRealTimers();
+      jest.restoreAllMocks();
+    });
+
+    /* The updates one check sends when the operating system reports eth0 as first at the start and as second from then on. The manager builds its record of
+     * eth0 anew on every read, so two equal answers of the operating system give it two records that are equal and never the same object. It is restricted to
+     * eth0 by name, so no platform command runs.
+     */
+    async function updatesOfCheck(first: NetworkInterfaceInfo[], second: NetworkInterfaceInfo[]): Promise<NetworkUpdate[]> {
+      const updates: NetworkUpdate[] = [];
+      const networkInterfaces = jest.spyOn(os, "networkInterfaces").mockReturnValue({ eth0: first, lo: loopback });
+
+      manager = new NetworkManager({ interface: "eth0" });
+      manager.on(NetworkManagerEvent.NETWORK_UPDATE, update => updates.push(update));
+      await manager.waitForInit();
+      expect([...manager.getInterfaceMap().keys()]).toEqual(["eth0", "lo"]);
+
+      networkInterfaces.mockClear().mockReturnValue({ eth0: second, lo: loopback });
+      await jest.advanceTimersByTimeAsync(15000);
+      expect(networkInterfaces).toHaveBeenCalled();
+
+      return updates;
+    }
+
+    it("sends no update for an interface that reads as it did before", async () => {
+      expect(await updatesOfCheck([ipv4], [{ ...ipv4 }])).toEqual([]);
+    });
+
+    it("names an interface whose mac address changed, and nothing else of it", async () => {
+      expect(await updatesOfCheck([ipv4], [{ ...ipv4, mac: "00:00:5e:00:53:02" }])).toStrictEqual([
+        { added: undefined, changes: [{ name: "eth0" }], removed: undefined },
+      ]);
+    });
+
+    it("names the unique local address an interface gained", async () => {
+      expect(await updatesOfCheck([ipv4], [{ ...ipv4 }, uniqueLocalIpv6])).toStrictEqual([
+        { added: undefined, changes: [{ name: "eth0", updatedUniqueLocalIpv6: "fd00::1" }], removed: undefined },
+      ]);
     });
   });
 

@@ -83,6 +83,63 @@ describe(ResourceRecord, () => {
     runRecordEncodingTest(record);
   });
 
+  describe("the equality of OPT records", () => {
+    interface OPTFields {
+      code?: number;
+      data?: string;
+      dnsSecOK?: boolean;
+      ednsVersion?: number;
+      extendedRCode?: number;
+      udpPayloadSize?: number;
+      zero?: number;
+    }
+
+    // An OPT record holding one option, built with buffers and flags of its own. Each field a case does not name takes the value given here.
+    function optRecord({ code = 1337, data = "abc", dnsSecOK = true, ednsVersion = 1, extendedRCode = 2, udpPayloadSize = 1472, zero = 3 }: OPTFields = {}): OPTRecord {
+      return new OPTRecord(udpPayloadSize, [{ code, data: Buffer.from(data) }], extendedRCode, { dnsSecOK, zero }, ednsVersion);
+    }
+
+    it("should hold for records whose fields are all the same", () => {
+      expect(optRecord().dataEquals(optRecord())).toBe(true);
+    });
+
+    // dataEquals() is called itself, because aboutEqual() compares the class first, which is the payload size on an OPT record.
+    it.each<[string, OPTFields]>([
+      ["payload size", { udpPayloadSize: 1440 }],
+      ["extended rcode", { extendedRCode: 13 }],
+      ["version", { ednsVersion: 2 }],
+      ["option's code", { code: 1338 }],
+      ["option's data", { data: "abd" }],
+      ["DO bit", { dnsSecOK: false }],
+      ["Z", { zero: 4 }],
+    ])("should not hold for records that differ in their %s alone", (_field, fields) => {
+      expect(optRecord().dataEquals(optRecord(fields))).toBe(false);
+      expect(optRecord(fields).dataEquals(optRecord())).toBe(false);
+    });
+
+    it.each<[string, string[], string[]]>([
+      ["one more option", ["a"], [ "a", "b" ]],
+      ["another option after the first", [ "a", "b" ], [ "a", "c" ]],
+    ])("should not hold for records with %s", (_case, first, second) => {
+      const record = (data: string[]) => new OPTRecord(1472, data.map(text => ({ code: 1337, data: Buffer.from(text) })));
+
+      expect(record(first).dataEquals(record(second))).toBe(false);
+      expect(record(second).dataEquals(record(first))).toBe(false);
+    });
+  });
+
+  describe("the equality of TXT records", () => {
+    const record = (...strings: string[]) => new TXTRecord("test.local.", strings.map(text => Buffer.from(text)));
+
+    it.each<[string, TXTRecord, TXTRecord]>([
+      ["one more string", record("a=1"), record("a=1", "b=1")],
+      ["another string after the first", record("a=1", "b=1"), record("a=1", "b=2")],
+    ])("should not hold for records with %s", (_case, first, second) => {
+      expect(first.dataEquals(second)).toBe(false);
+      expect(second.dataEquals(first)).toBe(false);
+    });
+  });
+
   it("should encode PTR", () => {
     runRecordEncodingTest(new PTRRecord("test.local.", "test2.local."));
     runRecordEncodingTest(new PTRRecord("sub.test.local.", "test2.local."));

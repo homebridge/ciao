@@ -1,4 +1,4 @@
-import { DNSPacket, PacketType, QClass, QType, RType, udpPayloadSizeFromEnv } from "./DNSPacket";
+import { DNSPacket, OpCode, PacketDefinition, PacketFlags, PacketType, QClass, QType, RCode, RType, udpPayloadSizeFromEnv } from "./DNSPacket";
 import { Question } from "./Question";
 import { AAAARecord } from "./records/AAAARecord";
 import { ARecord } from "./records/ARecord";
@@ -145,6 +145,45 @@ describe(DNSPacket, () => {
 
     expect(DNSPacket.decode(context, packet(61)).answers.size).toBe(2); // 62 + 193 = 255 bytes
     expect(() => DNSPacket.decode(context, packet(62))).toThrow(/maximum length/); // 256 bytes
+  });
+
+  describe("canBeCombinedWith", () => {
+    // Every flag has its key here, so a flag added to PacketFlags does not compile until it is listed, which gives it its case below.
+    const everyFlag: Record<keyof PacketFlags, true> = {
+      authenticData: true,
+      authoritativeAnswer: true,
+      checkingDisabled: true,
+      recursionAvailable: true,
+      recursionDesired: true,
+      truncation: true,
+      zero: true,
+    };
+
+    it.each(Object.keys(everyFlag))("combines queries that both set %s, and never one that sets it with one that does not", flag => {
+      const plain = new DNSPacket({ type: PacketType.QUERY });
+      const flagged = new DNSPacket({ flags: { [flag]: true }, type: PacketType.QUERY });
+
+      expect(plain.canBeCombinedWith(flagged)).toBe(false);
+      expect(flagged.canBeCombinedWith(plain)).toBe(false);
+      expect(flagged.canBeCombinedWith(new DNSPacket({ flags: { [flag]: true }, type: PacketType.QUERY }))).toBe(true);
+    });
+
+    // The two packets of a case differ in the named field alone. The constructor sets the authoritative answer flag on every response, so the query a response
+    // is weighed against sets it as well.
+    it.each<[string, PacketDefinition, PacketDefinition]>([
+      ["id", { type: PacketType.QUERY }, { id: 1, type: PacketType.QUERY }],
+      ["type", { flags: { authoritativeAnswer: true }, type: PacketType.QUERY }, { type: PacketType.RESPONSE }],
+      ["opcode", { type: PacketType.QUERY }, { opcode: 5 as OpCode, type: PacketType.QUERY }],
+      ["rcode", { type: PacketType.QUERY }, { rCode: 3 as RCode, type: PacketType.QUERY }],
+    ])("never combines packets that differ in their %s alone", (_field, first, second) => {
+      const packet = new DNSPacket(first);
+      const other = new DNSPacket(second);
+
+      expect(other.flags).toEqual(packet.flags);
+      expect(packet.canBeCombinedWith(other)).toBe(false);
+      expect(other.canBeCombinedWith(packet)).toBe(false);
+      expect(packet.canBeCombinedWith(new DNSPacket(first))).toBe(true);
+    });
   });
 });
 

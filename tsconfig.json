@@ -3,7 +3,6 @@
         "target": "ES2024",
         "useDefineForClassFields": false,
         "module": "commonjs",
-        "importHelpers": true,
         "lib": ["es2024"],
         "declaration": true,
         "sourceMap": true,

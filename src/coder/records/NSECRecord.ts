@@ -1,5 +1,4 @@
 import assert from "assert";
-import deepEqual from "fast-deep-equal";
 import { dnsLowerCase } from "../../util/dns-equal";
 import { DNSLabelCoder } from "../DNSLabelCoder";
 import { DecodedData, RType } from "../DNSPacket";
@@ -146,7 +145,16 @@ export class NSECRecord extends ResourceRecord {
   }
 
   public dataEquals(record: NSECRecord): boolean {
-    return this.getLowerCasedNextDomainName() === record.getLowerCasedNextDomainName() && deepEqual(this.rrTypeWindows, record.rrTypeWindows);
+    return this.getLowerCasedNextDomainName() === record.getLowerCasedNextDomainName()
+      && NSECRecord.windowsEquality(this.rrTypeWindows, record.rrTypeWindows);
+  }
+
+  private static windowsEquality(a: RRTypeWindow[], b: RRTypeWindow[]): boolean {
+    // The types alone decide: rrTypesToWindowMap() sorts the windows and the types in each, and a window's id and bitmap size follow from the types it holds.
+    return a.length === b.length && a.every((window, i) => {
+      const { rrtypes } = b[i];
+      return window.rrtypes.length === rrtypes.length && window.rrtypes.every((rrtype, j) => rrtype === rrtypes[j]);
+    });
   }
 
   private static rrTypesToWindowMap(rrtypes: RType[]): RRTypeWindow[] {

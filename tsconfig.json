@@ -1,9 +1,11 @@
 {
     "extends": "./tsconfig.build.json",
     "compilerOptions": {
+        "isolatedModules": true,
         "module": "nodenext",
         "noEmit": true,
         "useDefineForClassFields": true,
         "verbatimModuleSyntax": true
-    }
+    },
+    "exclude": []
 }

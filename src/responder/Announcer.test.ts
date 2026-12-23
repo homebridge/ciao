@@ -1,27 +1,26 @@
-import { Announcer } from "./Announcer";
-import { CiaoService, ServiceState } from "../CiaoService";
-import { DNSPacket, RType } from "../coder/DNSPacket";
-import { AAAARecord } from "../coder/records/AAAARecord";
-import { NSECRecord } from "../coder/records/NSECRecord";
-import { ResourceRecord } from "../coder/ResourceRecord";
-import { NetworkInterface, NetworkManager } from "../NetworkManager";
-import { InterfaceNotFoundError } from "../util/errors";
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import { Announcer } from "./Announcer.ts";
+import { CiaoService, ServiceState } from "../CiaoService.ts";
+import { DNSPacket, RType } from "../coder/DNSPacket.ts";
+import { AAAARecord } from "../coder/records/AAAARecord.ts";
+import type { NSECRecord } from "../coder/records/NSECRecord.ts";
+import type { ResourceRecord } from "../coder/ResourceRecord.ts";
+import type { NetworkInterface, NetworkManager } from "../NetworkManager.ts";
+import { InterfaceNotFoundError } from "../util/errors.ts";
+import { FakeClock } from "../fake-clock.helpers.ts";
 
-describe(Announcer, () => {
+describe("Announcer", () => {
   describe("sendResponseAddingAddressRecords - sync throw handling", () => {
-    let packetSpy: jest.SpyInstance;
-
     beforeEach(() => {
       // The function builds a DNSPacket via createDNSResponsePacketsFromRRSet
       // which validates record shapes. We don't care about the packet content
       // here — server.send is the unit under test — so stub it out.
-      packetSpy = jest
-        .spyOn(DNSPacket, "createDNSResponsePacketsFromRRSet")
-        .mockReturnValue({} as DNSPacket);
+      mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => ({} as DNSPacket));
     });
 
     afterEach(() => {
-      packetSpy.mockRestore();
+      mock.reset();
     });
     // Regression: MDNSServer.send throws InterfaceNotFoundError synchronously
     // when the socket for the requested interface has been torn down (network
@@ -33,7 +32,7 @@ describe(Announcer, () => {
 
       const server = {
         getBoundInterfaceNames: () => ["eth0"],
-        send: jest.fn(() => {
+        send: mock.fn(() => {
           throw thrownError;
         }),
       };
@@ -58,9 +57,9 @@ describe(Announcer, () => {
         server, service, [], false,
       );
 
-      expect(server.send).toHaveBeenCalledTimes(1);
-      expect(results).toHaveLength(1);
-      expect(results[0]).toMatchObject({
+      assert.equal(server.send.mock.callCount(), 1);
+      assert.equal(results.length, 1);
+      assert.partialDeepStrictEqual(results[0], {
         status: "rejected",
         interface: "eth0",
         reason: thrownError,
@@ -89,26 +88,26 @@ describe(Announcer, () => {
       };
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      expect(() => (Announcer as any).sendResponseAddingAddressRecords(
+      assert.doesNotThrow(() => (Announcer as any).sendResponseAddingAddressRecords(
         server, service, [], false,
-      )).not.toThrow();
+      ));
     });
   });
 
   describe("sendResponseAddingAddressRecords - send timeout", () => {
     afterEach(() => {
-      jest.useRealTimers();
+      mock.reset();
     });
 
     // Every send used to leave a 200 ms timer running after the packet was out, which held the event loop open for that long.
     it("leaves no timer behind once the packet is sent", async () => {
-      jest.useFakeTimers();
+      const clock = new FakeClock();
 
       const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
       const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, type: "hap" });
       const server = {
         getBoundInterfaceNames: () => ["eth0"],
-        send: jest.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0" })),
+        send: mock.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0" })),
       };
 
       service.rebuildServiceRecords();
@@ -116,20 +115,20 @@ describe(Announcer, () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const results = await (Announcer as any).sendResponseAddingAddressRecords(server, service, [service.srvRecord()], false);
 
-      expect(results).toEqual([{ status: "fulfilled", interface: "eth0" }]);
-      expect(jest.getTimerCount()).toBe(0);
+      assert.deepEqual(results, [{ status: "fulfilled", interface: "eth0" }]);
+      assert.equal(clock.timerCount, 0);
     });
   });
 
   describe("an announcement whose records are too big for one packet", () => {
     afterEach(() => {
-      jest.useRealTimers();
+      mock.reset();
     });
 
     // Eight TXT entries of 200 octets take the record set past the 1440 octets of one packet, and the packet build throws. The send runs from the
     // announcer's timer, so the throw escaped as an uncaught exception.
     it("rejects the announcement instead of throwing out of its timer", async () => {
-      jest.useFakeTimers();
+      const clock = new FakeClock();
 
       const eth0: NetworkInterface = { name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1" };
       const networkManager = { getInterfaceMap: () => new Map([[ eth0.name, eth0 ]]) } as unknown as NetworkManager;
@@ -137,7 +136,7 @@ describe(Announcer, () => {
       const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, txt, type: "hap" });
       const server = {
         getBoundInterfaceNames: () => ["eth0"],
-        send: jest.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0" })),
+        send: mock.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0" })),
       };
 
       service.rebuildServiceRecords();
@@ -146,19 +145,19 @@ describe(Announcer, () => {
       const announcement = new Announcer(server as any, service, { repetitions: 1 }).announce();
       const outcome = announcement.then(() => "resolved", (reason: Error) => reason.message);
 
-      expect(() => jest.advanceTimersByTime(0)).not.toThrow();
-      await expect(outcome).resolves.toMatch(/Couldn't construct a dns response packet/);
-      expect(server.send).not.toHaveBeenCalled();
+      assert.doesNotThrow(() => clock.advance(0));
+      assert.match(await outcome, /Couldn't construct a dns response packet/);
+      assert.equal(server.send.mock.callCount(), 0);
     });
   });
 
   describe("an announcement whose service leaves ANNOUNCING while its packet is being sent", () => {
     afterEach(() => {
-      jest.useRealTimers();
+      mock.reset();
     });
 
     it("rejects with the cancel reason once the packet is sent, so whoever waits on it settles", async () => {
-      jest.useFakeTimers();
+      const clock = new FakeClock();
 
       const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
       const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, type: "hap" });
@@ -166,7 +165,7 @@ describe(Announcer, () => {
       let releaseSend = (): void => undefined;
       const server = {
         getBoundInterfaceNames: () => ["eth0"],
-        send: jest.fn(() => new Promise(resolve => {
+        send: mock.fn(() => new Promise(resolve => {
           releaseSend = () => resolve({ status: "fulfilled", interface: "eth0" });
         })),
       };
@@ -175,27 +174,27 @@ describe(Announcer, () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       new Announcer(server as any, service, { repetitions: 1 }).announce().then(() => outcomes.push("resolved"), reason => outcomes.push(reason));
 
-      await jest.advanceTimersByTimeAsync(0);
-      expect(server.send).toHaveBeenCalledTimes(1);
+      await clock.advanceWithJobs(0);
+      assert.equal(server.send.mock.callCount(), 1);
 
       service.serviceState = ServiceState.UNANNOUNCED;
       releaseSend();
-      await jest.advanceTimersByTimeAsync(0);
+      await clock.advanceWithJobs(0);
 
-      expect(outcomes).toEqual([Announcer.CANCEL_REASON]);
+      assert.deepEqual(outcomes, [Announcer.CANCEL_REASON]);
     });
   });
 
   describe("goodbye keeping the address records (#20)", () => {
     function sentRecords(keepAddressRecords: boolean) {
-      const packetSpy = jest.spyOn(DNSPacket, "createDNSResponsePacketsFromRRSet").mockReturnValue({} as DNSPacket);
+      const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => ({} as DNSPacket));
       const server = {
         getBoundInterfaceNames: () => ["eth0"],
-        send: jest.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0" })),
+        send: mock.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0" })),
       };
-      const aRecord = { ttl: 120 };
-      const nsec = { ttl: 120 };
-      const serviceNsec = { ttl: 120 };
+      const aRecord = { ttl: 120 } as ResourceRecord;
+      const nsec = { ttl: 120 } as ResourceRecord;
+      const serviceNsec = { ttl: 120 } as ResourceRecord;
       const service = {
         advertisesOnInterface: () => true,
         aRecord: () => aRecord,
@@ -208,23 +207,23 @@ describe(Announcer, () => {
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (Announcer as any).sendResponseAddingAddressRecords(server, service, [], true, keepAddressRecords);
-      const rrSet = packetSpy.mock.calls[0][0];
-      packetSpy.mockRestore();
+      const rrSet = packetSpy.mock.calls[0].arguments[0]!;
+      packetSpy.mock.restore();
       return { rrSet, aRecord, nsec, serviceNsec };
     }
 
     it("withdraws the address records when no other service uses the hostname", () => {
       const { rrSet, aRecord, nsec } = sentRecords(false);
-      expect(rrSet.answers).toContain(aRecord);
-      expect(rrSet.additionals).toContain(nsec);
-      expect(aRecord.ttl).toBe(0);
+      assert.ok(rrSet.answers.includes(aRecord));
+      assert.ok(rrSet.additionals!.includes(nsec));
+      assert.equal(aRecord.ttl, 0);
     });
 
     it("leaves the address records alone when another service still uses the hostname", () => {
       const { rrSet, aRecord, nsec, serviceNsec } = sentRecords(true);
-      expect(rrSet.answers).not.toContain(aRecord);
-      expect(rrSet.additionals).not.toContain(nsec);
-      expect(rrSet.additionals).toContain(serviceNsec);
+      assert.ok(!rrSet.answers.includes(aRecord));
+      assert.ok(!rrSet.additionals!.includes(nsec));
+      assert.ok(rrSet.additionals!.includes(serviceNsec));
     });
   });
 
@@ -232,13 +231,11 @@ describe(Announcer, () => {
     // The bound interface names include each interface's IPv6 socket, "<name>/6", while the
     // service's address records are keyed by the interface's own name.
     it("adds the interface's address records to an announcement on its IPv6 socket", async () => {
-      const packetSpy = jest
-        .spyOn(DNSPacket, "createDNSResponsePacketsFromRRSet")
-        .mockReturnValue({} as DNSPacket);
+      const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => ({} as DNSPacket));
       const aaaaRecord = new AAAARecord("host.local.", "fe80::1");
       const server = {
         getBoundInterfaceNames: () => ["eth0/6"],
-        send: jest.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0/6" })),
+        send: mock.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0/6" })),
       };
       const nsec = { ttl: 120 };
       const service = {
@@ -255,39 +252,41 @@ describe(Announcer, () => {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         await (Announcer as any).sendResponseAddingAddressRecords(server, service, [], false);
 
-        expect(packetSpy).toHaveBeenCalledTimes(1);
-        expect(packetSpy.mock.calls[0][0].answers).toContain(aaaaRecord);
+        assert.equal(packetSpy.mock.callCount(), 1);
+        assert.ok(packetSpy.mock.calls[0].arguments[0]!.answers.includes(aaaaRecord));
       } finally {
-        packetSpy.mockRestore();
+        packetSpy.mock.restore();
       }
     });
   });
 
   describe("sendResponseAddingAddressRecords - address NSEC", () => {
     // An announcement's address NSEC lists the address types of the interface it goes out on, on either of that interface's sockets.
-    it.each(["eth0", "eth0/6"])("lists only the address types of the interface an announcement on %s goes out on", async name => {
-      const packetSpy = jest.spyOn(DNSPacket, "createDNSResponsePacketsFromRRSet").mockReturnValue({} as DNSPacket);
-      const eth0: NetworkInterface = { name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1" };
-      const networkManager = { getInterfaceMap: () => new Map([[ eth0.name, eth0 ]]) } as unknown as NetworkManager;
-      const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, type: "hap" });
-      const server = {
-        getBoundInterfaceNames: () => [name],
-        send: jest.fn(() => Promise.resolve({ status: "fulfilled", interface: name })),
-      };
+    for (const name of ["eth0", "eth0/6"]) {
+      it(`lists only the address types of the interface an announcement on ${name} goes out on`, async () => {
+        const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => ({} as DNSPacket));
+        const eth0: NetworkInterface = { name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1" };
+        const networkManager = { getInterfaceMap: () => new Map([[ eth0.name, eth0 ]]) } as unknown as NetworkManager;
+        const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, type: "hap" });
+        const server = {
+          getBoundInterfaceNames: () => [name],
+          send: mock.fn(() => Promise.resolve({ status: "fulfilled", interface: name })),
+        };
 
-      service.rebuildServiceRecords();
+        service.rebuildServiceRecords();
 
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        await (Announcer as any).sendResponseAddingAddressRecords(server, service, [], false);
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          await (Announcer as any).sendResponseAddingAddressRecords(server, service, [], false);
 
-        const additionals: ResourceRecord[] = packetSpy.mock.calls[0][0].additionals ?? [];
-        const addressNSEC = additionals.find(record => record.name === service.getHostname()) as NSECRecord | undefined;
+          const additionals: ResourceRecord[] = packetSpy.mock.calls[0].arguments[0]!.additionals ?? [];
+          const addressNSEC = additionals.find(record => record.name === service.getHostname()) as NSECRecord | undefined;
 
-        expect(addressNSEC?.rrTypeWindows.flatMap(window => window.rrtypes)).toEqual([RType.A]);
-      } finally {
-        packetSpy.mockRestore();
-      }
-    });
+          assert.deepEqual(addressNSEC?.rrTypeWindows.flatMap(window => window.rrtypes), [RType.A]);
+        } finally {
+          packetSpy.mock.restore();
+        }
+      });
+    }
   });
 });

@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
 import { readFileSync } from "fs";
 import { join } from "path";
 
@@ -10,11 +12,11 @@ import { join } from "path";
 // TypeScript emits requires in source order, so asserting on the source is enough to
 // pin the behaviour of the built output.
 describe("index.ts import order", () => {
-  const source = readFileSync(join(__dirname, "..", "index.ts"), "utf8");
+  const source = readFileSync(join(import.meta.dirname, "..", "index.ts"), "utf8");
 
   function lineOf(pattern: RegExp): number {
     const index = source.split("\n").findIndex(line => pattern.test(line));
-    expect(index).toBeGreaterThanOrEqual(0);
+    assert.ok(index >= 0);
     return index;
   }
 
@@ -22,7 +24,7 @@ describe("index.ts import order", () => {
     const capture = lineOf(/^import .*captured-debug-env/);
     const debugImport = lineOf(/^import createDebug from "debug"/);
 
-    expect(capture).toBeLessThan(debugImport);
+    assert.ok(capture < debugImport);
   });
 });
 
@@ -32,13 +34,13 @@ describe("capturedDebugEnv", () => {
     // is gone by the time anything asks for it.
     const before = process.env.DEBUG;
     try {
-      const { capturedDebugEnv } = await import("./captured-debug-env");
+      const { capturedDebugEnv } = await import("./captured-debug-env.ts");
       const captured = capturedDebugEnv;
 
       process.env.DEBUG = "changed-after-load";
-      const { capturedDebugEnv: readAgain } = await import("./captured-debug-env");
+      const { capturedDebugEnv: readAgain } = await import("./captured-debug-env.ts");
 
-      expect(readAgain).toBe(captured);
+      assert.equal(readAgain, captured);
     } finally {
       if (before === undefined) {
         delete process.env.DEBUG;

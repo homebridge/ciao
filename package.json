@@ -26,8 +26,9 @@
     "lint": "eslint 'src/**/*.{js,ts,json}'",
     "lint-docs": "typedoc --emit none",
     "build": "npm run clean && tsc -p tsconfig.build.json",
-    "test": "jest",
-    "test-coverage": "jest --coverage",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "npm run build && npm run typecheck && node --test --test-timeout=15000 \"src/**/*.test.ts\"",
+    "test-coverage": "npm run build && npm run typecheck && node -e \"require('node:fs').mkdirSync('coverage',{recursive:true})\" && node --test --test-timeout=15000 --experimental-test-coverage --test-coverage-include=\"src/**/*.ts\" --test-coverage-exclude=\"src/**/*.test.ts\" --test-coverage-exclude=\"src/**/*.helpers.ts\" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info \"src/**/*.test.ts\"",
     "docs": "typedoc",
     "prepublishOnly": "npm run build",
     "postpublish": "npm run clean",
@@ -66,26 +67,16 @@
     "LICENSE"
   ],
   "dependencies": {
-    "debug": "^4.4.3"
+    "debug": "4.4.3"
   },
   "devDependencies": {
-    "@eslint/eslintrc": "^3.3.7",
-    "@eslint/js": "^10.0.1",
-    "@types/debug": "^4.1.13",
-    "@types/jest": "^30.0.0",
-    "@types/node": "^26.6.12",
-    "@typescript-eslint/eslint-plugin": "^8.77.0",
-    "@typescript-eslint/parser": "^8.77.0",
-    "eslint": "^10.17.0",
-    "jest": "^30.5.2",
-    "ts-jest": "^29.4.15",
-    "ts-node": "^10.9.2",
-    "typedoc": "^0.28.20",
-    "typescript": "^6.0.3"
-  },
-  "allowScripts": {
-    "@parcel/watcher": false,
-    "fsevents@2.3.3": true,
-    "unrs-resolver@1.12.2": true
+    "@eslint/js": "10.0.1",
+    "@types/debug": "4.1.13",
+    "@types/node": "26.6.12",
+    "@typescript-eslint/eslint-plugin": "8.77.0",
+    "@typescript-eslint/parser": "8.77.0",
+    "eslint": "10.17.0",
+    "typedoc": "0.28.20",
+    "typescript": "6.0.3"
   }
 }

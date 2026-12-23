@@ -1,16 +1,20 @@
-import { AddressInfo } from "net";
-import { DNSLabelCoder } from "./DNSLabelCoder";
-import { OptionalDecodedData, RType } from "./DNSPacket";
-import { AAAARecord } from "./records/AAAARecord";
-import { ARecord } from "./records/ARecord";
-import { CNAMERecord } from "./records/CNAMERecord";
-import { NSECRecord } from "./records/NSECRecord";
-import { OPTOption, OPTRecord } from "./records/OPTRecord";
-import { PTRRecord } from "./records/PTRRecord";
-import { SRVRecord } from "./records/SRVRecord";
-import { TXTRecord } from "./records/TXTRecord";
-import { ResourceRecord } from "./ResourceRecord";
-import { runRecordEncodingTest } from "./test-utils";
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { AddressInfo } from "net";
+import { DNSLabelCoder } from "./DNSLabelCoder.ts";
+import type { OptionalDecodedData } from "./DNSPacket.ts";
+import { RType } from "./DNSPacket.ts";
+import { AAAARecord } from "./records/AAAARecord.ts";
+import { ARecord } from "./records/ARecord.ts";
+import { CNAMERecord } from "./records/CNAMERecord.ts";
+import { NSECRecord } from "./records/NSECRecord.ts";
+import type { OPTOption } from "./records/OPTRecord.ts";
+import { OPTRecord } from "./records/OPTRecord.ts";
+import { PTRRecord } from "./records/PTRRecord.ts";
+import { SRVRecord } from "./records/SRVRecord.ts";
+import { TXTRecord } from "./records/TXTRecord.ts";
+import { ResourceRecord } from "./ResourceRecord.ts";
+import { runRecordEncodingTest } from "./round-trip.helpers.ts";
 
 // The bytes one record encodes to on its own, as hex.
 function encodedHex(record: ResourceRecord): string {
@@ -22,7 +26,7 @@ function encodedHex(record: ResourceRecord): string {
   return buffer.toString("hex");
 }
 
-describe(ResourceRecord, () => {
+describe("ResourceRecord", () => {
   it("should encode AAAA", () => {
     runRecordEncodingTest(new AAAARecord("test.local.", "::1"));
     runRecordEncodingTest(new AAAARecord("sub.test.local.", "fe80::14b0:44f7:b2ae:18e5"));
@@ -60,7 +64,7 @@ describe(ResourceRecord, () => {
   it("should encode an OPT record's rdata alone through getRawData, its fields in the header, and round-trip both", () => {
     const record = new OPTRecord(1440, [{ code: 1337, data: Buffer.from("hi") }], 1, { dnsSecOK: true, zero: 3 }, 2);
 
-    expect(record.getRawData().toString("hex")).toBe("053900026869");
+    assert.equal(record.getRawData().toString("hex"), "053900026869");
     runRecordEncodingTest(record);
   });
 
@@ -69,7 +73,7 @@ describe(ResourceRecord, () => {
     const record = new OPTRecord(1472, [], 0xff, { dnsSecOK: true, zero: 0x1234 }, 0x80);
 
     // The root name, the type 41, the payload size as the class, the TTL holding 0xff, 0x80 and DO with Z, and an empty rdata.
-    expect(encodedHex(record)).toBe("00002905c0ff8092340000");
+    assert.equal(encodedHex(record), "00002905c0ff8092340000");
     runRecordEncodingTest(record);
   });
 
@@ -78,8 +82,8 @@ describe(ResourceRecord, () => {
   it("should store and write an OPT record's Z of 0xffff as its 15 bits", () => {
     const record = new OPTRecord(1472, [], 0, { zero: 0xffff });
 
-    expect(record.flags.zero).toBe(0x7fff);
-    expect(encodedHex(record)).toBe("00002905c000007fff0000");
+    assert.equal(record.flags.zero, 0x7fff);
+    assert.equal(encodedHex(record), "00002905c000007fff0000");
     runRecordEncodingTest(record);
   });
 
@@ -100,11 +104,11 @@ describe(ResourceRecord, () => {
     }
 
     it("should hold for records whose fields are all the same", () => {
-      expect(optRecord().dataEquals(optRecord())).toBe(true);
+      assert.equal(optRecord().dataEquals(optRecord()), true);
     });
 
     // dataEquals() is called itself, because aboutEqual() compares the class first, which is the payload size on an OPT record.
-    it.each<[string, OPTFields]>([
+    for (const [ label, fields ] of [
       ["payload size", { udpPayloadSize: 1440 }],
       ["extended rcode", { extendedRCode: 13 }],
       ["version", { ednsVersion: 2 }],
@@ -112,32 +116,38 @@ describe(ResourceRecord, () => {
       ["option's data", { data: "abd" }],
       ["DO bit", { dnsSecOK: false }],
       ["Z", { zero: 4 }],
-    ])("should not hold for records that differ in their %s alone", (_field, fields) => {
-      expect(optRecord().dataEquals(optRecord(fields))).toBe(false);
-      expect(optRecord(fields).dataEquals(optRecord())).toBe(false);
-    });
+    ] satisfies [string, OPTFields][]) {
+      it(`should not hold for records that differ in their ${label} alone`, () => {
+        assert.equal(optRecord().dataEquals(optRecord(fields)), false);
+        assert.equal(optRecord(fields).dataEquals(optRecord()), false);
+      });
+    }
 
-    it.each<[string, string[], string[]]>([
+    for (const [ label, first, second ] of [
       ["one more option", ["a"], [ "a", "b" ]],
       ["another option after the first", [ "a", "b" ], [ "a", "c" ]],
-    ])("should not hold for records with %s", (_case, first, second) => {
-      const record = (data: string[]) => new OPTRecord(1472, data.map(text => ({ code: 1337, data: Buffer.from(text) })));
+    ] satisfies [string, string[], string[]][]) {
+      it(`should not hold for records with ${label}`, () => {
+        const record = (data: string[]) => new OPTRecord(1472, data.map(text => ({ code: 1337, data: Buffer.from(text) })));
 
-      expect(record(first).dataEquals(record(second))).toBe(false);
-      expect(record(second).dataEquals(record(first))).toBe(false);
-    });
+        assert.equal(record(first).dataEquals(record(second)), false);
+        assert.equal(record(second).dataEquals(record(first)), false);
+      });
+    }
   });
 
   describe("the equality of TXT records", () => {
     const record = (...strings: string[]) => new TXTRecord("test.local.", strings.map(text => Buffer.from(text)));
 
-    it.each<[string, TXTRecord, TXTRecord]>([
+    for (const [ label, first, second ] of [
       ["one more string", record("a=1"), record("a=1", "b=1")],
       ["another string after the first", record("a=1", "b=1"), record("a=1", "b=2")],
-    ])("should not hold for records with %s", (_case, first, second) => {
-      expect(first.dataEquals(second)).toBe(false);
-      expect(second.dataEquals(first)).toBe(false);
-    });
+    ] satisfies [string, TXTRecord, TXTRecord][]) {
+      it(`should not hold for records with ${label}`, () => {
+        assert.equal(first.dataEquals(second), false);
+        assert.equal(second.dataEquals(first), false);
+      });
+    }
   });
 
   it("should encode PTR", () => {
@@ -160,15 +170,19 @@ describe(ResourceRecord, () => {
   });
 
   // A record built by name keeps the TTL it is given, zero among them, and takes its type's default only when given none.
-  it.each<[string, (ttl?: number) => ResourceRecord, number]>([
+  const builtByName: [string, (ttl?: number) => ResourceRecord, number][] = [
     ["A", ttl => new ARecord("host.local.", "192.0.2.1", true, ttl), ARecord.DEFAULT_TTL],
     ["AAAA", ttl => new AAAARecord("host.local.", "fe80::1", true, ttl), AAAARecord.DEFAULT_TTL],
     ["SRV", ttl => new SRVRecord("Test._hap._tcp.local.", "host.local.", 4711, true, ttl), SRVRecord.DEFAULT_TTL],
     ["NSEC", ttl => new NSECRecord("host.local.", "host.local.", [RType.A], ttl, true), NSECRecord.RR_DEFAULT_TTL_SHORT],
-  ])("should keep a TTL of zero on an %s record built by name, and the default with none", (_type, build, defaultTTL) => {
-    expect(build(0).ttl).toBe(0);
-    expect(build().ttl).toBe(defaultTTL);
-  });
+  ];
+
+  for (const [ label, build, defaultTTL ] of builtByName) {
+    it(`should keep a TTL of zero on an ${label} record built by name, and the default with none`, () => {
+      assert.equal(build(0).ttl, 0);
+      assert.equal(build().ttl, defaultTTL);
+    });
+  }
 
   /* A received record is read to the end its RDLENGTH declares, so one whose decoder reads short or long is dropped, and the record after it decodes from
    * where the packet places it. Each packet holds the record under test for host.local., then an A record whose name is a compression pointer to that
@@ -190,17 +204,19 @@ describe(ResourceRecord, () => {
       return { first: firstRecord, second: ResourceRecord.decode(context, coder, buffer, firstRecord.readBytes) };
     }
 
-    it.each([
+    for (const [ label, first ] of [
       ["an A record whose RDLENGTH runs a byte past its address", [ ...hostLocal, ...fields(RType.A, 5), 192, 0, 2, 1, 0 ]],
       ["a PTR record whose name runs past its RDLENGTH into the next record's pointer", [ ...hostLocal, ...fields(RType.PTR, 2), 1, ...Buffer.from("x") ]],
-    ])("should drop %s and decode the record after it", (_record, first) => {
-      const decoded = decodePacket(first);
+    ] satisfies [string, number[]][]) {
+      it(`should drop ${label} and decode the record after it`, () => {
+        const decoded = decodePacket(first);
 
-      expect(decoded.first).toEqual({ readBytes: first.length });
-      expect(decoded.second.readBytes).toBe(pointedARecord.length);
-      expect(decoded.second.data?.name).toBe("host.local.");
-      expect((decoded.second.data as ARecord).ipAddress).toBe("192.0.2.2");
-    });
+        assert.deepEqual(decoded.first, { readBytes: first.length });
+        assert.equal(decoded.second.readBytes, pointedARecord.length);
+        assert.equal(decoded.second.data?.name, "host.local.");
+        assert.equal((decoded.second.data as ARecord).ipAddress, "192.0.2.2");
+      });
+    }
 
     /* A decoder that throws still clears the local compression location of its record. The record after it has an owner name of [ 0x80, 0x00 ], a local
      * pointer to its own first byte, which it reads before its own location is set, so a location left from the record before would resolve it to that
@@ -216,8 +232,8 @@ describe(ResourceRecord, () => {
 
       const decoded = ResourceRecord.decode(context, coder, buffer, 0);
 
-      expect(decoded).toEqual({ readBytes: first.length });
-      expect(() => ResourceRecord.decode(context, coder, buffer, decoded.readBytes)).toThrow("Cannot decompress locally compressed name as record is not initialized!");
+      assert.deepEqual(decoded, { readBytes: first.length });
+      assert.throws(() => ResourceRecord.decode(context, coder, buffer, decoded.readBytes), /Cannot decompress locally compressed name as record is not initialized!/);
     });
   });
 

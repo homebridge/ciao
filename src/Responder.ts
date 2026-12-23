@@ -356,7 +356,7 @@ export class Responder implements PacketHandler {
 
   /* A delay bound to the lifetime of this Responder. Its timer is unref'd, so a pending retry never holds the process open, and shutdown settles it
    * early, so whatever waits on it runs at once and meets the step guard in advertiseService rather than outliving the Responder. A delay asked for
-   * after shutdown settles at once for the same reason. It uses the global setTimeout rather than timers/promises, because jest's fake timers drive
+   * after shutdown settles at once for the same reason. It uses the global setTimeout rather than timers/promises, because the tests' fake timers drive
    * only the global one.
    */
   private delay(milliseconds: number): Promise<void> {

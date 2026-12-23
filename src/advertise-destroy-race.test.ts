@@ -1,13 +1,19 @@
-import { CiaoService, InternalServiceEvent, ServiceState } from "./CiaoService";
-import { Responder } from "./Responder";
-import { NetworkManager } from "./NetworkManager";
-import { Announcer } from "./responder/Announcer";
+import assert from "node:assert/strict";
+import type { Mock } from "node:test";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import { CiaoService, InternalServiceEvent, ServiceState } from "./CiaoService.ts";
+import { Responder } from "./Responder.ts";
+import type { NetworkManager } from "./NetworkManager.ts";
+import { Announcer } from "./responder/Announcer.ts";
+import { FakeClock } from "./fake-clock.helpers.ts";
+
+let clock: FakeClock;
 
 interface FakeResponderInternal {
   server: {
-    sendQueryBroadcast: jest.Mock;
-    getBoundInterfaceNames: jest.Mock;
-    send: jest.Mock;
+    sendQueryBroadcast: Mock<() => Promise<never[]>>;
+    getBoundInterfaceNames: Mock<() => never[]>;
+    send: Mock<() => Promise<{ status: string; interface: string }>>;
   };
   promiseChain: Promise<void>;
   shutdownController: AbortController;
@@ -26,9 +32,9 @@ interface FakeResponderFacade {
 
 function makeFakeResponder() {
   const server = {
-    sendQueryBroadcast: jest.fn(async () => []),
-    getBoundInterfaceNames: jest.fn(() => []),
-    send: jest.fn(async () => ({ status: "fulfilled", interface: "en0" })),
+    sendQueryBroadcast: mock.fn(async () => []),
+    getBoundInterfaceNames: mock.fn(() => []),
+    send: mock.fn(async () => ({ status: "fulfilled", interface: "en0" })),
   };
 
   const responder = Object.create(Responder.prototype) as unknown as FakeResponderInternal;
@@ -65,24 +71,21 @@ async function flush(): Promise<void> {
 }
 
 async function advance(ms: number): Promise<void> {
-  jest.advanceTimersByTime(ms);
+  clock.advance(ms);
   await flush();
 }
 
 describe("immediate advertise()/destroy() lifecycle race", () => {
-  let announceSpy: jest.SpiedFunction<Announcer["announce"]>;
-  let randomSpy: jest.SpiedFunction<typeof Math.random>;
+  let announceSpy: Mock<Announcer["announce"]>;
 
   beforeEach(() => {
-    jest.useFakeTimers();
-    announceSpy = jest.spyOn(Announcer.prototype, "announce");
-    randomSpy = jest.spyOn(Math, "random").mockReturnValue(0);
+    clock = new FakeClock();
+    announceSpy = mock.method(Announcer.prototype, "announce");
+    mock.method(Math, "random", () => 0);
   });
 
   afterEach(() => {
-    jest.useRealTimers();
-    announceSpy.mockRestore();
-    randomSpy.mockRestore();
+    mock.reset();
   });
 
   it("does not probe, announce, or retry after a destroy raced before startup", async () => {
@@ -91,7 +94,7 @@ describe("immediate advertise()/destroy() lifecycle race", () => {
     wire(responder, service);
 
     const advertisePromise = service.advertise();
-    expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
+    assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
 
     await service.destroy();
 
@@ -99,19 +102,19 @@ describe("immediate advertise()/destroy() lifecycle race", () => {
       await advance(250);
     }
 
-    expect({
-      probeBroadcasts: server.sendQueryBroadcast.mock.calls.length,
-      announcements: announceSpy.mock.calls.length,
+    assert.deepEqual({
+      probeBroadcasts: server.sendQueryBroadcast.mock.callCount(),
+      announcements: announceSpy.mock.callCount(),
       serviceState: service.serviceState,
       announcedServices: Array.from(responder.getAnnouncedServices()).length,
-    }).toEqual({
+    }, {
       probeBroadcasts: 0,
       announcements: 0,
       serviceState: ServiceState.UNANNOUNCED,
       announcedServices: 0,
     });
-    await expect(advertisePromise).resolves.toBeUndefined();
-    expect(jest.getTimerCount()).toBe(0);
+    assert.equal(await advertisePromise, undefined);
+    assert.equal(clock.timerCount, 0);
   });
 
   it("does not announce when destroy lands after probing has started", async () => {
@@ -125,7 +128,7 @@ describe("immediate advertise()/destroy() lifecycle race", () => {
     const probePromise = new Promise<void>(resolve => {
       finishProbe = resolve;
     });
-    const probe = jest.fn((probingService: CiaoService) => {
+    const probe = mock.fn((probingService: CiaoService) => {
       probingService.serviceState = ServiceState.PROBING;
       return probePromise.then(() => {
         probingService.serviceState = ServiceState.PROBED;
@@ -136,18 +139,18 @@ describe("immediate advertise()/destroy() lifecycle race", () => {
     const advertisePromise = service.advertise();
     await flush();
 
-    expect(probe).toHaveBeenCalledTimes(1);
-    expect(service.serviceState).toBe(ServiceState.PROBING);
+    assert.equal(probe.mock.callCount(), 1);
+    assert.equal(service.serviceState, ServiceState.PROBING);
 
     await service.destroy();
     finishProbe();
     await flush();
 
-    await expect(advertisePromise).resolves.toBeUndefined();
-    expect(announceSpy).not.toHaveBeenCalled();
-    expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-    expect(Array.from(responder.getAnnouncedServices())).toHaveLength(0);
-    expect(jest.getTimerCount()).toBe(0);
+    assert.equal(await advertisePromise, undefined);
+    assert.equal(announceSpy.mock.callCount(), 0);
+    assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+    assert.equal(Array.from(responder.getAnnouncedServices()).length, 0);
+    assert.equal(clock.timerCount, 0);
   });
 
   it("survives repeated immediate advertise/destroy races without leftover work", async () => {
@@ -160,16 +163,16 @@ describe("immediate advertise()/destroy() lifecycle race", () => {
 
       const advertisePromise = service.advertise();
       await service.destroy();
-      await expect(advertisePromise).resolves.toBeUndefined();
+      assert.equal(await advertisePromise, undefined);
 
-      expect(server.sendQueryBroadcast).not.toHaveBeenCalled();
-      expect(service.serviceState).toBe(ServiceState.UNANNOUNCED);
-      expect(Array.from(responder.getAnnouncedServices())).toHaveLength(0);
+      assert.equal(server.sendQueryBroadcast.mock.callCount(), 0);
+      assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+      assert.equal(Array.from(responder.getAnnouncedServices()).length, 0);
     }
 
     await advance(5000);
-    expect(announceSpy).not.toHaveBeenCalled();
-    expect(jest.getTimerCount()).toBe(0);
+    assert.equal(announceSpy.mock.callCount(), 0);
+    assert.equal(clock.timerCount, 0);
   });
 
   it("keeps the service usable when shutdown rejects", async () => {
@@ -181,11 +184,11 @@ describe("immediate advertise()/destroy() lifecycle race", () => {
       callback(shutdownAttempts++ === 0? shutdownError: undefined);
     });
 
-    await expect(service.destroy()).rejects.toThrow(shutdownError);
+    await assert.rejects(service.destroy(), error => error === shutdownError);
 
-    await expect(service.end()).resolves.toBeUndefined();
-    expect(shutdownAttempts).toBe(2);
-    expect(service.listenerCount(InternalServiceEvent.UNPUBLISH)).toBe(1);
+    assert.equal(await service.end(), undefined);
+    assert.equal(shutdownAttempts, 2);
+    assert.equal(service.listenerCount(InternalServiceEvent.UNPUBLISH), 1);
   });
 
   it("lets a destroyed service be destroyed again, while end() on it is still refused", async () => {
@@ -194,7 +197,7 @@ describe("immediate advertise()/destroy() lifecycle race", () => {
     service.on(InternalServiceEvent.UNPUBLISH, callback => callback());
     await service.destroy();
 
-    await expect(service.destroy()).resolves.toBeUndefined();
-    expect(() => service.end()).toThrow("Cannot end destroyed service!");
+    assert.equal(await service.destroy(), undefined);
+    assert.throws(() => service.end(), /Cannot end destroyed service!/);
   });
 });

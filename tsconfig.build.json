@@ -13,13 +13,13 @@
         "esModuleInterop": true,
         "forceConsistentCasingInFileNames": true,
         "erasableSyntaxOnly": true,
-        "types": ["node", "jest"]
+        "types": ["node"]
     },
     "include": [
         "src/"
     ],
     "exclude": [
-        "**/*.spec.ts",
-        "**/test-utils.ts"
+        "**/*.test.ts",
+        "**/*.helpers.ts"
     ]
 }

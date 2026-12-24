@@ -9,7 +9,6 @@ import type { CiaoService } from "./CiaoService.ts";
 import type {
   DNSProbeQueryDefinition,
   DNSQueryDefinition,
-  DNSResponseDefinition,
 } from "./coder/DNSPacket.ts";
 import { OpCode, PacketType, RCode } from "./coder/dns-constants.ts";
 import { DNSPacket } from "./coder/DNSPacket.ts";
@@ -378,11 +377,6 @@ export class MDNSServer {
 
       return results;
     });
-  }
-
-  public sendResponseBroadcast(response: DNSResponseDefinition, service: CiaoService): Promise<TimedSendResult[]> {
-    const packet = DNSPacket.createDNSResponsePacketsFromRRSet(response);
-    return this.sendOnAllNetworksForService(packet, service);
   }
 
   public sendResponse(response: DNSPacket, endpoint: EndpointInfo, callback?: SendCallback): void;

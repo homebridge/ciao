@@ -273,18 +273,18 @@ describe("Prober", () => {
       goodbye.ttl = 0;
       additionalGoodbye.ttl = 0;
 
-      held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [additionalGoodbye], answers: [goodbye] }), endpoint);
+      held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [additionalGoodbye], answers: [goodbye] })[0], endpoint);
       assert.equal(held.service.getFQDN(), "Kitchen._http._tcp.local.");
       assert.equal(held.service.serviceState, ServiceState.PROBING);
 
-      held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [held.twin.txtRecord()], answers: [goodbye] }), endpoint);
+      held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [held.twin.txtRecord()], answers: [goodbye] })[0], endpoint);
       assert.equal(held.service.getFQDN(), "Kitchen (2)._http._tcp.local.");
     });
 
     it("a rename with the second query held leaves one timer, and the next query goes out one second later with the renamed records", async () => {
       const held = await probingWithSecondQueryHeld();
 
-      held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [held.twin.srvRecord()] }), endpoint);
+      held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [held.twin.srvRecord()] })[0], endpoint);
       assert.equal(held.service.getFQDN(), "Kitchen (2)._http._tcp.local.");
 
       held.release([]);

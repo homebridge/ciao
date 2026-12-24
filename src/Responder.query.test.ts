@@ -5,6 +5,7 @@ import { CiaoService, InternalServiceEvent, ServiceState } from "./CiaoService.t
 import type { QClass } from "./coder/DNSPacket.ts";
 import { DNSPacket, PacketType, QType, RType } from "./coder/DNSPacket.ts";
 import { Question } from "./coder/Question.ts";
+import { OPTRecord } from "./coder/records/OPTRecord.ts";
 import type { ResourceRecord } from "./coder/ResourceRecord.ts";
 import type { EndpointInfo } from "./MDNSServer.ts";
 import { MDNSServer } from "./MDNSServer.ts";
@@ -52,6 +53,7 @@ function makeQueryResponder(options: Partial<ServiceOptions> = {}, addresses: Pa
     delayedMulticastResponses: [],
     departures: 0,
     ignoreUnicastResponseFlag: undefined,
+    pendingUpdates: new Map(),
     promiseChain: Promise.resolve(),
     server: {
       getBoundInterfaceNames: () => [],
@@ -217,6 +219,66 @@ describe("Responder.handleQuery", () => {
     assert.equal(packet.legacyUnicastEncodingEnabled(), true);
     assert.ok(records.length > 1);
     assert.equal(records.every(record => record.ttl === 10 && !record.flushFlag), true);
+  });
+
+  describe("a browse for the type of twelve services, more answers than one packet holds,", () => {
+    // Asks for the type with the payload size given stated in an OPT record (RFC 6891), or with no such record, and hands back the packets sent.
+    function browse(querier: EndpointInfo, payloadSize?: number, unicastResponse = false): DNSPacket[] {
+      const { announce, responder, sent, service } = makeQueryResponder({ name: "Kitchen 0" });
+      const packet = query([new Question(service.getTypePTR(), QType.PTR, unicastResponse)]);
+
+      for (let index = 1; index < 12; index++) {
+        announce({ name: "Kitchen " + index, port: 4711 + index, txt: { a: "1" }, type: "hap" });
+      }
+      if (payloadSize !== undefined) {
+        packet.addAdditionals(new OPTRecord(payloadSize));
+      }
+      responder.handleQuery(packet, querier);
+      clock.advance(500);
+
+      return sent.map(([packet]) => packet);
+    }
+
+    // The packets by the number of their answers, the octets they take and their TC bit.
+    const measure = (packets: DNSPacket[]): [ answers: number, octets: number, truncated: boolean ][] =>
+      packets.map(packet => [ packet.answers.size, packet.encode().length, !!packet.flags.truncation ]);
+    const encode = (packets: DNSPacket[]): Buffer[] => packets.map(packet => packet.encode());
+
+    for (const [ label, unicastResponse ] of [ [ "by multicast", false ], [ "by unicast to a querier on port 5353", true ] ] as const) {
+      it(`is answered ${label} with every answer, in packets of our own payload size at most`, () => {
+        assert.deepEqual(measure(browse(multicastQuerier, undefined, unicastResponse)), [ [ 8, 1339, false ], [ 4, 691, false ] ]);
+      });
+
+      for (const payloadSize of [ 100, 512, 1232, 4096, 65535 ]) {
+        it(`is answered ${label} the same when it states a payload size of ${payloadSize} octets`, () => {
+          assert.deepEqual(encode(browse(multicastQuerier, payloadSize, unicastResponse)), encode(browse(multicastQuerier, undefined, unicastResponse)));
+        });
+      }
+    }
+
+    it("is answered by legacy unicast in one packet of our own payload size at most, with the id and the question, and the TC bit set for the answers left out", () => {
+      const packets = browse(legacyQuerier);
+
+      assert.deepEqual(measure(packets), [[ 7, 1286, true ]]);
+      assert.equal(packets[0].id, 0x1234);
+      assert.deepEqual([...packets[0].questions.values()].map(question => question.name), ["_hap._tcp.local."]);
+    });
+
+    for (const [ payloadSize, answers, octets ] of [ [ 512, 2, 391 ], [ 1232, 6, 1107 ] ]) {
+      it(`is answered by legacy unicast with what the payload size of ${payloadSize} octets it states holds, and the TC bit set`, () => {
+        assert.deepEqual(measure(browse(legacyQuerier, payloadSize)), [[ answers, octets, true ]]);
+      });
+    }
+
+    it("is answered by legacy unicast as one that states 512 octets when it states less (RFC 6891 6.2.3)", () => {
+      assert.deepEqual(encode(browse(legacyQuerier, 100)), encode(browse(legacyQuerier, 512)));
+    });
+
+    for (const payloadSize of [ 4096, 65535 ]) {
+      it(`is answered by legacy unicast as one that states no payload size when it states ${payloadSize} octets, more than our own`, () => {
+        assert.deepEqual(encode(browse(legacyQuerier, payloadSize)), encode(browse(legacyQuerier)));
+      });
+    }
   });
 
   it("answers an A question on the bare label of a hostname, without its domain", () => {

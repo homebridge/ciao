@@ -58,7 +58,7 @@ describe("the built package", () => {
 
     const answers = [ service.ptrRecord(), service.srvRecord(), service.txtRecord() ];
     const additionals = [ ...service.allAddressRecords(), service.addressNSECRecord(en0.name) ];
-    const bytes = DNSPacket.createDNSResponsePacketsFromRRSet({ additionals, answers }).encode();
+    const bytes = DNSPacket.createDNSResponsePacketsFromRRSet({ additionals, answers })[0].encode();
     const decoded = DNSPacket.decode({ address: "192.0.2.9", family: "IPv4", port: 5353 }, bytes);
 
     assert.deepEqual([...decoded.answers.values()].map(record => record.clone()), answers);
@@ -68,11 +68,11 @@ describe("the built package", () => {
 
   /* The package's own entry builds the Responder with its server and its network manager, over a stand-in for the sockets and for the read of the host's
    * interfaces, so nothing reaches the network. RFC 6762 8.1 puts 250 ms between two probes, and 8.3 at least a second between two announcements, twice as long
-   * each time.
+   * each time, which 8.4 has an update of a record repeat.
    */
-  it("takes a service through its probes, its announcements and its goodbye", async () => {
+  it("takes a service through its probes, its announcements, an update of its TXT record and its goodbye", async () => {
     const { getResponder, ServiceState, ServiceType } = require(root);
-    const { DNSPacket, PacketType } = await load("coder/DNSPacket.js");
+    const { DNSPacket, PacketType, RType } = await load("coder/DNSPacket.js");
     const { NetworkManager } = await load("NetworkManager.js");
     const clock = new FakeClock();
     const start = Date.now();
@@ -80,11 +80,14 @@ describe("the built package", () => {
     const sent: [number, string][] = [];
     const contentsOf = (message: Buffer): string => {
       const { answers, type } = DNSPacket.decode({ address: en0.ipv4, family: "IPv4", port: 5353 }, message);
+      const records = [...answers.values()];
 
       if (type === PacketType.QUERY) {
         return "probe";
+      } else if (records.every(record => record.type === RType.TXT)) {
+        return "update to " + records.flatMap(record => record.txt).join(" ");
       }
-      return [...answers.values()].every(record => record.ttl === 0) ? "goodbye" : "announcement";
+      return records.every(record => record.ttl === 0) ? "goodbye" : "announcement";
     };
 
     // The first probe waits a random time of up to 250 ms, which is none here.
@@ -110,6 +113,9 @@ describe("the built package", () => {
     await clock.advanceWithJobs(10000);
     assert.equal(service.serviceState, ServiceState.ANNOUNCED);
 
+    service.updateTxt({ a: "1" });
+    await clock.advanceWithJobs(10000);
+
     const shutdown = responder.shutdown();
 
     await clock.advanceWithJobs(1000);
@@ -117,11 +123,12 @@ describe("the built package", () => {
     assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
     assert.equal(clock.timerCount, 0);
 
-    // The announcer's first timer has no delay, which the clock makes a millisecond.
+    // The announcer's first timer has no delay, which the clock makes a millisecond, and an update waits 50 ms for further ones.
     assert.deepEqual(sent, [
       [ 0, "probe" ], [ 250, "probe" ], [ 500, "probe" ],
       [ 751, "announcement" ], [ 1751, "announcement" ], [ 3751, "announcement" ],
-      [ 10000, "goodbye" ],
+      [ 10051, "update to a=1" ], [ 11051, "update to a=1" ], [ 13051, "update to a=1" ],
+      [ 20000, "goodbye" ],
     ]);
   });
 });

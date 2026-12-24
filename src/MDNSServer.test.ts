@@ -452,7 +452,7 @@ describe("MDNSServer", () => {
 
   // These rows send through real sockets on the loopback address, as what is contained is Node's own refusal to send.
   describe("a send on a socket always answers with a result", () => {
-    const packet = DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new AAAARecord("host.local.", "2001:db8::1")] });
+    const packet = DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new AAAARecord("host.local.", "2001:db8::1")] })[0];
     let sockets: dgram.Socket[] = [];
 
     async function boundSocket(): Promise<dgram.Socket> {
@@ -525,7 +525,7 @@ describe("MDNSServer", () => {
     // The host is out of reach while a network change waits to be noticed, and the next send works again, so the error is silenced and the send reads as done.
     it("is fulfilled, and records no packet to be recognized when it loops back, as none went out", async () => {
       const server = makeBareServer();
-      const packet = DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new AAAARecord("host.local.", "2001:db8::1")] });
+      const packet = DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new AAAARecord("host.local.", "2001:db8::1")] })[0];
       const send = mock.fn((_message: Buffer, _port: number, _address: string, done: (error: Error) => void) => done(new Error("send EHOSTUNREACH 224.0.0.251:5353")));
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -717,10 +717,10 @@ describe("MDNSServer", () => {
       };
       const ours = DNSPacket.createDNSResponsePacketsFromRRSet({
         answers: [new AAAARecord("host.local.", "fe80::1")],
-      }).encode();
+      })[0].encode();
       const theirs = DNSPacket.createDNSResponsePacketsFromRRSet({
         answers: [new AAAARecord("other.local.", "fe80::2")],
-      }).encode();
+      })[0].encode();
       const receive = (packet: Buffer) => (server as any).handleMessage(
         "eth0", packet, { address: "fe80::2%eth0", family: "IPv6", port: 5353, size: packet.length }, "IPv6",
       );

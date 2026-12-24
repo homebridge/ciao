@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import type { AnnouncerOptions } from "./Announcer.ts";
 import { Announcer } from "./Announcer.ts";
 import { CiaoService, ServiceState } from "../CiaoService.ts";
+import { dnsTypeToString } from "../coder/dns-string-utils.ts";
 import { DNSPacket, RType } from "../coder/DNSPacket.ts";
 import { AAAARecord } from "../coder/records/AAAARecord.ts";
 import type { NSECRecord } from "../coder/records/NSECRecord.ts";
 import type { ResourceRecord } from "../coder/ResourceRecord.ts";
+import type { SendResult } from "../MDNSServer.ts";
 import type { NetworkInterface, NetworkManager } from "../NetworkManager.ts";
 import { InterfaceNotFoundError } from "../util/errors.ts";
 import { FakeClock } from "../fake-clock.helpers.ts";
@@ -16,7 +19,7 @@ describe("Announcer", () => {
       // The function builds a DNSPacket via createDNSResponsePacketsFromRRSet
       // which validates record shapes. We don't care about the packet content
       // here — server.send is the unit under test — so stub it out.
-      mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => ({} as DNSPacket));
+      mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => [{} as DNSPacket]);
     });
 
     afterEach(() => {
@@ -120,34 +123,103 @@ describe("Announcer", () => {
     });
   });
 
-  describe("an announcement whose records are too big for one packet", () => {
+  describe("an announcement whose packets cannot be built", () => {
     afterEach(() => {
       mock.reset();
     });
 
-    // Eight TXT entries of 200 octets take the record set past the 1440 octets of one packet, and the packet build throws. The send runs from the
-    // announcer's timer, so the throw escaped as an uncaught exception.
+    // The send runs from the announcer's timer, where a throw that escapes is an uncaught exception.
     it("rejects the announcement instead of throwing out of its timer", async () => {
       const clock = new FakeClock();
 
-      const eth0: NetworkInterface = { name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1" };
-      const networkManager = { getInterfaceMap: () => new Map([[ eth0.name, eth0 ]]) } as unknown as NetworkManager;
-      const txt = Object.fromEntries(Array.from({ length: 8 }, (_, index) => [ "key" + index, "x".repeat(200) ]));
-      const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, txt, type: "hap" });
+      const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
+      const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, type: "hap" });
       const server = {
         getBoundInterfaceNames: () => ["eth0"],
         send: mock.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0" })),
       };
 
-      service.rebuildServiceRecords();
+      mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => {
+        throw new Error("The records could not be encoded.");
+      });
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const announcement = new Announcer(server as any, service, { repetitions: 1 }).announce();
       const outcome = announcement.then(() => "resolved", (reason: Error) => reason.message);
 
       assert.doesNotThrow(() => clock.advance(0));
-      assert.match(await outcome, /Couldn't construct a dns response packet/);
+      assert.equal(await outcome, "The records could not be encoded.");
       assert.equal(server.send.mock.callCount(), 0);
+    });
+  });
+
+  // A TXT set of 1808 octets, which takes a packet to itself, on an interface with both address families and a socket for each.
+  describe("an announcement whose records do not fit one packet", () => {
+    const eth0: NetworkInterface = { name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1", ipv6: "fe80::1" };
+    const networkManager = { getInterfaceMap: () => new Map([[ eth0.name, eth0 ]]) } as unknown as NetworkManager;
+    const txt = Object.fromEntries(Array.from({ length: 9 }, (_, index) => [ "key" + index, "x".repeat(195) ]));
+    let clock: FakeClock;
+
+    beforeEach(() => {
+      clock = new FakeClock();
+    });
+
+    afterEach(() => {
+      mock.reset();
+    });
+
+    // Announces the service and records each packet as it goes out: when, on which socket, and the types of its answers and of its additionals. A send for
+    // which the function given returns true fails.
+    function announce(options: AnnouncerOptions, fails: (send: number) => boolean = () => false): { outcome: Promise<unknown>; sent: [ number, string, string ][] } {
+      const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, txt, type: "hap" });
+      const start = Date.now();
+      const sent: [ number, string, string ][] = [];
+      const server = {
+        getBoundInterfaceNames: () => [ "eth0", "eth0/6" ],
+        send: async (packet: DNSPacket, name: string): Promise<SendResult> => {
+          const decoded = DNSPacket.decode({ address: "192.0.2.1", family: "IPv4", port: 5353 }, packet.encode());
+          const records = [ ...decoded.answers.values(), ...decoded.additionals.values() ];
+          const [ answers, additionals ] = [ decoded.answers, decoded.additionals ]
+            .map(section => [...section.values()].map(({ type }) => dnsTypeToString(type)).join(" "));
+
+          sent.push([ Date.now() - start, name, (records.every(({ ttl }) => ttl === 0) ? "goodbye " : "") + answers + " | " + additionals ]);
+          return fails(sent.length - 1) ? { interface: name, reason: new Error("The send failed."), status: "rejected" } : { interface: name, status: "fulfilled" };
+        },
+      };
+
+      service.rebuildServiceRecords();
+      service.serviceState = ServiceState.ANNOUNCING;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return { outcome: new Announcer(server as any, service, options).announce().catch(reason => reason), sent };
+    }
+
+    // The three packets of one socket.
+    const packets = [ "PTR SRV | ", "TXT | ", "PTR A AAAA | NSEC NSEC" ];
+
+    it("sends the packets of each socket back to back, at 0, 1 and 3 seconds", async () => {
+      const { sent } = announce({ repetitions: 3 });
+
+      await clock.advanceWithJobs(10000);
+      assert.deepEqual(sent, [ 0, 1000, 3000 ].flatMap(at => [ "eth0", "eth0/6" ].flatMap(name => packets.map(packet => [ at, name, packet ]))));
+    });
+
+    it("sends its goodbye in as many packets, with every ttl at zero", async () => {
+      const { sent } = announce({ goodbye: true, repetitions: 1 });
+
+      await clock.advanceWithJobs(1000);
+      assert.deepEqual(sent, [ "eth0", "eth0/6" ].flatMap(name => [ "PTR SRV | ", "TXT | ", "A AAAA | NSEC NSEC" ].map(packet => [ 0, name, "goodbye " + packet ])));
+    });
+
+    it("goes on while a single one of its packets gets through, and fails once none does, with the outcome of each", async () => {
+      const { outcome, sent } = announce({ repetitions: 3 }, send => send !== 4);
+
+      await clock.advanceWithJobs(10000);
+      assert.deepEqual(sent.map(([at]) => at), [ ...packets, ...packets ].map(() => 0).concat([ ...packets, ...packets ].map(() => 1000)));
+
+      const failure = await outcome as Error;
+
+      assert.equal(failure.message, "Announcement failed as of socket errors!");
+      assert.equal((failure.cause as SendResult[]).length, 6);
     });
   });
 
@@ -187,7 +259,7 @@ describe("Announcer", () => {
 
   describe("goodbye keeping the address records (#20)", () => {
     function sentRecords(keepAddressRecords: boolean) {
-      const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => ({} as DNSPacket));
+      const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => [{} as DNSPacket]);
       const server = {
         getBoundInterfaceNames: () => ["eth0"],
         send: mock.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0" })),
@@ -231,7 +303,7 @@ describe("Announcer", () => {
     // The bound interface names include each interface's IPv6 socket, "<name>/6", while the
     // service's address records are keyed by the interface's own name.
     it("adds the interface's address records to an announcement on its IPv6 socket", async () => {
-      const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => ({} as DNSPacket));
+      const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => [{} as DNSPacket]);
       const aaaaRecord = new AAAARecord("host.local.", "fe80::1");
       const server = {
         getBoundInterfaceNames: () => ["eth0/6"],
@@ -264,7 +336,7 @@ describe("Announcer", () => {
     // An announcement's address NSEC lists the address types of the interface it goes out on, on either of that interface's sockets.
     for (const name of ["eth0", "eth0/6"]) {
       it(`lists only the address types of the interface an announcement on ${name} goes out on`, async () => {
-        const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => ({} as DNSPacket));
+        const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => [{} as DNSPacket]);
         const eth0: NetworkInterface = { name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1" };
         const networkManager = { getInterfaceMap: () => new Map([[ eth0.name, eth0 ]]) } as unknown as NetworkManager;
         const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, type: "hap" });

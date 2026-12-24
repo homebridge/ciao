@@ -29,7 +29,7 @@ describe("DNSPacket", () => {
         new SRVRecord("super secret.service", "example.org", 80),
         new TXTRecord("my txt.local", [Buffer.from("key=value")]),
       ],
-    }));
+    })[0]);
   });
 
   it ("should encode queries", () => {
@@ -89,6 +89,70 @@ describe("DNSPacket", () => {
     assert.ok(!packets[packets.length - 1].flags.truncation);
   });
 
+  describe("a set of records to respond with (RFC 6762 17)", () => {
+    const fqdn = "Kitchen._hap._tcp.local.";
+    const ptr = new PTRRecord("_hap._tcp.local.", fqdn);
+    const srv = new SRVRecord(fqdn, "Kitchen.local.", 4711, true);
+    const a = new ARecord("Kitchen.local.", "192.0.2.5", true);
+    const aaaa = new AAAARecord("Kitchen.local.", "2001:db8::5", true);
+    const nsec = new NSECRecord(fqdn, fqdn, [ RType.TXT, RType.SRV ], 4500, true);
+    // A TXT record whose data takes the number of octets given, in strings of up to 255.
+    const txtOf = (octets: number): TXTRecord => new TXTRecord(fqdn,
+      Array.from({ length: Math.ceil(octets / 256) }, (_, index) => Buffer.alloc(Math.min(255, octets - index * 256 - 1), "x")), true);
+    // Each packet by the types of its answers and of its additionals.
+    const layout = (packets: DNSPacket[]): RType[][][] => packets.map(packet =>
+      [ packet.answers, packet.additionals ].map(section => [...section.values()].map(record => record.type)));
+    const lengths = (packets: DNSPacket[]): number[] => packets.map(packet => packet.encode().length);
+
+    it("goes in one packet, with the bytes of all its records together, up to the very length they take", () => {
+      const records = { additionals: [nsec], answers: [ ptr, srv, txtOf(300), a, aaaa ] };
+      const together = new DNSPacket({ ...records, type: PacketType.RESPONSE }).encode();
+      const exactly = DNSPacket.createDNSResponsePacketsFromRRSet(records, together.length);
+
+      assert.equal(exactly.length, 1);
+      assert.deepEqual(exactly[0].encode(), together);
+
+      // One octet less leaves no room for the additional record, and the answers stay together down to the very length they take without it.
+      for (const size of [ together.length - 1, new DNSPacket({ answers: records.answers, type: PacketType.RESPONSE }).encode().length ]) {
+        assert.deepEqual(layout(DNSPacket.createDNSResponsePacketsFromRRSet(records, size)), [[ [ RType.PTR, RType.SRV, RType.TXT, RType.A, RType.AAAA ], [] ]]);
+      }
+    });
+
+    it("goes in several packets in the order given, none past the payload size, each filled before the next begins and none marked truncated", () => {
+      // Distinct names, so little of a record is compressed away.
+      const answers = Array.from({ length: 40 }, (_, index) => new PTRRecord("_hap._tcp.local.", "instance-number-" + index + "._hap._tcp.local."));
+      const packets = DNSPacket.createDNSResponsePacketsFromRRSet({ answers }, 200);
+
+      assert.ok(packets.length > 1);
+      assert.deepEqual(packets.flatMap(packet => [...packet.answers.values()]), answers);
+      for (const [ index, packet ] of packets.entries()) {
+        assert.ok(packet.encode().length <= 200);
+        assert.deepEqual(packet.flags, { authoritativeAnswer: true });
+
+        const [next] = packets[index + 1]?.answers.values() ?? [];
+
+        if (next) {
+          assert.ok(new DNSPacket({ answers: [ ...packet.answers.values(), next ], type: PacketType.RESPONSE }).encode().length > 200);
+        }
+      }
+    });
+
+    it("sends a record too large for the payload size alone, the others around it in packets of their own", () => {
+      const packets = DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [nsec], answers: [ ptr, srv, txtOf(3000), a, aaaa ] });
+
+      assert.deepEqual(layout(packets), [ [ [ RType.PTR, RType.SRV ], [] ], [ [RType.TXT], [] ], [ [ RType.A, RType.AAAA ], [RType.NSEC] ] ]);
+      assert.deepEqual(lengths(packets).map(length => length > 1440), [ false, true, false ]);
+    });
+
+    it("puts an additional record in the last packet with room for it, and leaves it out when none has any", () => {
+      // The NSEC record fits beside the PTR and SRV records alone.
+      assert.deepEqual(layout(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [nsec], answers: [ ptr, srv, txtOf(1380) ] })),
+        [ [ [ RType.PTR, RType.SRV ], [RType.NSEC] ], [ [RType.TXT], [] ] ]);
+      assert.deepEqual(layout(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [nsec], answers: [txtOf(3000)] })), [[ [RType.TXT], [] ]]);
+      assert.deepEqual(layout(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [ nsec, a ], answers: [txtOf(1360)] })), [[ [RType.TXT], [RType.A] ]]);
+    });
+  });
+
   it("retains the records asked for, in order, in a packet that still encodes and decodes to them", () => {
     const packet = DNSPacket.createDNSResponsePacketsFromRRSet({
       answers: [
@@ -101,7 +165,7 @@ describe("DNSPacket", () => {
         new AAAARecord("Kitchen.local.", "2001:db8::5"),
         new NSECRecord("Kitchen.local.", "Kitchen.local.", [ RType.A, RType.AAAA ], 120),
       ],
-    });
+    })[0];
     // Creating the packet has read its length already, and so has this.
     const whole = packet.encode();
     const context = { address: "192.0.2.9", family: "IPv4", port: 5353 };
@@ -172,6 +236,20 @@ describe("DNSPacket", () => {
         assert.equal(flagged.canBeCombinedWith(new DNSPacket({ flags: { [flag]: true }, type: PacketType.QUERY })), true);
       });
     }
+
+    it("combines packets whose lengths add up to the payload size of 1440 octets, and none that add up to one more", () => {
+      // A response of exactly the length given, held by one TXT record: 12 octets of header, 3 of name, 10 of fields, and strings with an octet each for a length.
+      const packetOf = (length: number, name: string): DNSPacket => {
+        const octets = length - 25;
+        const txt = Array.from({ length: Math.ceil(octets / 256) }, (_, index) => Buffer.alloc(Math.min(256, octets - index * 256) - 1));
+
+        return new DNSPacket({ answers: [new TXTRecord(name, txt)], type: PacketType.RESPONSE });
+      };
+
+      assert.deepEqual([ packetOf(720, "a.").encode().length, packetOf(721, "b.").encode().length ], [ 720, 721 ]);
+      assert.equal(packetOf(720, "a.").canBeCombinedWith(packetOf(720, "b.")), true);
+      assert.equal(packetOf(720, "a.").canBeCombinedWith(packetOf(721, "b.")), false);
+    });
 
     // The two packets of a case differ in the named field alone. The constructor sets the authoritative answer flag on every response, so the query a response
     // is weighed against sets it as well.

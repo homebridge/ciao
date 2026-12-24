@@ -20,6 +20,7 @@ interface FakeResponderInternal {
   servicePointer: Map<string, string[]>;
   announcedServices: Map<string, CiaoService>;
   departures: number;
+  pendingUpdates: Map<CiaoService, unknown>;
   servicesWithRecordsOut: Map<CiaoService, unknown>;
   getAnnouncedServices: () => IterableIterator<CiaoService>;
   probe?: (service: CiaoService) => Promise<void>;
@@ -44,6 +45,7 @@ function makeFakeResponder() {
   responder.servicePointer = new Map();
   responder.announcedServices = new Map();
   responder.departures = 0;
+  responder.pendingUpdates = new Map();
   responder.servicesWithRecordsOut = new Map();
   responder.getAnnouncedServices = () => responder.announcedServices.values();
 

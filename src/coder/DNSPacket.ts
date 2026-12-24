@@ -259,24 +259,53 @@ export class DNSPacket {
     return packets;
   }
 
-  public static createDNSResponsePacketsFromRRSet(definition: DNSResponseDefinition, udpPayloadSize = this.UDP_PAYLOAD_SIZE_IPV4): DNSPacket {
-    const packet = new DNSPacket({
-      id: definition.id,
-      legacyUnicast: definition.legacyUnicast,
+  /**
+   * Builds the responses that carry a set of records, in one packet when they fit and otherwise in as many as they need, which are to be sent back to back
+   * (RFC 6762 8.3 and 10.2). The answers keep the order given, across the packets too, and each packet takes every answer up to the first that would carry it
+   * past the payload size. An answer larger than that on its own stands alone in its packet, as RFC 6762 17 has a record that needs IP fragments sent. An
+   * additional record goes into the last packet that has room for it and is left out when none has, as the NSEC records a responder adds are optional (RFC 6762
+   * 6.1). No packet is marked truncated, which a multicast response never is (RFC 6762 18.5).
+   *
+   * @param definition - The records to send. A set that fits one packet also keeps the id, the legacy unicast form and the questions given with it.
+   * @param udpPayloadSize - The size in bytes no packet of more than one record passes.
+   */
+  public static createDNSResponsePacketsFromRRSet(definition: DNSResponseDefinition, udpPayloadSize = this.UDP_PAYLOAD_SIZE_IPV4): DNSPacket[] {
+    const packetOf = ({ id, legacyUnicast, questions, answers, additionals }: DNSResponseDefinition): DNSPacket => new DNSPacket({
+      id: id,
+      legacyUnicast: legacyUnicast,
 
       type: PacketType.RESPONSE,
       flags: { authoritativeAnswer: true }, // RFC 6763 18.4 AA is always set for responses in mdns
       // possible questions sent back to an unicast querier (unicast dns contain only one question, so no size problem here)
-      questions: definition.questions,
-      answers: definition.answers,
-      additionals: definition.additionals,
+      questions: questions,
+      answers: answers,
+      additionals: additionals,
     });
+    const whole = packetOf(definition);
 
-    if (packet.getEncodingLength() > udpPayloadSize) {
-      assert.fail("Couldn't construct a dns response packet from a rr set which fits in an udp payload sized packet!");
+    if (whole.getEncodingLength() <= udpPayloadSize) {
+      return [whole];
     }
 
-    return packet;
+    // The length is the one the packet is encoded to, with its names compressed, as an estimate would turn away records that fit.
+    const fits = (part: DNSResponseDefinition): boolean => packetOf(part).getEncodingLength() <= udpPayloadSize;
+    const parts: Required<Pick<DNSResponseDefinition, "additionals" | "answers">>[] = [];
+
+    for (const answer of definition.answers) {
+      const part = parts.at(-1);
+
+      if (part && fits({ ...part, answers: [ ...part.answers, answer ] })) {
+        part.answers.push(answer);
+      } else {
+        parts.push({ answers: [answer], additionals: [] });
+      }
+    }
+
+    for (const additional of definition.additionals ?? []) {
+      parts.findLast(part => fits({ ...part, additionals: [ ...part.additionals, additional ] }))?.additionals.push(additional);
+    }
+
+    return parts.map(packetOf);
   }
 
   public canBeCombinedWith(packet: DNSPacket, udpPayloadSize = DNSPacket.UDP_PAYLOAD_SIZE_IPV4): boolean {

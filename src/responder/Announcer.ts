@@ -1,6 +1,7 @@
 import assert from "assert";
 import createDebug from "debug";
 import type { CiaoService } from "../CiaoService.ts";
+import type { DNSResponseDefinition } from "../coder/DNSPacket.ts";
 import { DNSPacket } from "../coder/DNSPacket.ts";
 import type { ResourceRecord } from "../coder/ResourceRecord.ts";
 import type {
@@ -12,6 +13,7 @@ import {
   SendResultFormatError,
   withSendTimeout,
 } from "../MDNSServer.ts";
+import type { InterfaceName } from "../NetworkManager.ts";
 import { ServiceState } from "../ServiceState.ts";
 import { toError } from "../util/errors.ts";
 
@@ -33,6 +35,15 @@ export interface AnnouncerOptions {
    * as another service of the same responder still publishes them (#20).
    */
   keepAddressRecords?: boolean;
+  /**
+   * The records of an update (RFC 6762 8.4), asked for at every packet, so each carries them as they are by then. Without it every record of the service is
+   * announced.
+   */
+  changedRecords?: () => DNSResponseDefinition;
+  /**
+   * If set to true, the service is announced already and stays so whatever comes of this announcement.
+   */
+  staysAnnounced?: boolean;
 }
 
 /**
@@ -48,6 +59,10 @@ export interface AnnouncerOptions {
 export class Announcer {
 
   public static readonly CANCEL_REASON = "CIAO ANNOUNCEMENT CANCELLED";
+  /**
+   * How many responses an announcing step sends, for a service's first announcement and for an update alike, as RFC 6762 8.4 has an update repeat the step.
+   */
+  public static readonly STEP_REPETITIONS = 3;
 
   private readonly server: MDNSServer;
   private readonly service: CiaoService;
@@ -56,6 +71,8 @@ export class Announcer {
   private readonly announceIntervalIncreaseFactor = 2; // RFC states a factor of AT LEAST two (could be higher as it seems)
   private readonly goodbye: boolean = false;
   private readonly keepAddressRecords: boolean = false;
+  private readonly changedRecords?: () => DNSResponseDefinition;
+  private readonly staysAnnounced: boolean = false;
 
   private timer?: Timeout;
   private promise?: Promise<void>;
@@ -88,6 +105,10 @@ export class Announcer {
       if (options.keepAddressRecords) {
         this.keepAddressRecords = true;
       }
+      if (options.staysAnnounced) {
+        this.staysAnnounced = true;
+      }
+      this.changedRecords = options.changedRecords;
     }
 
     assert(this.repetitions > 0 && this.repetitions <= 8, "repetitions must in [1;8]");
@@ -144,50 +165,58 @@ export class Announcer {
     return this.goodbye;
   }
 
+  /**
+   * Whether this announcement carries the changed records of an update, and not every record of the service.
+   */
+  public isAnnouncingUpdate(): boolean {
+    return this.changedRecords !== undefined;
+  }
+
+  /**
+   * Whether the service was announced before this announcement and stays so once it settles, cancelled or not.
+   */
+  public leavesServiceAnnounced(): boolean {
+    return this.staysAnnounced;
+  }
+
   private sendAnnouncement() {
     // minimum required is to send two unsolicited responses, one second apart
     // we could announce up to 8 times in total (time between messages must increase by two every message)
 
     debug("[%s] Sending %s number %d", this.service.getFQDN(), this.goodbye? "goodbye": "announcement", this.sentAnnouncements + 1);
 
-    // we rebuild every time,
-    const records = [
-      this.service.ptrRecord(), ...this.service.subtypePtrRecords(),
-      this.service.srvRecord(), this.service.txtRecord(),
-      // A and AAAA records are added below when sending. Which records get added depends on the network the announcement happens for
-    ];
-
-    if (this.goodbye) {
-      for (const record of records) {
-        record.ttl = 0; // setting ttl to zero to indicate "goodbye"
-      }
-    } else {
-      records.push(this.service.metaQueryPtrRecord());
-    }
-
     if (this.sentAnnouncements + 1 >= this.repetitions) {
       this.sentLastAnnouncement = true;
     }
 
-    /* Building the packets throws synchronously when the records cannot be encoded, a record set too big for one packet among them. This runs from a
-     * setTimeout callback, where an escaping throw is an uncaught exception that ends the host process, so the throw rejects the announcement instead, as a
-     * failed send does. It goes to debug for the reason the Prober gives for its own build failure: the Responder retries a rejected announcement.
+    /* Building the packets throws synchronously when the records cannot be encoded. This runs from a setTimeout callback, where an escaping throw is an
+     * uncaught exception that ends the host process, so the throw rejects the announcement instead, as a failed send does. It goes to debug alone, as the
+     * rejection tells the Responder, which retries an announcement that follows a probe and reports any other.
      */
     let sending: Promise<TimedSendResult[]>;
     try {
-      sending = Announcer.sendResponseAddingAddressRecords(this.server, this.service, records, this.goodbye, this.keepAddressRecords);
+      sending = this.changedRecords
+        ? Announcer.sendOnEachInterface(this.server, this.service, this.changedRecords)
+        : Announcer.sendResponseAddingAddressRecords(this.server, this.service, this.serviceRecords(), this.goodbye, this.keepAddressRecords);
     } catch (error) {
       debug(`[${this.service.getFQDN()}] Failed to build the ${this.goodbye? "goodbye": "announcement"}: ${error instanceof Error? error.message: String(error)}`);
       this.promiseReject!(toError(error));
       return;
     }
 
+    /* The packets have just taken the TXT set as it stands, so with the first of a step nothing is owed for that set any more, and a change made from here on is
+     * owed a step of its own. A step is at least two responses (RFC 6762 8.3), so the single packet that corrects a ttl settles nothing.
+     */
+    if (this.sentAnnouncements === 0 && this.repetitions > 1) {
+      this.service.txtUnannounced = false;
+    }
+
     sending.then(results => {
       const failRatio = SendResultFailedRatio(results);
       if (failRatio === 1) {
-        // debug: rejected below, and the Responder logs and retries it (homebridge/ciao#72)
+        // debug: rejected below, and the Responder retries or reports it (homebridge/ciao#72)
         debug(SendResultFormatError(results, `[${this.service.getFQDN()}] Failed to send ${this.goodbye? "goodbye": "announcement"} requests`));
-        this.promiseReject!(new Error(`${this.goodbye? "Goodbye": "Announcement"} failed as of socket errors!`));
+        this.promiseReject!(new Error(`${this.goodbye? "Goodbye": "Announcement"} failed as of socket errors!`, { cause: results }));
         return; // all failed => thus announcement failed
       }
 
@@ -225,19 +254,29 @@ export class Announcer {
     });
   }
 
+  // The service's own records, read at every packet. The A and AAAA records are added when sending, as which ones depends on the interface sent on.
+  private serviceRecords(): ResourceRecord[] {
+    const records = [
+      this.service.ptrRecord(), ...this.service.subtypePtrRecords(),
+      this.service.srvRecord(), this.service.txtRecord(),
+    ];
+
+    if (this.goodbye) {
+      for (const record of records) {
+        record.ttl = 0; // setting ttl to zero to indicate "goodbye"
+      }
+    } else {
+      records.push(this.service.metaQueryPtrRecord());
+    }
+
+    return records;
+  }
+
   private static sendResponseAddingAddressRecords(server: MDNSServer, service: CiaoService, records: ResourceRecord[], goodbye: boolean,
     keepAddressRecords = false): Promise<TimedSendResult[]> {
-    const promises: Promise<TimedSendResult>[] = [];
-
-    for (const name of server.getBoundInterfaceNames()) {
-      if (!service.advertisesOnInterface(name)) {
-        continue;
-      }
-
+    return Announcer.sendOnEachInterface(server, service, interfaceName => {
       const answer: ResourceRecord[] = records.concat([]);
 
-      // the address records are keyed by the interface's own name, not its IPv6 socket's ("<name>/6")
-      const interfaceName = name.endsWith("/6") ? name.slice(0, -2) : name;
       // a goodbye for the address records would make every querier forget the hostname,
       // while another service of this responder is still reachable under it
       const aRecord = keepAddressRecords? undefined: service.aRecord(interfaceName);
@@ -287,28 +326,41 @@ export class Announcer {
       }
       additionals.push(serviceNsecRecord);
 
-      const packet = DNSPacket.createDNSResponsePacketsFromRRSet({
-        answers: answer,
-        additionals: additionals,
-      });
+      return { answers: answer, additionals: additionals };
+    });
+  }
 
-      // server.send synchronously throws InterfaceNotFoundError when the socket
-      // for `name` is removed between the getBoundInterfaceNames snapshot and
-      // here (network change races). Wrap in try/catch so the throw becomes a
-      // rejected SendResult instead of propagating out of the setTimeout
-      // callback in sendAnnouncement and crashing the process.
-      let sendPromise: Promise<TimedSendResult>;
-      try {
-        sendPromise = server.send(packet, name);
-      } catch (error) {
-        sendPromise = Promise.resolve<TimedSendResult>({
-          status: "rejected",
-          interface: name,
-          reason: toError(error),
-        });
+  // Sends the records on every socket whose interface the service is advertised on, asking for them with the interface's own name, which the address records
+  // are keyed by, and not its IPv6 socket's ("<name>/6").
+  private static sendOnEachInterface(server: MDNSServer, service: CiaoService, recordsFor: (interfaceName: InterfaceName) => DNSResponseDefinition):
+  Promise<TimedSendResult[]> {
+    const promises: Promise<TimedSendResult>[] = [];
+
+    for (const name of server.getBoundInterfaceNames()) {
+      if (!service.advertisesOnInterface(name)) {
+        continue;
       }
 
-      promises.push(withSendTimeout(sendPromise, name));
+      // The packets of one socket go out back to back, as the parts of a unique record set must (RFC 6762 10.2), and each answers for itself with a result.
+      for (const packet of DNSPacket.createDNSResponsePacketsFromRRSet(recordsFor(name.endsWith("/6") ? name.slice(0, -2) : name))) {
+        // server.send synchronously throws InterfaceNotFoundError when the socket
+        // for `name` is removed between the getBoundInterfaceNames snapshot and
+        // here (network change races). Wrap in try/catch so the throw becomes a
+        // rejected SendResult instead of propagating out of the setTimeout
+        // callback in sendAnnouncement and crashing the process.
+        let sendPromise: Promise<TimedSendResult>;
+        try {
+          sendPromise = server.send(packet, name);
+        } catch (error) {
+          sendPromise = Promise.resolve<TimedSendResult>({
+            status: "rejected",
+            interface: name,
+            reason: toError(error),
+          });
+        }
+
+        promises.push(withSendTimeout(sendPromise, name));
+      }
     }
 
     return Promise.all(promises);

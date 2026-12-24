@@ -14,7 +14,7 @@ const answerState: AnswerState = { departures: 0, generations: 1 };
 
 // A response packet answering with one A record for the address given.
 function responsePacket(address: string): DNSPacket {
-  return DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new ARecord("test.local", address, true)] });
+  return DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new ARecord("test.local", address, true)] })[0];
 }
 
 // The addresses of the A records a packet answers with.
@@ -26,7 +26,7 @@ describe("QueuedResponse", () => {
   it("should not fire after cancel", async () => {
     const packet = DNSPacket.createDNSResponsePacketsFromRRSet({
       answers: [new ARecord("test.local", "192.168.1.1", true)],
-    });
+    })[0];
 
     const response = new QueuedResponse(packet, "en0", answerState);
     response.calculateRandomDelay();
@@ -141,7 +141,7 @@ describe("QueuedResponse", () => {
     it("should not merge into a later response when the two do not fit one packet", () => {
       const big = (first: number): DNSPacket => DNSPacket.createDNSResponsePacketsFromRRSet({
         answers: Array.from({ length: 30 }, (_, index) => new ARecord("host-" + (first + index) + ".local", "192.168.1.1", true)),
-      });
+      })[0];
       const early = new QueuedResponse(big(0), "en0", answerState);
       const later = new QueuedResponse(big(100), "en0", answerState);
 

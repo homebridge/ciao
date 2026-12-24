@@ -3,7 +3,6 @@ import assert from "assert";
 import createDebug from "debug";
 import { EventEmitter } from "events";
 import net from "net";
-import type { DNSResponseDefinition } from "./coder/DNSPacket.ts";
 import { RType } from "./coder/dns-constants.ts";
 import { AAAARecord } from "./coder/records/AAAARecord.ts";
 import { ARecord } from "./coder/records/ARecord.ts";
@@ -27,9 +26,16 @@ import { formatReverseAddressPTRName } from "./util/domain-formatter.ts";
 // The state is part of the service's model, so it is exported on beside the class that carries it.
 export { ServiceState };
 
-type Timeout = NodeJS.Timeout;
-
 const debug = createDebug("ciao:CiaoService");
+
+/* The most octets the data of a TXT record may take, each entry counted with the octet that holds its length. A larger record would reach no Apple host, as
+ * Apple's mDNSResponder reads no more than 8192 octets of record data.
+ *
+ * It also leaves the record room in a packet of its own. RFC 6762 17 holds a packet to 9000 octets with its headers, 48 of them over IPv6, which leaves 8952 for
+ * the message. With its name at 255 octets the record takes 277 beside its data, 12 for the message header, 255 for the name and 10 for its other fields, which
+ * would allow 8675.
+ */
+const MAX_TXT_OCTETS = 8192;
 
 // A service name numbered like "My Service (2)", and a hostname's last own label, raw, numbered like "My-Computer-(2)".
 const numberedServiceNamePattern = /^(.*) \((\d+)\)$/;
@@ -139,7 +145,8 @@ export interface ServiceOptions {
   hostname?: string;
   /**
    * If defined, a txt record will be published with the given service.
-   * Creating the service throws when an entry, written as `key=value`, takes more than 255 octets.
+   * Creating the service throws when an entry, written as `key=value`, takes more than 255 octets, or when all entries together, each counted with one octet
+   * more, take over 8192. RFC 6763 6.2 advises to stay under 1300, which keeps the record within one Ethernet packet.
    */
   txt?: ServiceTxt;
 
@@ -278,7 +285,7 @@ export declare interface CiaoService {
   /**
    * @private
    */
-  on(event: typeof InternalServiceEvent.RECORD_UPDATE, listener: (response: DNSResponseDefinition, callback?: (error?: Error | null) => void) => void): this;
+  on(event: typeof InternalServiceEvent.RECORD_UPDATE, listener: () => void): this;
 
   /**
    * @private
@@ -304,7 +311,7 @@ export declare interface CiaoService {
   /**
    * @private
    */
-  emit(event: typeof InternalServiceEvent.RECORD_UPDATE, response: DNSResponseDefinition, callback?: (error?: Error | null) => void): boolean;
+  emit(event: typeof InternalServiceEvent.RECORD_UPDATE): boolean;
 
 }
 
@@ -347,7 +354,12 @@ export class CiaoService extends EventEmitter {
   private readonly disableIpv6?: boolean;
 
   private txt: Buffer[];
-  private txtTimer?: Timeout;
+  /**
+   * Whether the TXT set is still owed an announcing step (RFC 6762 8.4). A change of the set raises it, a silent one included, the {@link Announcer} lowers it
+   * when the first packet of a step carries the set, and the {@link Responder} raises it again when the step of an update fails.
+   * @private
+   */
+  txtUnannounced = true;
 
   /**
    * this field is entirely controlled by the Responder class
@@ -580,6 +592,14 @@ export class CiaoService extends EventEmitter {
   }
 
   /**
+   * Whether the service is announced, one whose records are just being announced again included. An advertise() of such a service has nothing to start.
+   * @private
+   */
+  public isAnnounced(): boolean {
+    return this.serviceState === ServiceState.ANNOUNCED || !!this.currentAnnouncer?.leavesServiceAnnounced();
+  }
+
+  /**
    * How often the records of the service were built, which {@link Responder} compares to tell whether an answer it holds back may have gone stale. It only
    * ever grows, and it stands above zero for a service whose records exist.
    * @private
@@ -656,71 +676,37 @@ export class CiaoService extends EventEmitter {
 
   /**
    * Sets or updates the txt of the service.
-   * The call throws, with the service unchanged, when an entry, written as `key=value`, takes more than 255 octets.
+   * The service answers with the updated record from this call on. On an announced service the record is also announced, as RFC 6762 8.4 directs, as many times
+   * as a first announcement. Calls made in quick succession are announced once, with the last of their records. A call that changes nothing announces nothing,
+   * unless an earlier change is still unannounced.
+   * The call throws, with the service unchanged, when an entry, written as `key=value`, takes more than 255 octets, or when all entries together, each counted
+   * with one octet more, take over 8192. RFC 6763 6.2 advises to stay under 1300, which keeps the record within one Ethernet packet.
    *
    * @param {ServiceTxt} txt - The updated txt record.
-   * @param {boolean} silent - If set to true no announcement is sent for the updated record.
+   * @param {boolean} silent - If set to true no announcement is sent for the updated record, though one that is due or under way for an earlier call carries it
+   * too. The next call without it announces the record it leaves.
    */
   public updateTxt(txt: ServiceTxt, silent: boolean = false): void {
     assert(!this.destroyed, "Cannot update destroyed service!");
     assert(txt, "txt cannot be undefined");
 
-    this.txt = CiaoService.txtBuffersFromRecord(txt);
-    debug("[%s] Updating txt record%s...", this.name, silent? " silently": "");
+    const updated = CiaoService.txtBuffersFromRecord(txt);
+    // In any other state the records are not in use, and the probe or the announcement ahead builds them with the set held by then.
+    const recordsInUse = this.serviceState === ServiceState.ANNOUNCED || this.serviceState === ServiceState.ANNOUNCING;
 
-    if (this.serviceState === ServiceState.ANNOUNCING) {
-      this.rebuildServiceRecords();
+    if (!new TXTRecord(this.fqdn, updated).dataEquals(new TXTRecord(this.fqdn, this.txt))) {
+      debug("[%s] Updating txt record%s...", this.name, silent? " silently": "");
+      this.txt = updated;
+      this.txtUnannounced = true;
 
-      if (silent) {
-        return;
+      if (recordsInUse) {
+        this.rebuildServiceRecords();
       }
-
-      if (this.currentAnnouncer!.hasSentLastAnnouncement()) {
-        // if the announcer hasn't sent the last announcement, the above call of rebuildServiceRecords will
-        // result in updated records on the next announcement. Otherwise, we still need to announce the updated records
-        this.currentAnnouncer!.awaitAnnouncement().then(() => {
-          this.queueTxtUpdate();
-        }, reason => this.handleAnnouncementWaitFailure(reason));
-      }
-    } else if (this.serviceState === ServiceState.ANNOUNCED) {
-      this.rebuildServiceRecords();
-
-      if (silent) {
-        return;
-      }
-
-      this.queueTxtUpdate();
     }
-  }
 
-  private queueTxtUpdate(): void {
-    if (this.txtTimer) {
-      return;
-    } else {
-      // we debounce txt updates, otherwise if api users would spam txt updates, we would receive the txt record
-      // while we already update our txt to the next call, thus causing a conflict being detected.
-      // We would then continue with Probing (to ensure uniqueness) and could then receive following spammed updates as conflicts,
-      // and we would change our name without it being necessary
-      this.txtTimer = setTimeout(() => {
-        this.txtTimer = undefined;
-        if (this.serviceState !== ServiceState.ANNOUNCED) { // stuff changed in the last 50 milliseconds
-          return;
-        }
-        this.emit(InternalServiceEvent.RECORD_UPDATE, {
-          answers: [ this.txtRecord() ],
-          additionals: [ this.serviceNSECRecord() ],
-        });
-      }, 50);
-      this.txtTimer.unref(); // a pending debounce must not hold the event loop open at shutdown
-    }
-  }
-
-  /* The rejection handler of an update waiting on the current announcement. A cancelled announcement gave way to whatever cancelled it, and a failed one
-   * is handled by the code that started it, so neither leaves the update anything to do, and handling the rejection here keeps it from going unhandled.
-   */
-  private handleAnnouncementWaitFailure(reason: unknown): void {
-    if (reason !== Announcer.CANCEL_REASON) {
-      debug("[%s] The announcement an update waited on failed: %s", this.name, reason);
+    // The Responder decides when the set is announced. A set held back by an earlier silent call is announced here too, though this call changed nothing.
+    if (recordsInUse && this.txtUnannounced && !silent) {
+      this.emit(InternalServiceEvent.RECORD_UPDATE);
     }
   }
 
@@ -779,6 +765,11 @@ export class CiaoService extends EventEmitter {
       result.push(entry);
     });
 
+    const octets = result.reduce((sum, entry) => sum + 1 + entry.length, 0);
+
+    // Refused here too, where the caller can catch it: a larger set could go out and reach no Apple host, and nothing would tell the caller.
+    assert(octets <= MAX_TXT_OCTETS, "The txt takes " + octets + " octets, more than the " + MAX_TXT_OCTETS + " a TXT record may take to reach every host.");
+
     return result;
   }
 
@@ -790,7 +781,9 @@ export class CiaoService extends EventEmitter {
     assert(!this.destroyed, "Cannot update network of destroyed service!");
     // this will currently only be called when service is ANNOUNCED or in ANNOUNCING state
 
-    if (this.serviceState !== ServiceState.ANNOUNCED) {
+    // An announcement of a service that stays announced need not carry the records a network change touches, so the change is handled as on any announced
+    // service, and the republish it leads to takes that announcement over.
+    if (!this.isAnnounced()) {
       if (this.serviceState === ServiceState.ANNOUNCING) {
         this.rebuildServiceRecords();
 
@@ -802,7 +795,13 @@ export class CiaoService extends EventEmitter {
             if (!this.destroyed) {
               this.handleNetworkInterfaceUpdate(networkUpdate);
             }
-          }, reason => this.handleAnnouncementWaitFailure(reason));
+          }, reason => {
+            // A cancelled announcement gave way to whatever cancelled it, and a failed one is handled by the code that started it, so neither leaves the
+            // change anything to do.
+            if (reason !== Announcer.CANCEL_REASON) {
+              debug("[%s] The announcement a network change waited on failed: %s", this.name, reason);
+            }
+          });
         }
       }
 

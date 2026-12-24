@@ -3,7 +3,6 @@ import createDebug from "debug";
 import { setMaxListeners } from "events";
 import type {
   PublishCallback,
-  RecordsUpdateCallback,
   ServiceOptions,
   UnpublishCallback,
 } from "./CiaoService.ts";
@@ -12,7 +11,7 @@ import {
   InternalServiceEvent,
   ServiceState,
 } from "./CiaoService.ts";
-import type { DNSPacket, DNSResponseDefinition } from "./coder/DNSPacket.ts";
+import { DNSPacket } from "./coder/DNSPacket.ts";
 import { QClass, QType, RType } from "./coder/dns-constants.ts";
 import { Question } from "./coder/Question.ts";
 import { AAAARecord } from "./coder/records/AAAARecord.ts";
@@ -26,15 +25,11 @@ import type {
   EndpointInfo,
   MDNSServerOptions,
   PacketHandler,
-  TimedSendResult,
 } from "./MDNSServer.ts";
-import {
-  MDNSServer,
-  SendResultFailedRatio,
-  SendResultFormatError,
-} from "./MDNSServer.ts";
+import { MDNSServer, SendResultFormatError } from "./MDNSServer.ts";
 import type { InterfaceName, NetworkUpdate } from "./NetworkManager.ts";
 import { NetworkManagerEvent } from "./NetworkManager.ts";
+import type { AnnouncerOptions } from "./responder/Announcer.ts";
 import { Announcer } from "./responder/Announcer.ts";
 import { Prober } from "./responder/Prober.ts";
 import type { RecordAddMethod } from "./responder/QueryResponse.ts";
@@ -42,6 +37,7 @@ import { QueryResponse } from "./responder/QueryResponse.ts";
 import type { AnswerState } from "./responder/QueuedResponse.ts";
 import { QueuedResponse } from "./responder/QueuedResponse.ts";
 import { TruncatedQuery, TruncatedQueryEvent, TruncatedQueryResult } from "./responder/TruncatedQuery.ts";
+import { UpdateRate } from "./responder/UpdateRate.ts";
 import { ERR_INTERFACE_NOT_FOUND, errorMessage, errorStack, toError } from "./util/errors.ts";
 import { sortedInsert } from "./util/sorted-array.ts";
 import { SERVICE_TYPE_ENUMERATION_NAME } from "./dns-sd.ts";
@@ -135,10 +131,22 @@ export class Responder implements PacketHandler {
 
   /* The attempts to probe or announce a service that failed in a row. A failed attempt is retried every 2 seconds and logged to debug only, as the first
    * retry usually succeeds. At the fifth failure in a row one warning goes to the console, so a service that can never be advertised, such as one whose
-   * records fit no packet, is not retried in silence for good. An announcement that gets through starts the count again.
+   * probe fits no packet, is not retried in silence for good. An announcement that gets through starts the count again.
    */
   private static readonly RETRY_WARNING_ATTEMPTS = 5;
   private static readonly failedAttempts: WeakMap<CiaoService, number> = new WeakMap();
+
+  // How long an update waits for further ones, in milliseconds, so a burst of them is announced once.
+  private static readonly UPDATE_GATHER_TIME = 50;
+  /**
+   * The services whose changed TXT set waits to be announced, each with the timer that ends the wait. The entry outlives its timer while another announcement
+   * holds the service, and goes when the update is announced or when the service stops answering (see {@link clearService}).
+   */
+  private readonly pendingUpdates: Map<CiaoService, Timeout> = new Map();
+  /**
+   * The rate each service that was updated is held to, kept for as long as the service is, so a service gains no updates by being withdrawn and advertised again.
+   */
+  private readonly updateRates: WeakMap<CiaoService, UpdateRate> = new WeakMap();
 
   private readonly truncatedQueries: Map<string, TruncatedQuery> = new Map(); // indexed by <ip>:<port>:<interface>
   private readonly delayedMulticastResponses: QueuedResponse[] = [];
@@ -409,7 +417,7 @@ export class Responder implements PacketHandler {
   }
 
   private advertiseService(service: CiaoService, callback: PublishCallback): Promise<void> {
-    if (service.serviceState === ServiceState.ANNOUNCED) {
+    if (service.isAnnounced()) {
       throw new Error("Can't publish a service that is already announced. Received " + service.serviceState + " for service " + service.getFQDN());
     } else if (service.serviceState === ServiceState.PROBING) {
       // A second advertisement of a probing service joins the one in flight rather than probing again. The tail settles once every step queued so far has
@@ -420,9 +428,9 @@ export class Responder implements PacketHandler {
       if (service.currentAnnouncer!.isSendingGoodbye()) {
         return Responder.goodbyeSettled(service, service.currentAnnouncer!.awaitAnnouncement()).then(() => this.advertiseService(service, callback));
       } else {
-        /* Cancelling an announcement leaves the service UNANNOUNCED, and the advertisement starts over. Cancelling the single packet that corrects a ttl
-         * (see handleResponse) leaves it ANNOUNCED instead, and advertising it again is refused as for any announced service. That refusal is thrown, and
-         * here nothing above would catch it, so it is handed to the caller, whose advertise() rejects with it.
+        /* Cancelling an announcement leaves the service UNANNOUNCED, and the advertisement starts over. One that settled in the very turn it is cancelled has
+         * left the service ANNOUNCED instead, and advertising it again is refused as for any announced service. That refusal is thrown, and here nothing above
+         * would catch it, so it is handed to the caller, whose advertise() rejects with it.
          *
          * An announcement can fail in the very turn it is cancelled, and the cancel then rejects with that failure. The service is UNANNOUNCED all the same,
          * and the failure belongs to the advertisement that started the announcement, which retries it, so this one starts over either way.
@@ -546,9 +554,9 @@ export class Responder implements PacketHandler {
         : service.currentAnnouncer!.cancel();
 
       // A cancelled announcement leaves the service UNANNOUNCED, ready to be advertised again, and so does one that failed in the turn it was cancelled, whose
-      // cancel rejects with that failure. The single packet that corrects a ttl (see handleResponse) leaves it ANNOUNCED when cancelled, so the republish
-      // starts over from there, where advertiseService would refuse an announced service.
-      const startOver = (): Promise<void> => service.serviceState === ServiceState.ANNOUNCED
+      // cancel rejects with that failure. An announcement of a service that stays announced (see announceAgain) leaves it ANNOUNCED when cancelled, and an
+      // update that waited on it may have begun its own by now, so the republish starts over from there, where advertiseService would refuse the service.
+      const startOver = (): Promise<void> => service.isAnnounced()
         ? this.republishService(service, callback, delayAnnounce)
         : this.advertiseService(service, callback);
 
@@ -595,12 +603,7 @@ export class Responder implements PacketHandler {
         this.currentProber = undefined;
       }
 
-      if (announcer) {
-        // The outcome of the announcement belongs to the handlers waiting on it, so the cancel's own promise, which rejects when the announcement had failed
-        // already, has nobody to tell.
-        announcer.cancel().catch(() => undefined);
-        service.currentAnnouncer = undefined;
-      }
+      Responder.takeAnnouncementOver(service);
 
       if (service.serviceState === ServiceState.ANNOUNCED || service.serviceState === ServiceState.ANNOUNCING) {
         this.clearService(service);
@@ -626,7 +629,21 @@ export class Responder implements PacketHandler {
     return callback ? Responder.goodbyeSettled(service, goodbye).then(() => callback()) : goodbye;
   }
 
+  /* Cancels the announcement in flight for a service, if any, and lets go of it in this same call, so the caller can start another. The handlers of what was
+   * cancelled run after that, find they no longer hold the service, and write nothing.
+   */
+  private static takeAnnouncementOver(service: CiaoService): void {
+    // The outcome of the announcement belongs to the handlers waiting on it, so the cancel's own promise, which rejects when the announcement had failed
+    // already, has nobody to tell.
+    service.currentAnnouncer?.cancel().catch(() => undefined);
+    service.currentAnnouncer = undefined;
+  }
+
   private clearService(service: CiaoService): void {
+    // A service that comes back announces every record, its TXT set among them, so an update waiting for its turn has nothing left to do.
+    clearTimeout(this.pendingUpdates.get(service));
+    this.pendingUpdates.delete(service);
+
     const serviceFQDN = service.getLowerCasedFQDN();
     const typePTR = service.getLowerCasedTypePTR();
     const subtypePTRs = service.getLowerCasedSubtypePTRs(); // possibly undefined
@@ -725,7 +742,7 @@ export class Responder implements PacketHandler {
     service.serviceState = ServiceState.ANNOUNCING;
 
     const announcer = new Announcer(this.server, service, {
-      repetitions: 3,
+      repetitions: Announcer.STEP_REPETITIONS,
     });
     service.currentAnnouncer = announcer;
 
@@ -782,53 +799,108 @@ export class Responder implements PacketHandler {
     });
   }
 
-  private handleServiceRecordUpdate(service: CiaoService, response: DNSResponseDefinition, callback?: RecordsUpdateCallback): void {
-    // when updating we just repeat the 'announce' step
-    if (service.serviceState !== ServiceState.ANNOUNCED) { // different states are already handled in CiaoService where this event handler is fired
-      throw new Error("Cannot update txt of service which is not announced yet. Received " + service.serviceState + " for service " + service.getFQDN());
+  /* Announces records of an announced service again, to correct a ttl or to tell of an update. The service is ANNOUNCING under its announcer meanwhile, as in
+   * announce, and ANNOUNCED once that has settled, whether it went through, failed or was cancelled. Only a failure rejects the returned promise: a cancel
+   * resolves it, as whatever cancelled the announcement had something better to do.
+   */
+  private announceAgain(service: CiaoService, options: AnnouncerOptions): Promise<void> {
+    assert(service.currentAnnouncer === undefined, "Service " + service.getFQDN() + " is already announcing!");
+
+    // An announcer only ever holds a service that is ANNOUNCING, and it stops sending for one that is not.
+    service.serviceState = ServiceState.ANNOUNCING;
+
+    const announcer = new Announcer(this.server, service, { ...options, staysAnnounced: true });
+    service.currentAnnouncer = announcer;
+
+    // As in announce, each handler writes only while its announcer still holds the service, which a withdrawal or a newer update can have taken over by then.
+    const release = (): boolean => {
+      if (service.currentAnnouncer !== announcer) {
+        return false;
+      }
+
+      service.currentAnnouncer = undefined;
+      service.serviceState = ServiceState.ANNOUNCED;
+      return true;
+    };
+
+    return announcer.announce().then(() => void release(), reason => {
+      if (release() && reason !== Announcer.CANCEL_REASON) {
+        return Promise.reject(reason);
+      }
+    });
+  }
+
+  /* A service's TXT set changed, and other hosts are to hear of it (RFC 6762 8.4). An update first waits for the ones that follow it closely, so a burst of them is
+   * announced once.
+   *
+   * An update that is waiting takes this one with it, as it announces the set the service holds when its wait is over. One that arrives while the service says
+   * goodbye goes out with the service's next announcement.
+   */
+  private handleServiceRecordUpdate(service: CiaoService): void {
+    if (!this.pendingUpdates.has(service) && !service.currentAnnouncer?.isSendingGoodbye()) {
+      this.announceUpdateAfter(service, Responder.UPDATE_GATHER_TIME);
     }
+  }
 
-    debug("[%s] Updating %d record(s) for given service!", service.getFQDN(), response.answers.length + (response.additionals?.length || 0));
+  private announceUpdateAfter(service: CiaoService, milliseconds: number): void {
+    this.pendingUpdates.set(service, setTimeout(() => this.announceUpdate(service), milliseconds).unref());
+  }
 
-    // sendResponseBroadcast builds and encodes the packet before it sends, and throws when the records cannot be encoded, a record set too big for one packet
-    // among them. This is reached from the txt debounce timer, where an escaping throw is an uncaught exception that ends the host process, so the throw
-    // takes the path of a rejected broadcast below.
-    let broadcast: Promise<TimedSendResult[]>;
-    try {
-      broadcast = this.server.sendResponseBroadcast(response, service);
-    } catch (error) {
-      broadcast = Promise.reject(error);
-    }
+  /* Announces the changed TXT set of a service once its wait is over. The step carries the TXT record, with the service's NSEC beside it, as many times as a
+   * first announcement sends every record. A step still under way for an older set is taken over. Any other announcement goes first: the update resumes once
+   * that has settled, and has nothing left to do when that announcement carried the set. An update past the rate of its service waits for its turn, and a step
+   * under way goes on meanwhile, its packets carrying the set as it is by then.
+   */
+  private announceUpdate(service: CiaoService): void {
+    const announcer = service.currentAnnouncer;
 
-    // TODO we should do a announcement at this point "in theory"
-    broadcast.then(results => {
-      const failRatio = SendResultFailedRatio(results);
-      if (failRatio === 1) {
-        console.log(SendResultFormatError(results, `Failed to send records update for '${service.getFQDN()}'`));
-        if (callback) {
-          callback(new Error("Updating records failed as of socket errors!"));
+    if (service.txtUnannounced && announcer && !announcer.isAnnouncingUpdate()) {
+      // The entry is gone by then if the service has stopped answering, whatever stopped it.
+      const resume = (): void => {
+        if (this.pendingUpdates.has(service)) {
+          this.announceUpdate(service);
         }
-        return; // all failed => updating failed
-      }
+      };
 
-      if (failRatio > 0) {
-        // some queries on some interfaces failed, but not all. We log that but consider that to be a success
-        // at this point we are not responsible for removing stale network interfaces or something
-        debug(SendResultFormatError(results, `Some of the record updates for '${service.getFQDN()}' failed`));
-        // SEE no return here
-      }
+      announcer.awaitAnnouncement().then(resume, resume);
+      return;
+    }
 
-      if (callback) {
-        callback();
-      }
-    }, reason => {
-      // A broadcast that rejects, or that threw while building its packet (see above), ends here. Without
-      // this handler the rejection would surface as an unhandled promise rejection — same orphan-rejection
-      // footgun that bit the advertise/goodbye paths in homebridge/ciao#69.
-      console.log(`[${service.getFQDN()}] failed to broadcast records update: ${reason?.message ?? reason}`);
-      if (callback) {
-        callback(toError(reason));
-      }
+    this.pendingUpdates.delete(service);
+
+    if (!service.txtUnannounced) {
+      return;
+    }
+
+    let rate = this.updateRates.get(service);
+
+    if (!rate) {
+      rate = new UpdateRate();
+      this.updateRates.set(service, rate);
+    }
+
+    const wait = rate.spend();
+
+    if (wait > 0) {
+      debug("[%s] The txt record changes more than ten times a minute. Announcing it in %d ms.", service.getFQDN(), wait);
+      this.announceUpdateAfter(service, wait);
+      return;
+    }
+
+    debug("[%s] Announcing the changed txt record...", service.getFQDN());
+
+    Responder.takeAnnouncementOver(service);
+    this.announceAgain(service, {
+      changedRecords: () => ({ answers: [service.txtRecord()], additionals: [service.serviceNSECRecord()] }),
+      repetitions: Announcer.STEP_REPETITIONS,
+    }).catch(reason => {
+      // Nothing retries the update, so the set stays owed, and the next announcement of the service or the next update carries it.
+      service.txtUnannounced = true;
+
+      // The announcer hands on the outcome of every send as the cause when all of them failed, and the bare error when the packet could not be built.
+      console.log(reason.cause
+        ? SendResultFormatError(reason.cause, `Failed to send records update for '${service.getFQDN()}'`)
+        : `[${service.getFQDN()}] failed to broadcast records update: ${errorMessage(reason)}`);
     });
   }
 
@@ -956,10 +1028,14 @@ export class Responder implements PacketHandler {
     const isUnicastQuerier = endpoint.port !== MDNSServer.MDNS_PORT; // explained below
     const isProbeQuery = packet.authorities.size > 0;
 
-    let udpPayloadSize: number | undefined = undefined; // payload size supported by the querier
+    // The size the answers combine under. It is our own payload size for a multicast answer, which is for every host on the network, and for a unicast answer to a
+    // querier on port 5353, which takes part in Multicast DNS as those hosts do: RFC 6762 17 sizes both, whatever an OPT record of the query states. A legacy unicast
+    // querier alone has that stated size read. It is owed the answer a conventional unicast server gives (RFC 6762 6.7), which fits the size stated, where less than
+    // 512 octets counts as 512 (RFC 6891 6.2.3). A size past our own counts as our own. Apple's mDNSResponder reads the stated size nowhere.
+    let udpPayloadSize = DNSPacket.UDP_PAYLOAD_SIZE_IPV4;
     for (const record of packet.additionals.values()) {
-      if (record.type === RType.OPT) {
-        udpPayloadSize = (record as OPTRecord).udpPayloadSize;
+      if (isUnicastQuerier && record.type === RType.OPT) {
+        udpPayloadSize = Math.min(Math.max((record as OPTRecord).udpPayloadSize, 512), udpPayloadSize);
         break;
       }
     }
@@ -1106,33 +1182,8 @@ export class Responder implements PacketHandler {
           console.warn(`CIAO: [${service.getFQDN()}] Failed to resolve a conflict: ${error?.message ?? error}`);
         });
       } else if (conflict === ConflictType.CONFLICTING_TTL && !service.currentAnnouncer) {
-        service.serviceState = ServiceState.ANNOUNCING; // all code above doesn't expect an Announcer object in state ANNOUNCED
-
-        const announcer = new Announcer(this.server, service, {
-          repetitions: 1, // we send exactly one packet to correct any ttl values in neighbouring caches
-        });
-        service.currentAnnouncer = announcer;
-
-        // As in announce, each handler writes only while its announcer still holds the service, which a withdrawal can have taken over by then.
-        announcer.announce().then(() => {
-          if (service.currentAnnouncer !== announcer) {
-            return;
-          }
-
-          service.currentAnnouncer = undefined;
-          service.serviceState = ServiceState.ANNOUNCED;
-        }, reason => {
-          if (service.currentAnnouncer !== announcer) {
-            return;
-          }
-
-          service.currentAnnouncer = undefined;
-          service.serviceState = ServiceState.ANNOUNCED;
-
-          if (reason === Announcer.CANCEL_REASON) {
-            return; // nothing to worry about
-          }
-
+        // we send exactly one packet to correct any ttl values in neighbouring caches
+        this.announceAgain(service, { repetitions: 1 }).catch(reason => {
           console.warn("When trying to resolve a ttl conflict on the network, we were unable to send our response packet: " + reason.message);
         });
       }
@@ -1223,27 +1274,12 @@ export class Responder implements PacketHandler {
         }
       } else if (record.type === RType.TXT) {
         const txtRecord = record as TXTRecord;
-        // a TXT record can't hold zero strings, so an empty one goes out as a single empty string
-        // (RFC 6763 6.1.) and that's how it comes back. Comparing it to the service's [] instead made
-        // a service without TXT data take its own record, echoed back by anything, for a conflict
-        const txt = service.getTXT().length === 0 ? [Buffer.alloc(0)] : service.getTXT();
 
-        if (txt.length !== txtRecord.txt.length) { // length differs, can't be the same data
-          debug("[%s] Noticed conflicting record on the network. TXT with differing data length", service.getFQDN());
-          return ConflictType.CONFLICTING_RDATA;
-        }
-
-        for (let i = 0; i < txt.length; i++) {
-          const buffer0 = txt[i];
-          const buffer1 = txtRecord.txt[i];
-
-          if (Buffer.compare(buffer0, buffer1) !== 0) {
-            debug("[%s] Noticed conflicting record on the network. TXT with differing data.", service.getFQDN());
-            return ConflictType.CONFLICTING_RDATA;
-          }
-        }
-
-        if (txtRecord.ttl < TXTRecord.DEFAULT_TTL/2) {
+        /* A TXT record with other data is no conflict by itself, though RFC 6762 9 would have it be one. The SRV record decides who holds the name, as in Apple's
+         * mDNSResponder, since another host that uses the name answers for it with an SRV record of its own. The set of an announced service changes with every
+         * update, and our own packet with the set before the change can come back to us, off another interface on the same network.
+         */
+        if (txtRecord.ttl < TXTRecord.DEFAULT_TTL/2 && txtRecord.dataEquals(service.txtRecord())) {
           return ConflictType.CONFLICTING_TTL;
         }
       }

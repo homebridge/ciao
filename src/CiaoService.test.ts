@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
+import type { Mock } from "node:test";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import os from "os";
-import type { PublishCallback, ServiceOptions } from "./CiaoService.ts";
+import type { PublishCallback, ServiceOptions, ServiceTxt } from "./CiaoService.ts";
 import { CiaoService, InternalServiceEvent, ServiceState, ServiceType } from "./CiaoService.ts";
 import { DNSLabelCoder } from "./coder/DNSLabelCoder.ts";
-import { RClass, RType } from "./coder/DNSPacket.ts";
+import { DNSPacket, QType, RClass, RType } from "./coder/DNSPacket.ts";
+import { Question } from "./coder/Question.ts";
 import { AAAARecord } from "./coder/records/AAAARecord.ts";
 import type { NetworkInterface } from "./NetworkManager.ts";
 import { NetworkManager } from "./NetworkManager.ts";
 import type { Announcer } from "./responder/Announcer.ts";
 import { dnsLowerCase } from "./util/dns-equal.ts";
 import { escapeLabel, splitLabels, wireLength } from "./util/dns-labels.ts";
+import { FakeClock } from "./fake-clock.helpers.ts";
 
 // The types the address NSEC of en0 lists, for a service whose records are built from an interface map holding en0 with the addresses given, or undefined
 // when the service holds no NSEC there.
@@ -697,7 +700,9 @@ describe("CiaoService", () => {
       service.on(InternalServiceEvent.UNPUBLISH, callback => callback());
       service.on(InternalServiceEvent.REPUBLISH, republish);
       service.serviceState = ServiceState.ANNOUNCING;
-      service.currentAnnouncer = { awaitAnnouncement: async () => undefined, hasSentLastAnnouncement: () => true } as unknown as Announcer;
+      service.currentAnnouncer = {
+        awaitAnnouncement: async () => undefined, hasSentLastAnnouncement: () => true, leavesServiceAnnounced: () => false,
+      } as unknown as Announcer;
 
       service.handleNetworkInterfaceUpdate({ added: [] });
       await service.destroy();
@@ -738,6 +743,54 @@ describe("CiaoService", () => {
     });
   });
 
+  describe("updateTxt()", () => {
+    // The states in which the service tells its Responder of a changed set. In every other one its next announcement carries the set.
+    const toldIn: ServiceState[] = [ ServiceState.ANNOUNCING, ServiceState.ANNOUNCED ];
+
+    afterEach(() => {
+      mock.reset();
+    });
+
+    // A service in the state given, with "a" at 1, and the spy that hears of each update.
+    function serviceIn(state: ServiceState): { service: CiaoService; told: Mock<() => void> } {
+      const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
+      const service = new CiaoService(networkManager, { name: "Test Service", port: 4711, txt: { a: "1" }, type: "http" });
+      const told = mock.fn();
+
+      service.on(InternalServiceEvent.RECORD_UPDATE, told);
+      service.serviceState = state;
+      return { service, told };
+    }
+
+    for (const state of Object.values(ServiceState)) {
+      it(`should replace the set of a service that is ${state}, ${toldIn.includes(state) ? "tell" : "not tell"} the Responder, and arm no timer`, () => {
+        const clock = new FakeClock();
+        const { service, told } = serviceIn(state);
+
+        service.updateTxt({ a: "2" });
+        assert.deepEqual(service.getTXT().map(entry => entry.toString()), ["a=2"]);
+        assert.deepEqual(told.mock.calls.map(call => call.arguments), toldIn.includes(state) ? [[]] : []);
+        assert.equal(clock.timerCount, 0);
+      });
+    }
+
+    it("should tell the Responder of a set that is not announced yet, and of no silent call and no announced set", () => {
+      const { service, told } = serviceIn(ServiceState.ANNOUNCED);
+
+      service.updateTxt({ a: "2" }, true);
+      assert.equal(told.mock.callCount(), 0);
+
+      // The silent call left the set unannounced, so this one tells of it.
+      service.updateTxt({ a: "2" });
+      assert.equal(told.mock.callCount(), 1);
+
+      // As the first packet of an announcing step does.
+      service.txtUnannounced = false;
+      service.updateTxt({ a: "2" });
+      assert.equal(told.mock.callCount(), 1);
+    });
+  });
+
   describe("a TXT entry longer than 255 octets", () => {
     const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
 
@@ -762,6 +815,54 @@ describe("CiaoService", () => {
 
       assert.throws(() => service.updateTxt({ a: "2", big: "x".repeat(300) }), /The txt entry 'big' takes 304 octets/);
       assert.deepEqual(service.getTXT().map(entry => entry.toString()), ["a=1"]);
+    });
+  });
+
+  describe("a TXT set larger than 8192 octets", () => {
+    const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
+    // Entries that together take the number of octets given, the octet for each one's length included. Each full entry takes 256.
+    const txtOf = (octets: number): ServiceTxt => Object.fromEntries(Array.from({ length: Math.ceil(octets / 256) }, (_, index) =>
+      [ "key" + String(index).padStart(2, "0"), "x".repeat(Math.min(256, octets - index * 256) - 7) ]));
+
+    it("should be refused at creation, and one of exactly that size accepted", () => {
+      assert.throws(() => new CiaoService(networkManager, { name: "Test Service", port: 4711, txt: { ...txtOf(8192), k: "" }, type: "http" }),
+        /The txt takes 8195 octets, more than the 8192 a TXT record may take to reach every host\./);
+
+      const service = new CiaoService(networkManager, { name: "Test Service", port: 4711, txt: txtOf(8192), type: "http" });
+
+      assert.equal(service.getTXT().reduce((sum, entry) => sum + 1 + entry.length, 0), 8192);
+    });
+
+    it("should be refused by updateTxt(), which leaves the txt as it was and tells the Responder of nothing", () => {
+      const service = new CiaoService(networkManager, { name: "Test Service", port: 4711, txt: { a: "1" }, type: "http" });
+      const told = mock.fn();
+
+      service.on(InternalServiceEvent.RECORD_UPDATE, told);
+      service.serviceState = ServiceState.ANNOUNCED;
+
+      assert.throws(() => service.updateTxt(txtOf(8200)), /The txt takes 8200 octets/);
+      assert.deepEqual(service.getTXT().map(entry => entry.toString()), ["a=1"]);
+      assert.equal(told.mock.callCount(), 0);
+    });
+
+    // RFC 6762 17: 9000 octets, 48 of them the headers of an IPv6 packet, are the most a packet may take.
+    it("should leave a set of that size room in a packet of its own and in a probe that carries it beside the SRV record alone, with every name at its longest", () => {
+      const domain = Array(3).fill("d".repeat(59)).join(".");
+      const service = new CiaoService(networkManager, {
+        domain, hostname: "h".repeat(9) + "." + "h".repeat(63), name: "n".repeat(63), port: 4711, txt: txtOf(8192), type: "hap",
+      });
+
+      service.rebuildServiceRecords();
+      assert.deepEqual([ service.getFQDN(), service.getHostname() ].map(name => wireLength(splitLabels(name))), [ 255, 255 ]);
+
+      const [ announcement, ...others ] = DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [service.serviceNSECRecord()], answers: [service.txtRecord()] });
+      const probe = DNSPacket.createDNSQueryPacket({
+        authorities: [ service.srvRecord(), service.txtRecord() ], questions: [new Question(service.getFQDN(), QType.ANY, true)],
+      }, 9000 - 48);
+
+      assert.deepEqual(others, []);
+      assert.ok(announcement.encode().length <= 9000 - 48);
+      assert.ok(probe.encode().length <= 9000 - 48);
     });
   });
 });

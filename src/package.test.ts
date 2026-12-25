@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import dgram from "node:dgram";
-import { EventEmitter } from "node:events";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { afterEach, describe, it, mock } from "node:test";
 import { pathToFileURL } from "node:url";
 import { FakeClock } from "./fake-clock.helpers.ts";
+import { FakeKernel } from "./fake-sockets.helpers.ts";
 
 // The values the package's entry exports, by name.
 const exported = [
@@ -93,18 +92,10 @@ describe("the built package", () => {
     // The first probe waits a random time of up to 250 ms, which is none here.
     mock.method(Math, "random", () => 0);
     mock.method(NetworkManager.prototype, "getCurrentNetworkInterfaces", async () => new Map([[ en0.name, en0 ]]));
-    mock.method(dgram, "createSocket", () => {
-      const socket = Object.assign(new EventEmitter(), {
-        addMembership: mock.fn(), bind: (_port: number, done: () => void) => done(), close: () => socket.emit("close"),
-        send: (message: Buffer, _port: number, _address: string, done: () => void) => {
-          sent.push([ Date.now() - start, contentsOf(message) ]);
-          done();
-        },
-        setMulticastInterface: mock.fn(), setMulticastLoopback: mock.fn(), setMulticastTTL: mock.fn(), setRecvBufferSize: mock.fn(), setTTL: mock.fn(),
-      }) as unknown as dgram.Socket;
-
-      return socket;
-    });
+    new FakeKernel({ send: ({ message }, done) => {
+      sent.push([ Date.now() - start, contentsOf(message) ]);
+      done();
+    } });
 
     const responder = getResponder();
     const service = responder.createService({ name: "Kitchen", port: 4711, type: ServiceType.HAP });

@@ -12,6 +12,7 @@ import {
   formatHostname,
   formatReverseAddressPTRName,
   getNetAddress,
+  ipv4ToNumber,
   ipAddressFromReversAddressName,
   parseFQDN,
   removeTLD,
@@ -338,6 +339,20 @@ describe("domain-formatter", () => {
 
     it("should catch illegal ip address format", () => {
       assert.throws(() => getNetAddress("192.168.1", "255.255.0"), /Illegal argument\. Address is not an ip address!/);
+    });
+  });
+
+  describe("ipv4ToNumber", () => {
+    it("gives every address the 32 bits it stands for, so two compare under a netmask as their texts do", () => {
+      assert.equal(ipv4ToNumber("0.0.0.0"), 0);
+      assert.equal(ipv4ToNumber("1.2.3.4"), 0x01020304);
+      assert.equal(ipv4ToNumber("255.255.255.255"), -1);
+
+      for (const address of [ "192.168.1.129", "127.0.0.1", "10.200.3.4" ]) {
+        for (const netmask of [ "255.255.255.0", "255.0.0.0", "255.255.255.192", "255.255.255.255", "0.0.0.0" ]) {
+          assert.equal(ipv4ToNumber(address) & ipv4ToNumber(netmask), ipv4ToNumber(getNetAddress(address, netmask)));
+        }
+      }
     });
   });
 

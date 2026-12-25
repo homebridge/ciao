@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import type { Mock } from "node:test";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 /* eslint-disable @typescript-eslint/ban-ts-comment */
-import type { NetworkInterface, NetworkUpdate, InterfaceName } from "./NetworkManager.ts";
-import { NetworkManager, NetworkManagerEvent } from "./NetworkManager.ts";
+import type { NetworkInterface, NetworkManagerOptions, NetworkUpdate, InterfaceName } from "./NetworkManager.ts";
+import { NetworkManager, NetworkManagerEvent, socketsHearOtherInterfaces } from "./NetworkManager.ts";
 import type { ExecException } from "child_process";
 import childProcess from "child_process";
+import fs from "fs";
 import type { NetworkInterfaceInfo } from "os";
 import os from "os";
 import { FakeClock } from "./fake-clock.helpers.ts";
@@ -195,40 +196,55 @@ describe("NetworkManager", () => {
       mock.reset();
     });
 
-    it("knows the loopback present from the start", async () => {
-      const lo: NetworkInterface = { name: "lo", loopback: true, mac: "00:00:00:00:00:00", ipv4: "127.0.0.1", ipv4Netaddress: "127.0.0.0" };
-      const eth0: NetworkInterface = { name: "eth0", loopback: false, mac: "00:00:00:00:00:01", ipv4: "192.168.1.5", ipv4Netaddress: "192.168.1.0" };
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      mock.method(NetworkManager.prototype as any, "getCurrentNetworkInterfaces", async () => new Map([["lo", lo], ["eth0", eth0]]));
-
-      const manager = new NetworkManager();
-      await manager.waitForInit();
-      manager.shutdown();
-
-      assert.equal(manager.isLoopbackNetaddressV4("127.0.0.0"), true);
-      assert.equal(manager.isLoopbackNetaddressV4("192.168.1.0"), false);
-    });
-
-    it("answers isLoopbackNetaddressV4 for a loopback added at runtime", async () => {
-      const manager = makeBareManager();
-      const lo: NetworkInterface = {
-        name: "lo",
-        loopback: true,
-        mac: "00:00:00:00:00:00",
-        ipv4: "127.0.0.1",
-        ipv4Netaddress: "127.0.0.0",
+    // A source on another interface's network is not eth0's. On Linux that is any other interface, and elsewhere the loopback alone.
+    for (const [ platform, loopback ] of [ [ "linux", false ], [ "darwin", true ] ] satisfies [NodeJS.Platform, boolean][]) {
+      const eth0: NetworkInterface = {
+        name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ip4Netmask: "255.255.255.0", ipv4: "192.0.2.5", ipv4Netaddress: "192.0.2.0",
+      };
+      const other: NetworkInterface = {
+        name: "other", loopback, mac: "00:00:5e:00:53:02", ip4Netmask: "255.255.255.0", ipv4: "198.51.100.1", ipv4Netaddress: "198.51.100.0",
+      };
+      const find = async (manager: NetworkManager, ...found: NetworkInterface[]): Promise<void> => {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (manager as any).getCurrentNetworkInterfaces = async () => new Map(found.map(networkInterface => [ networkInterface.name, networkInterface ]));
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        await (manager as any).checkForNewInterfaces();
       };
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (manager as any).getCurrentNetworkInterfaces = mock.fn(async () => new Map([["lo", lo]]));
+      it(`judges a source by the interfaces a check found, once one appeared, moved, changed its netmask or went (${platform})`, async () => {
+        const manager = makeBareManager();
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await (manager as any).checkForNewInterfaces();
+        mock.method(os, "platform", () => platform);
+        await find(manager, eth0);
+        assert.equal(manager.acceptsSource("eth0", "198.51.100.9"), true);
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      assert.equal((manager as any).currentInterfaces.has("lo"), true);
-      assert.equal(manager.isLoopbackNetaddressV4("127.0.0.0"), true);
-    });
+        await find(manager, eth0, other);
+        assert.equal(manager.acceptsSource("eth0", "198.51.100.9"), false);
+
+        await find(manager, eth0, { ...other, ipv4: "203.0.113.1", ipv4Netaddress: "203.0.113.0" });
+        assert.deepEqual([ "198.51.100.9", "203.0.113.9" ].map(source => manager.acceptsSource("eth0", source)), [ true, false ]);
+
+        await find(manager, eth0, other);
+        await find(manager, eth0, { ...other, ip4Netmask: "255.255.255.128" });
+        assert.deepEqual([ "198.51.100.9", "198.51.100.129" ].map(source => manager.acceptsSource("eth0", source)), [ false, true ]);
+
+        await find(manager, eth0);
+        assert.equal(manager.acceptsSource("eth0", "198.51.100.9"), true);
+      });
+
+      it(`judges a source by the interfaces of an update when it announces the update, as its listeners act on them at once (${platform})`, async () => {
+        const manager = makeBareManager();
+        const accepted: boolean[] = [];
+
+        mock.method(os, "platform", () => platform);
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (manager as any).emit = () => accepted.push(manager.acceptsSource("eth0", "198.51.100.9"));
+        await find(manager, eth0);
+        await find(manager, eth0, other);
+        await find(manager, eth0);
+        assert.deepEqual(accepted, [ true, false, true ]);
+      });
+    }
 
     // The check runs from a timer, so nothing awaits it. A failed read used to reject, which is an unhandled rejection, and returned before the next
     // check was scheduled, so the interfaces were never read again.
@@ -362,27 +378,6 @@ describe("NetworkManager", () => {
       namesSpy.mock.restore();
       osSpy.mock.restore();
     });
-
-    it("does not answer isLoopbackNetaddressV4 for a non-loopback interface added at runtime", async () => {
-      const manager = makeBareManager();
-      const eth: NetworkInterface = {
-        name: "eth0",
-        loopback: false,
-        mac: "00:00:00:00:00:01",
-        ipv4: "192.168.1.10",
-        ipv4Netaddress: "192.168.1.0",
-      };
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (manager as any).getCurrentNetworkInterfaces = mock.fn(async () => new Map([["eth0", eth]]));
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      await (manager as any).checkForNewInterfaces();
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      assert.equal((manager as any).currentInterfaces.has("eth0"), true);
-      assert.equal(manager.isLoopbackNetaddressV4("192.168.1.0"), false);
-    });
   });
 
   describe("the first read of the interfaces", () => {
@@ -459,10 +454,28 @@ describe("NetworkManager", () => {
     const uniqueLocalIpv6: NetworkInterfaceInfo = {
       address: "fd00::1", cidr: "fd00::1/64", family: "IPv6", internal: false, mac: "00:00:5e:00:53:01", netmask: "ffff:ffff:ffff:ffff::", scopeid: 0,
     };
+    const linkLocalIpv6: NetworkInterfaceInfo = { ...uniqueLocalIpv6, address: "fe80::1", cidr: "fe80::1/64", scopeid: 2 };
+    const secondIpv4: NetworkInterfaceInfo = { ...ipv4, address: "198.51.100.1", cidr: "198.51.100.1/24" };
+    // The number of each interface that has a file with it in /sys, as every one has on Linux. None has one unless a row says so, whatever host the row runs on.
+    let indexFiles: Record<string, number>;
     let manager: NetworkManager | undefined;
 
     beforeEach(() => {
+      const { readFileSync } = fs;
+
       clock = new FakeClock();
+      indexFiles = {};
+      mock.method(fs, "readFileSync", (path: string, encoding: "utf8"): string => {
+        const name = /^\/sys\/class\/net\/(.+)\/ifindex$/.exec(path)?.[1];
+
+        if (name === undefined) {
+          return readFileSync(path, encoding);
+        }
+        if (indexFiles[name] === undefined) {
+          throw new Error("ENOENT: no such file or directory, open '" + path + "'");
+        }
+        return indexFiles[name] + "\n";
+      });
     });
 
     afterEach(() => {
@@ -471,45 +484,185 @@ describe("NetworkManager", () => {
       mock.reset();
     });
 
-    /* The updates one check sends when the operating system reports eth0 as first at the start and as second from then on. The manager builds its record of
-     * eth0 anew on every read, so two equal answers of the operating system give it two records that are equal and never the same object. It is restricted to
-     * eth0 by name, so no platform command runs.
-     */
-    async function updatesOfCheck(first: NetworkInterfaceInfo[], second: NetworkInterfaceInfo[]): Promise<NetworkUpdate[]> {
+    // A manager that has read eth0 as given, restricted to it by name, so no platform command runs, with the updates it sends and the way to change what it reads.
+    async function started(first: NetworkInterfaceInfo[], options?: NetworkManagerOptions) {
       const updates: NetworkUpdate[] = [];
-      const networkInterfaces = mock.method(os, "networkInterfaces", () => ({ eth0: first, lo: loopback }));
+      const networkInterfaces = mock.method(os, "networkInterfaces", (): NodeJS.Dict<NetworkInterfaceInfo[]> => ({ eth0: first, lo: loopback }));
 
-      manager = new NetworkManager({ interface: "eth0" });
+      manager = new NetworkManager({ interface: "eth0", ...options });
       manager.on(NetworkManagerEvent.NETWORK_UPDATE, update => updates.push(update));
       await manager.waitForInit();
       assert.deepEqual([...manager.getInterfaceMap().keys()], ["eth0", "lo"]);
 
-      networkInterfaces.mock.resetCalls();
-      networkInterfaces.mock.mockImplementation(() => ({ eth0: second, lo: loopback }));
-      await clock.advanceWithJobs(15000);
-      assert.ok(networkInterfaces.mock.callCount() > 0);
+      return { manager, networkInterfaces, updates };
+    }
+
+    /* The updates sent when the operating system reports eth0 as first at the start and then, at each check, as the next of the others. The manager builds its
+     * record of eth0 anew on every read, so two equal answers of the operating system give it two records that are equal and never the same object.
+     */
+    async function updatesOfChecks(first: NetworkInterfaceInfo[], ...others: NetworkInterfaceInfo[][]): Promise<NetworkUpdate[]> {
+      const { networkInterfaces, updates } = await started(first);
+
+      for (const other of others) {
+        networkInterfaces.mock.resetCalls();
+        networkInterfaces.mock.mockImplementation(() => ({ eth0: other, lo: loopback }));
+        await clock.advanceWithJobs(15000);
+        assert.ok(networkInterfaces.mock.callCount() > 0);
+      }
 
       return updates;
     }
 
     it("sends no update for an interface that reads as it did before", async () => {
-      assert.deepEqual(await updatesOfCheck([ipv4], [{ ...ipv4 }]), []);
-    });
-
-    it("names an interface whose mac address changed, and nothing else of it", async () => {
-      assert.deepEqual(await updatesOfCheck([ipv4], [{ ...ipv4, mac: "00:00:5e:00:53:02" }]), [
-        { added: undefined, changes: [{ name: "eth0" }], removed: undefined },
-      ]);
+      assert.deepEqual(await updatesOfChecks([ipv4], [{ ...ipv4 }]), []);
     });
 
     it("names the unique local address an interface gained", async () => {
-      assert.deepEqual(await updatesOfCheck([ipv4], [{ ...ipv4 }, uniqueLocalIpv6]), [
+      assert.deepEqual(await updatesOfChecks([ipv4], [{ ...ipv4 }, uniqueLocalIpv6]), [
         { added: undefined, changes: [{ name: "eth0", updatedUniqueLocalIpv6: "fd00::1" }], removed: undefined },
       ]);
     });
+
+    // An interface that is removed and made again under its name between two checks can come back with every address it had. The host then gives it another index,
+    // which shows as the scope id of its link-local address, or another mac address.
+    for (const [ what, ...later ] of [
+      [ "whose mac address changed", [ { ...ipv4, mac: "00:00:5e:00:53:02" }, linkLocalIpv6 ] ],
+      [ "whose index changed", [ ipv4, { ...linkLocalIpv6, scopeid: 3 } ] ],
+    ] satisfies [string, ...NetworkInterfaceInfo[][]][]) {
+      it("says of an interface " + what + " that it was made again, and nothing else", async () => {
+        assert.deepEqual(await updatesOfChecks([ ipv4, linkLocalIpv6 ], ...later), [
+          { added: undefined, changes: [{ madeAgain: true, name: "eth0" }], removed: undefined },
+        ]);
+      });
+    }
+
+    it("says it of an interface that comes back with another index after a check that found it without one, and not of one whose index it reads for the first time",
+      async () => {
+        assert.deepEqual((await updatesOfChecks([ipv4], [ ipv4, linkLocalIpv6 ], [ipv4], [ ipv4, linkLocalIpv6 ], [ipv4], [ ipv4, { ...linkLocalIpv6, scopeid: 3 } ]))
+          .map(({ changes }) => changes), [
+          [{ name: "eth0", updatedIpv6: "fe80::1" }], [{ name: "eth0", outdatedIpv6: "fe80::1" }], [{ name: "eth0", updatedIpv6: "fe80::1" }],
+          [{ name: "eth0", outdatedIpv6: "fe80::1" }], [{ madeAgain: true, name: "eth0", updatedIpv6: "fe80::1" }],
+        ]);
+      });
+
+    it("reads the index of an interface where IPv6 is excluded", async () => {
+      const { manager, networkInterfaces, updates } = await started([ ipv4, linkLocalIpv6 ], { excludeIpv6: true });
+
+      assert.deepEqual([ manager.getInterface("eth0")!.index, manager.getInterface("eth0")!.ipv6 ], [ 2, undefined ]);
+      networkInterfaces.mock.mockImplementation(() => ({ eth0: [ ipv4, { ...linkLocalIpv6, scopeid: 3 } ], lo: loopback }));
+      await clock.advanceWithJobs(15000);
+      assert.deepEqual(updates.map(({ changes }) => changes), [[{ madeAgain: true, name: "eth0" }]]);
+    });
+
+    it("says it of an interface that comes back with all it had, its mac address among it, on a Linux host without IPv6", async () => {
+      mock.method(os, "platform", () => "linux");
+      indexFiles = { eth0: 2 };
+
+      const { manager, networkInterfaces, updates } = await started([ipv4]);
+
+      await clock.advanceWithJobs(15000);
+      assert.deepEqual([ manager.getInterface("eth0")!.index, updates ], [ 2, [] ]);
+
+      indexFiles.eth0 = 3;
+      await clock.advanceWithJobs(15000);
+      assert.deepEqual(updates.map(({ changes }) => changes), [[{ madeAgain: true, name: "eth0" }]]);
+
+      // Where the host has no such file, a link-local address still tells the index.
+      indexFiles = {};
+      networkInterfaces.mock.mockImplementation(() => ({ eth0: [ ipv4, { ...linkLocalIpv6, scopeid: 4 } ], lo: loopback }));
+      await clock.advanceWithJobs(15000);
+      assert.deepEqual(updates.slice(1).map(({ changes }) => changes), [[{ madeAgain: true, name: "eth0", updatedIpv6: "fe80::1" }]]);
+    });
+
+    for (const [ what, platform, ...addresses ] of [
+      [ "keeps the IPv4 addresses of an interface beyond the first, and names the interface alone when only they change", "linux", "198.51.100.1", "198.51.100.77" ],
+      [ "leaves out the IPv4 addresses of an interface beyond the first", "darwin" ],
+    ] satisfies [string, NodeJS.Platform, ...string[]][]) {
+      it(what + " (" + platform + ")", async () => {
+        mock.method(os, "platform", () => platform);
+
+        const { manager, networkInterfaces, updates } = await started([ ipv4, uniqueLocalIpv6, linkLocalIpv6, secondIpv4 ]);
+        const others = (): string[] => (manager.getInterface("eth0")!.otherIpv4 ?? []).map(other => other.ipv4);
+
+        assert.deepEqual([ manager.getInterface("eth0")!.ipv4, others() ], [ "192.0.2.1", addresses.slice(0, 1) ]);
+
+        networkInterfaces.mock.mockImplementation(() => ({
+          eth0: [ ipv4, uniqueLocalIpv6, linkLocalIpv6, secondIpv4, { ...secondIpv4, address: "198.51.100.77" } ], lo: loopback,
+        }));
+        await clock.advanceWithJobs(15000);
+        assert.deepEqual(updates.map(({ changes }) => changes), addresses.length > 0 ? [[{ name: "eth0" }]] : []);
+        assert.deepEqual(others(), addresses);
+      });
+    }
+
+    // A check that runs late by more than the time between two of them says that the host slept, or that the process stood still, for as long (RFC 6762 8).
+    const everyInterface = [[ { madeAgain: true, name: "eth0" }, { madeAgain: true, name: "lo" } ]];
+
+    it("says of every interface that it was made again once a check runs more than 15 seconds late, and not at the next", async () => {
+      const { updates } = await started([ipv4]);
+
+      clock.standStill(30000);
+      await clock.advanceWithJobs(0);
+      assert.deepEqual(updates, []);
+
+      clock.standStill(30001);
+      await clock.advanceWithJobs(0);
+      assert.deepEqual(updates.map(({ changes }) => changes), everyInterface);
+
+      await clock.advanceWithJobs(60000);
+      assert.equal(updates.length, 1);
+    });
+
+    it("says of an interface that has another address after a sleep both that it was made again and which address it has", async () => {
+      const { networkInterfaces, updates } = await started([ipv4]);
+
+      networkInterfaces.mock.mockImplementation(() => ({ eth0: [{ ...ipv4, address: "192.0.2.7" }], lo: loopback }));
+      clock.standStill(3600000);
+      await clock.advanceWithJobs(0);
+      assert.deepEqual(updates.map(({ changes }) => changes), [
+        [ { madeAgain: true, name: "eth0", outdatedIpv4: "192.0.2.1", updatedIpv4: "192.0.2.7" }, { madeAgain: true, name: "lo" } ],
+      ]);
+    });
+
+    it("says nothing when the time of day is set ahead, as on a host without a battery for its clock once it has fetched the time", async () => {
+      const { updates } = await started([ipv4]);
+
+      clock.setTimeOfDayAhead(3600000);
+      await clock.advanceWithJobs(60000);
+      assert.deepEqual(updates, []);
+    });
+
+    it("says it at the next check that reads the interfaces, when the late one could not", async () => {
+      const { networkInterfaces, updates } = await started([ipv4]);
+
+      networkInterfaces.mock.mockImplementation(() => {
+        throw new Error("uv_interface_addresses returned Unknown system error 13");
+      });
+      clock.standStill(3600000);
+      await clock.advanceWithJobs(0);
+      assert.deepEqual(updates, []);
+
+      networkInterfaces.mock.mockImplementation(() => ({ eth0: [ipv4], lo: loopback }));
+      await clock.advanceWithJobs(15000);
+      assert.deepEqual(updates.map(({ changes }) => changes), everyInterface);
+    });
+
+    it("takes no check for late whose own read is slow, as the time to the next one counts from its end", async () => {
+      const { manager, updates } = await started([ipv4]);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const read = (manager as any).getCurrentNetworkInterfaces.bind(manager);
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (manager as any).getCurrentNetworkInterfaces = async () => {
+        await new Promise(resolve => setTimeout(resolve, 40000));
+        return read();
+      };
+      await clock.advanceWithJobs(300000);
+      assert.deepEqual(updates, []);
+    });
   });
 
-  describe("isLoopbackNetaddressV4", () => {
+  describe("acceptsSource", () => {
     let manager: NetworkManager | undefined;
 
     afterEach(() => {
@@ -518,22 +671,109 @@ describe("NetworkManager", () => {
       mock.reset();
     });
 
-    it("answers for a loopback interface present at startup", async () => {
+    const NETWORK = [ "eth0", "wlan0", "docker0" ];
+    const ALL = [ ...NETWORK, "lo" ];
+
+    // The interfaces that accept a packet from each source, on Linux and on macOS, of a host whose eth0 and wlan0 are on one network.
+    for (const [ from, source, onLinux, onMacOS ] of [
+      [ "the network of two interfaces", "192.0.2.9", [ "eth0", "wlan0" ], NETWORK ],
+      [ "the network of one", "198.51.100.9", ["docker0"], NETWORK ],
+      [ "the host itself", "198.51.100.1", ["docker0"], NETWORK ],
+      [ "the loopback", "127.0.0.1", ["lo"], ["lo"] ],
+      [ "no network of the host", "203.0.113.9", NETWORK, NETWORK ],
+      [ "the interface its zone names", "fe80::9%docker0", ["docker0"], ALL ],
+      [ "the loopback by its zone", "fe80::1%lo", ["lo"], ALL ],
+      [ "an interface whose name begins as the loopback's does", "fe80::9%lowpan0", [], ALL ],
+      [ "an IPv6 address without a zone", "2001:db8::9", NETWORK, ALL ],
+    ] satisfies [string, string, string[], string[]][]) {
+      for (const [ platform, accepting ] of [ [ "linux", onLinux ], [ "darwin", onMacOS ], [ "win32", onMacOS ] ] satisfies [NodeJS.Platform, string[]][]) {
+        it(`gives a packet from ${from} to ${accepting.join(", ") || "none that is known"} (${platform})`, async () => {
+          const reported = (address: string, prefix: number, netmask: string, internal = false): NetworkInterfaceInfo[] => [
+            { address, cidr: address + "/" + prefix, family: "IPv4", internal, mac: "00:00:5e:00:53:01", netmask },
+          ];
+
+          mock.method(os, "platform", () => platform);
+          mock.method(os, "networkInterfaces", () => ({
+            docker0: reported("198.51.100.1", 24, "255.255.255.0"), eth0: reported("192.0.2.5", 24, "255.255.255.0"), lo: reported("127.0.0.1", 8, "255.0.0.0", true),
+            wlan0: reported("192.0.2.6", 24, "255.255.255.0"),
+          }));
+
+          // Restricted by name, so no platform command runs, while the loopback joins the startup enumeration as it always does.
+          manager = new NetworkManager({ interface: [ "eth0", "wlan0", "docker0" ] });
+          await manager.waitForInit();
+
+          assert.deepEqual([...manager.getInterfaceMap().keys()].filter(name => manager!.acceptsSource(name, source)), accepting);
+        });
+      }
+    }
+
+    it("takes every platform but Linux to hand a socket the packets of its own interface alone, as macOS does", () => {
+      const platform = mock.method(os, "platform");
+      const platforms: NodeJS.Platform[] = [ "aix", "android", "cygwin", "darwin", "freebsd", "haiku", "linux", "netbsd", "openbsd", "sunos", "win32" ];
+
+      assert.deepEqual(platforms.filter(name => {
+        platform.mock.mockImplementation(() => name);
+        return socketsHearOtherInterfaces();
+      }), ["linux"]);
+    });
+  });
+
+  describe("an interface with more than one IPv4 address, on Linux", () => {
+    let manager: NetworkManager | undefined;
+
+    async function start(...names: InterfaceName[]): Promise<void> {
+      const reported = (address: string, netmask: string, internal = false): NetworkInterfaceInfo => (
+        { address, cidr: address + "/24", family: "IPv4", internal, mac: "00:00:5e:00:53:01", netmask }
+      );
+
+      mock.method(os, "platform", () => "linux");
       mock.method(os, "networkInterfaces", () => ({
-        eth0: [
-          { address: "192.0.2.1", cidr: "192.0.2.1/24", family: "IPv4", internal: false, mac: "00:00:5e:00:53:01", netmask: "255.255.255.0" },
-        ],
-        lo: [
-          { address: "127.0.0.1", cidr: "127.0.0.1/8", family: "IPv4", internal: true, mac: "00:00:00:00:00:00", netmask: "255.0.0.0" },
-        ],
+        docker0: [reported("198.51.100.1", "255.255.255.0")], "eth0:home": [reported("198.18.0.5", "255.255.255.0")],
+        eth0: [ reported("192.0.2.5", "255.255.255.0"), reported("203.0.113.5", "255.255.255.0"), reported("192.0.2.77", "255.255.255.255") ],
+        lo: [reported("127.0.0.1", "255.0.0.0", true)], wlan0: [reported("192.0.2.6", "255.255.255.0")],
       }));
-
-      // Restricted to eth0 by name, so no platform command runs, while the loopback joins the startup enumeration as it always does.
-      manager = new NetworkManager({ interface: "eth0" });
+      manager = new NetworkManager({ interface: names });
       await manager.waitForInit();
+    }
 
-      assert.equal(manager.isLoopbackNetaddressV4("127.0.0.0"), true);
-      assert.equal(manager.isLoopbackNetaddressV4("192.0.2.0"), false);
+    const accepting = (source: string): string[] => [...manager!.getInterfaceMap().keys()].filter(name => manager!.acceptsSource(name, source));
+
+    afterEach(() => {
+      manager?.shutdown();
+      mock.reset();
+    });
+
+    it("has a packet from the network of any of them", async () => {
+      await start("docker0", "eth0", "wlan0");
+      assert.deepEqual(accepting("203.0.113.9"), ["eth0"]);
+      assert.deepEqual(accepting("192.0.2.9"), [ "eth0", "wlan0" ]);
+      assert.deepEqual(accepting("198.51.100.9"), ["docker0"]);
+    });
+
+    // An address that was added under a label is reported by the label, as though it were an interface, and wherever the host lists it.
+    it("has an address with a label of its own after those without one, unless the label itself is asked for", async () => {
+      const addresses = (name: string): string[] => {
+        const { ipv4, otherIpv4 = [] } = manager!.getInterface(name)!;
+
+        return [ ipv4!, ...otherIpv4.map(other => other.ipv4) ];
+      };
+
+      await start("docker0", "eth0", "wlan0");
+      assert.deepEqual([...manager!.getInterfaceMap().keys()], [ "docker0", "eth0", "wlan0", "lo" ]);
+      assert.deepEqual([ addresses("eth0"), accepting("198.18.0.9") ], [ [ "192.0.2.5", "203.0.113.5", "192.0.2.77", "198.18.0.5" ], ["eth0"] ]);
+      manager!.shutdown();
+      mock.reset();
+
+      await start("eth0", "eth0:home");
+      assert.deepEqual([ addresses("eth0"), addresses("eth0:home") ], [ [ "192.0.2.5", "203.0.113.5", "192.0.2.77" ], ["198.18.0.5"] ]);
+      assert.deepEqual(accepting("198.18.0.9"), ["eth0:home"]);
+    });
+
+    it("is among those that hold a source, which come in the order the interfaces are known", async () => {
+      await start("docker0", "eth0", "wlan0");
+      assert.deepEqual([ "203.0.113.9", "192.0.2.9", "10.0.0.9" ].map(source => manager!.interfacesHolding(source)), [ ["eth0"], [ "eth0", "wlan0" ], [] ]);
+      // An IPv6 source names its one interface itself, or none.
+      assert.deepEqual([ "fe80::9%eth0", "2001:db8::9" ].map(source => manager!.interfacesHolding(source)), [ ["eth0"], [] ]);
     });
   });
 

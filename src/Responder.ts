@@ -24,11 +24,11 @@ import type { ResourceRecord } from "./coder/ResourceRecord.ts";
 import type {
   EndpointInfo,
   MDNSServerOptions,
+  NetworkChange,
   PacketHandler,
 } from "./MDNSServer.ts";
-import { MDNSServer, SendResultFormatError } from "./MDNSServer.ts";
-import type { InterfaceName, NetworkUpdate } from "./NetworkManager.ts";
-import { NetworkManagerEvent } from "./NetworkManager.ts";
+import { isFaultToReport, MDNSServer } from "./MDNSServer.ts";
+import type { InterfaceName } from "./NetworkManager.ts";
 import type { AnnouncerOptions } from "./responder/Announcer.ts";
 import { Announcer } from "./responder/Announcer.ts";
 import { Prober } from "./responder/Prober.ts";
@@ -131,7 +131,8 @@ export class Responder implements PacketHandler {
 
   /* The attempts to probe or announce a service that failed in a row. A failed attempt is retried every 2 seconds and logged to debug only, as the first
    * retry usually succeeds. At the fifth failure in a row one warning goes to the console, so a service that can never be advertised, such as one whose
-   * probe fits no packet, is not retried in silence for good. An announcement that gets through starts the count again.
+   * probe fits no packet or whose interface is not there, is not retried in silence for good. An announcement that gets through starts the count again, and
+   * the console hears of it when it heard the warning.
    */
   private static readonly RETRY_WARNING_ATTEMPTS = 5;
   private static readonly failedAttempts: WeakMap<CiaoService, number> = new WeakMap();
@@ -139,8 +140,8 @@ export class Responder implements PacketHandler {
   // How long an update waits for further ones, in milliseconds, so a burst of them is announced once.
   private static readonly UPDATE_GATHER_TIME = 50;
   /**
-   * The services whose changed TXT set waits to be announced, each with the timer that ends the wait. The entry outlives its timer while another announcement
-   * holds the service, and goes when the update is announced or when the service stops answering (see {@link clearService}).
+   * The services with an update that waits to be announced, for a changed TXT set or an address that went, each with the timer that ends the wait. The entry outlives
+   * its timer while another announcement holds the service, and goes when the update is announced or when the service stops answering (see {@link clearService}).
    */
   private readonly pendingUpdates: Map<CiaoService, Timeout> = new Map();
   /**
@@ -192,8 +193,6 @@ export class Responder implements PacketHandler {
     this.promiseChain = this.start().catch(error => {
       console.warn(`CIAO: Binding the mDNS sockets failed, so no service is advertised: ${errorMessage(error)}`);
     });
-
-    this.server.getNetworkManager().on(NetworkManagerEvent.NETWORK_UPDATE, this.handleNetworkUpdate.bind(this));
 
     this.ignoreUnicastResponseFlag = options?.ignoreUnicastResponseFlag;
     if (options?.periodicBroadcasts) {
@@ -289,9 +288,9 @@ export class Responder implements PacketHandler {
    * The shutdown method must be called ONCE for every call of {@link getResponder} that returned this instance. A call on a Responder that is already
    * shut down changes nothing and returns the Promise of the call that shut it down.
    *
-   * @returns The Promise settles once every goodbye has settled and the server has shut down. It resolves when every goodbye was sent, and otherwise
-   * rejects with the first goodbye that failed, taking the services in the order they were announced. It resolves immediately if any other users
-   * have a reference to this Responder instance.
+   * @returns The Promise settles once every goodbye has settled and the server has shut down. It resolves when every goodbye was sent or found no network to
+   * go out on. A goodbye fails when no packet of it left off the loopback and at least one send met a fault or timed out, and the Promise then rejects with the
+   * first that did, taking the services in the order they were announced. It resolves immediately if any other users have a reference to this Responder instance.
    */
   public shutdown(): Promise<void> {
     // A Responder that is shut down has left INSTANCES, and its options may name a newer Responder there by now, which a second run of the code below would
@@ -400,6 +399,21 @@ export class Responder implements PacketHandler {
     }
   }
 
+  /* Ends the count of the failures in a row once the service is announced, and tells the console so when it was told of them. An announcement that was cancelled has
+   * given way to another, which goes on with the count, or to a withdrawal, which has ended it.
+   */
+  private static endFailedAttempts(service: CiaoService): void {
+    if (!service.isAnnounced()) {
+      return;
+    }
+
+    if ((Responder.failedAttempts.get(service) ?? 0) >= Responder.RETRY_WARNING_ATTEMPTS) {
+      console.log(`CIAO: [${service.getFQDN()}] The service is advertised now.`);
+    }
+
+    Responder.failedAttempts.delete(service);
+  }
+
   /**
    * Advertises a service after a delay, for the retry of a failed attempt and for the republish that follows a conflict. It stops once the service has left
    * UNANNOUNCED, because a later advertisement covers it by then, and re-entering advertiseService would cancel that advertisement's announcer, so the
@@ -449,11 +463,8 @@ export class Responder implements PacketHandler {
 
     debug("[%s] Going to advertise service...", service.getFQDN()); // TODO include restricted addresses and stuff
 
-    // multicast loopback is not enabled for our sockets, though we do some stuff, so Prober will handle potential
-    // name conflicts with our own services:
-    //  - One Responder will always run ONE prober: no need to handle simultaneous probe tiebreaking
-    //  - Prober will call the Responder to generate responses to its queries to
-    //      resolve name conflicts the same way as with other services on the network
+    // The server hands us none of our own packets, so no answer from the network tells of a name that one of our own services holds. The Prober reads the
+    // announced services after each of its queries instead. One Prober runs at a time, so two probes of ours never need a tiebreak.
 
     /* The probe step reports this advertisement's outcome to the continuation below, while the tail stored as promiseChain only orders the steps and is
      * fulfilled whatever the step did, so a cancelled, destroyed or failed advertisement never skips or fails the ones queued after it. The step resolves
@@ -497,9 +508,13 @@ export class Responder implements PacketHandler {
         return;
       }
 
+      // The caller is called back as the announcement begins, so an error that ends its retry has nobody else to go to, and an unhandled rejection would crash the host
+      // process (homebridge/ciao#69).
+      const giveUp = (error: unknown): void => console.error(`[${service.getFQDN()}] giving up advertising after retry: ${errorMessage(error)}`);
+
       // we are not returning the promise returned by announced here, only PROBING is synchronized
       this.announce(service).then(() => {
-        Responder.failedAttempts.delete(service);
+        Responder.endFailedAttempts(service);
       }).catch(reason => {
         // handle announce errors
         // debug, not console: this retries itself in 2 seconds and usually succeeds, so it is
@@ -508,16 +523,12 @@ export class Responder implements PacketHandler {
         // here as well put a line on the console every 2 seconds forever (homebridge/ciao#72).
         debug(`[${service.getFQDN()}] failed announcing with reason: ${reason}. Trying again in 2 seconds!`);
         Responder.noteFailedAttempt(service, "announcing", reason);
-        return this.advertiseAfter(service, 2000, () => {
-          // The caller was called back when announcing began, so the retry has nobody left to settle.
+        return this.advertiseAfter(service, 2000, error => {
+          if (error) {
+            giveUp(error);
+          }
         });
-      }).catch(error => {
-        // Terminal handler: the recursive advertiseService retry above is fire-and-forget, so any
-        // rejection from the retry chain (probe failure, socket error, repeated cancellation) has
-        // no caller to .catch it and would otherwise surface as an unhandled rejection and crash
-        // the host process. See homebridge/ciao#69.
-        console.error(`[${service.getFQDN()}] giving up advertising after retry: ${error?.message ?? error}`);
-      });
+      }).catch(giveUp);
 
       callback(); // service is considered announced. After the call to the announce() method the service state is set to ANNOUNCING
     }, reason => {
@@ -527,19 +538,27 @@ export class Responder implements PacketHandler {
        * for the reason the announce retry above gives.
        */
       if (reason === Prober.CANCEL_REASON) {
-        // The advertisement was withdrawn, so the failures it met are over: a later advertise() counts its own from zero.
-        Responder.failedAttempts.delete(service);
         callback();
         return;
       }
 
       debug(`[${service.getFQDN()}] failed probing with reason: ${reason}. Trying again in 2 seconds!`);
       Responder.noteFailedAttempt(service, "probing", reason);
-      return this.advertiseAfter(service, 2000, callback);
+
+      // The retry is started and not returned. A service can wait for its interface for days, and an attempt that settled with its retry would be held in memory for
+      // as long, with every one before it.
+      this.advertiseAfter(service, 2000, callback).catch(error => callback(toError(error)));
     });
   }
 
   private async republishService(service: CiaoService, callback: PublishCallback, delayAnnounce = false): Promise<void> {
+    if (service.serviceState === ServiceState.PROBING) {
+      // The probe starts over in its place in the queue, and whoever waits on it goes on waiting.
+      this.proberOf(service)!.startOver();
+      callback();
+      return;
+    }
+
     if (service.serviceState !== ServiceState.ANNOUNCED && service.serviceState !== ServiceState.ANNOUNCING) {
       throw new Error("Can't unpublish a service which isn't announced yet. Received " + service.serviceState + " for service " + service.getFQDN());
     }
@@ -554,8 +573,8 @@ export class Responder implements PacketHandler {
         : service.currentAnnouncer!.cancel();
 
       // A cancelled announcement leaves the service UNANNOUNCED, ready to be advertised again, and so does one that failed in the turn it was cancelled, whose
-      // cancel rejects with that failure. An announcement of a service that stays announced (see announceAgain) leaves it ANNOUNCED when cancelled, and an
-      // update that waited on it may have begun its own by now, so the republish starts over from there, where advertiseService would refuse the service.
+      // cancel rejects with that failure. An announcement of a service that stays announced (see announceAgain) leaves it ANNOUNCED when cancelled, so the
+      // republish starts over from there, where advertiseService would refuse the service.
       const startOver = (): Promise<void> => service.isAnnounced()
         ? this.republishService(service, callback, delayAnnounce)
         : this.advertiseService(service, callback);
@@ -586,6 +605,9 @@ export class Responder implements PacketHandler {
     const announcer = service.currentAnnouncer;
     let goodbye: Promise<void> | undefined = undefined;
 
+    // The failures the advertisement met are over with it: a later advertise() counts its own from zero.
+    Responder.failedAttempts.delete(service);
+
     if (announcer?.isSendingGoodbye()) {
       // A cancelled goodbye reads as settled here as it does for the caller that started it (see goodbye).
       goodbye = announcer.awaitAnnouncement().catch(reason => {
@@ -596,10 +618,10 @@ export class Responder implements PacketHandler {
     } else {
       debug("[%s] Removing service from the network", service.getFQDN());
 
-      // The prober is asked whether it holds the service, as the state alone cannot tell: a rename that fits no name leaves the service UNANNOUNCED while its
-      // prober is still the current one.
-      if (this.currentProber?.getService() === service) {
-        this.currentProber.cancel();
+      const prober = this.proberOf(service);
+
+      if (prober) {
+        prober.cancel();
         this.currentProber = undefined;
       }
 
@@ -701,6 +723,12 @@ export class Responder implements PacketHandler {
     }
   }
 
+  // The prober that holds a service, if one does. The state of the service alone cannot tell: a rename that fits no name leaves it UNANNOUNCED while its prober is still
+  // the current one.
+  private proberOf(service: CiaoService): Prober | undefined {
+    return this.currentProber?.getService() === service ? this.currentProber : undefined;
+  }
+
   private probe(service: CiaoService): Promise<void> {
     if (service.serviceState !== ServiceState.UNANNOUNCED) {
       throw new Error("Can't probe for a service which is announced already. Received " + service.serviceState + " for service " + service.getFQDN());
@@ -741,8 +769,10 @@ export class Responder implements PacketHandler {
 
     service.serviceState = ServiceState.ANNOUNCING;
 
+    // A probe can take less than a second, and the service can have been announced right up to it, so its records may have gone out less than a second ago.
     const announcer = new Announcer(this.server, service, {
       repetitions: Announcer.STEP_REPETITIONS,
+      waitOutSecond: true,
     });
     service.currentAnnouncer = announcer;
 
@@ -830,10 +860,10 @@ export class Responder implements PacketHandler {
     });
   }
 
-  /* A service's TXT set changed, and other hosts are to hear of it (RFC 6762 8.4). An update first waits for the ones that follow it closely, so a burst of them is
-   * announced once.
+  /* A service's TXT set changed, or an address it published went, and other hosts are to hear of it (RFC 6762 8.4). An update first waits for the ones that follow
+   * it closely, so a burst of them is announced once.
    *
-   * An update that is waiting takes this one with it, as it announces the set the service holds when its wait is over. One that arrives while the service says
+   * An update that is waiting takes this one with it, as it announces the records the service holds when its wait is over. One that arrives while the service says
    * goodbye goes out with the service's next announcement.
    */
   private handleServiceRecordUpdate(service: CiaoService): void {
@@ -846,19 +876,23 @@ export class Responder implements PacketHandler {
     this.pendingUpdates.set(service, setTimeout(() => this.announceUpdate(service), milliseconds).unref());
   }
 
-  /* Announces the changed TXT set of a service once its wait is over. The step carries the TXT record, with the service's NSEC beside it, as many times as a
-   * first announcement sends every record. A step still under way for an older set is taken over. Any other announcement goes first: the update resumes once
-   * that has settled, and has nothing left to do when that announcement carried the set. An update past the rate of its service waits for its turn, and a step
-   * under way goes on meanwhile, its packets carrying the set as it is by then.
+  /* Announces what changed in the records of a service once its wait is over, as many times as a first announcement does. For a changed TXT set the step carries the
+   * TXT record, with the service's NSEC beside it. For an address that went it carries every record, as each name and type it announces replaces what other hosts
+   * hold of it (RFC 6762 10.2), so an address that is no longer among them leaves their caches while another address of its type is announced. A step still under way
+   * for an older TXT set is taken over. Any other announcement goes first: the update resumes a second after that has settled, as a record is multicast on an interface
+   * no more than once a second (RFC 6762 6), and has nothing left to do when that announcement carried the change. The step for an address repeats every record, so its
+   * first packet leaves no sooner than a second after the last one that announced the service, which can be one of the step it takes over. An update past the rate of
+   * its service waits for its turn, and a step under way goes on meanwhile, its packets carrying the records as they are by then.
    */
   private announceUpdate(service: CiaoService): void {
     const announcer = service.currentAnnouncer;
+    const owed = service.addressesUnannounced || service.txtUnannounced;
 
-    if (service.txtUnannounced && announcer && !announcer.isAnnouncingUpdate()) {
+    if (owed && announcer && !announcer.isAnnouncingUpdate()) {
       // The entry is gone by then if the service has stopped answering, whatever stopped it.
       const resume = (): void => {
         if (this.pendingUpdates.has(service)) {
-          this.announceUpdate(service);
+          this.announceUpdateAfter(service, Announcer.RECORD_INTERVAL);
         }
       };
 
@@ -868,7 +902,7 @@ export class Responder implements PacketHandler {
 
     this.pendingUpdates.delete(service);
 
-    if (!service.txtUnannounced) {
+    if (!owed) {
       return;
     }
 
@@ -882,26 +916,33 @@ export class Responder implements PacketHandler {
     const wait = rate.spend();
 
     if (wait > 0) {
-      debug("[%s] The txt record changes more than ten times a minute. Announcing it in %d ms.", service.getFQDN(), wait);
+      debug("[%s] The records change more than ten times a minute. Announcing them in %d ms.", service.getFQDN(), wait);
       this.announceUpdateAfter(service, wait);
       return;
     }
 
-    debug("[%s] Announcing the changed txt record...", service.getFQDN());
+    const { addressesUnannounced } = service;
+
+    debug("[%s] Announcing %s...", service.getFQDN(), addressesUnannounced ? "every record, without the address that went" : "the changed txt record");
 
     Responder.takeAnnouncementOver(service);
     this.announceAgain(service, {
-      changedRecords: () => ({ answers: [service.txtRecord()], additionals: [service.serviceNSECRecord()] }),
+      changedRecords: addressesUnannounced ? undefined : () => ({ answers: [service.txtRecord()], additionals: [service.serviceNSECRecord()] }),
       repetitions: Announcer.STEP_REPETITIONS,
+      waitOutSecond: addressesUnannounced,
     }).catch(reason => {
-      // Nothing retries the update, so the set stays owed, and the next announcement of the service or the next update carries it.
+      // Nothing retries the update, so what it carried stays owed, and the next announcement of the service or the next update carries it.
+      service.addressesUnannounced ||= addressesUnannounced;
       service.txtUnannounced = true;
 
-      // The announcer hands on the outcome of every send as the cause when all of them failed, and the bare error when the packet could not be built.
-      console.log(reason.cause
-        ? SendResultFormatError(reason.cause, `Failed to send records update for '${service.getFQDN()}'`)
-        : `[${service.getFQDN()}] failed to broadcast records update: ${errorMessage(reason)}`);
+      Responder.reportFailure(reason, message => console.log(`[${service.getFQDN()}] failed to broadcast records update: ${message}`));
     });
+  }
+
+  // Tells of an announcement that failed, in debug alone when the network was away, which is no fault to report. The announcer hands on the outcome of every send as the
+  // cause, and an error without one when the packet could not be built.
+  private static reportFailure(reason: Error, tell: (message: string) => void): void {
+    (Array.isArray(reason.cause) && !reason.cause.some(isFaultToReport) ? debug : tell)(errorMessage(reason));
   }
 
   private goodbye(service: CiaoService): Promise<void> {
@@ -957,7 +998,13 @@ export class Responder implements PacketHandler {
     });
   }
 
-  private handleNetworkUpdate(change: NetworkUpdate): void {
+  /**
+   * @private method called by the MDNSServer once its sockets have followed a change of the network
+   */
+  handleNetworkChange(change: NetworkChange): void {
+    // A service that waits for its turn to be probed builds its records then, and one that says goodbye has nothing to follow.
+    this.currentProber?.getService().handleNetworkInterfaceUpdate(change);
+
     for (const service of this.announcedServices.values()) {
       service.handleNetworkInterfaceUpdate(change);
     }
@@ -1184,7 +1231,9 @@ export class Responder implements PacketHandler {
       } else if (conflict === ConflictType.CONFLICTING_TTL && !service.currentAnnouncer) {
         // we send exactly one packet to correct any ttl values in neighbouring caches
         this.announceAgain(service, { repetitions: 1 }).catch(reason => {
-          console.warn("When trying to resolve a ttl conflict on the network, we were unable to send our response packet: " + reason.message);
+          Responder.reportFailure(reason, message => {
+            console.warn("When trying to resolve a ttl conflict on the network, we were unable to send our response packet: " + message);
+          });
         });
       }
     }
@@ -1277,7 +1326,7 @@ export class Responder implements PacketHandler {
 
         /* A TXT record with other data is no conflict by itself, though RFC 6762 9 would have it be one. The SRV record decides who holds the name, as in Apple's
          * mDNSResponder, since another host that uses the name answers for it with an SRV record of its own. The set of an announced service changes with every
-         * update, and our own packet with the set before the change can come back to us, off another interface on the same network.
+         * update, and a packet of ours with the set before the change reads as another host's when it comes back once the server has forgotten it.
          */
         if (txtRecord.ttl < TXTRecord.DEFAULT_TTL/2 && txtRecord.dataEquals(service.txtRecord())) {
           return ConflictType.CONFLICTING_TTL;

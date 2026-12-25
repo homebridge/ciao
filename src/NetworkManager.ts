@@ -3,11 +3,12 @@ import assert from "assert";
 import childProcess from "child_process";
 import createDebug from "debug";
 import { EventEmitter } from "events";
+import fs from "fs";
 import net from "net";
 import type { NetworkInterfaceInfo } from "os";
 import os from "os";
 import { isDeepStrictEqual } from "util";
-import { canonicalizeIPv6, getNetAddress } from "./util/domain-formatter.ts";
+import { canonicalizeIPv6, getNetAddress, ipv4ToNumber } from "./util/domain-formatter.ts";
 import { errorMessage, errorStack } from "./util/errors.ts";
 
 type Timeout = NodeJS.Timeout;
@@ -28,15 +29,27 @@ export const IPFamily = {
 
 export type IPFamily = typeof IPFamily[keyof typeof IPFamily];
 
+/** An IPv4 address of an interface, with the network it is on. */
+export interface IPv4Assignment {
+  ipv4: IPv4Address;
+  ip4Netmask: IPv4Address;
+  ipv4Netaddress: IPv4Address;
+}
+
 export interface NetworkInterface {
   name: InterfaceName;
   loopback: boolean;
   mac: MacAddress;
+  // The number the host knows the interface by, which an interface made again under the same name does not keep. Not every host tells it for every interface.
+  index?: number;
 
   // one of ipv4 or ipv6 will be present, most of the time even both
   ipv4?: IPv4Address;
   ip4Netmask?: IPv4Address;
   ipv4Netaddress?: IPv4Address;
+  // The IPv4 addresses beyond the first, when there are any. No record carries them. They are read on Linux alone, where the server hears what is sent directly to
+  // each and their networks place a source (see acceptsSource).
+  otherIpv4?: IPv4Assignment[];
   ipv6?: IPv6Address; // link-local ipv6 fe80::/10
   ipv6Netmask?: IPv6Address;
 
@@ -47,6 +60,23 @@ export interface NetworkInterface {
   uniqueLocalIpv6Netmask?: IPv6Address;
 }
 
+/** An IPv4 network an interface is on, in the numbers a packet's source is compared by. */
+interface IPv4Network {
+  interfaceName: InterfaceName;
+  loopback: boolean;
+  netaddress: number;
+  netmask: number;
+}
+
+function isOnNetwork(address: number, { netaddress, netmask }: IPv4Network): boolean {
+  return (address & netmask) === netaddress;
+}
+
+/** The interface a link-local IPv6 source names as its zone (RFC 4007 section 11), which on Linux is by the interface's name. Any other address has none. */
+function zoneOf(source: IPv6Address): InterfaceName | undefined {
+  return source.split("%")[1];
+}
+
 export interface NetworkUpdate {
   added?: NetworkInterface[];
   removed?: NetworkInterface[];
@@ -55,6 +85,12 @@ export interface NetworkUpdate {
 
 export interface InterfaceChange {
   name: InterfaceName;
+
+  /**
+   * Set when the interface may not be the one that was there before, whatever its addresses say: the host made it again under its name, or the host slept and its
+   * link may have changed meanwhile. What was joined on it before is not to be relied on.
+   */
+  madeAgain?: true;
 
   outdatedIpv4?: IPv4Address;
   updatedIpv4?: IPv4Address;
@@ -90,6 +126,23 @@ export declare interface NetworkManager {
 }
 
 /**
+ * Whether a socket hears packets that are not its interface's, which is so on Linux: a multicast packet goes to every socket on the port, whichever interface
+ * each joined the group on, and a direct one to the socket bound last. On macOS a socket hears the multicast packets of the interface it joined on and no other.
+ * Which sockets the other platforms hand a packet to is not known here, so they are taken to do as macOS does.
+ */
+export function socketsHearOtherInterfaces(): boolean {
+  return os.platform() === "linux";
+}
+
+/**
+ * The zone that names an interface beside a link-local IPv6 address, as Node's calls on a socket take it: the interface's number on Windows, and its name on every
+ * other platform. Windows takes a name for no interface at all, and the default one is then used.
+ */
+export function zoneNaming({ index, name }: NetworkInterface): string {
+  return os.platform() === "win32" && index !== undefined ? String(index) : name;
+}
+
+/**
  * The NetworkManager maintains a representation of the network interfaces define on the host system.
  * It periodically checks for updated network information.
  *
@@ -112,9 +165,13 @@ export class NetworkManager extends EventEmitter {
   private readonly excludeIpv6Only: boolean;
 
   private currentInterfaces: Map<InterfaceName, NetworkInterface> = new Map();
+  // Worked out from currentInterfaces whenever they change, and never for a packet, as acceptsSource reads them for every one the host hears.
+  private ipv4Networks: IPv4Network[] = [];
   private initPromise?: Promise<void>;
 
   private currentTimer?: Timeout;
+  // Raised when a check ran so late that this host or the process must have stood still, and lowered by the update that reports it. A check that fails leaves it up.
+  private stoodStill = false;
   /**
    * Set by {@link shutdown}. A read of the interfaces can still be under way then, and finds here that nothing is to follow it: no update and no further check.
    */
@@ -181,6 +238,7 @@ export class NetworkManager extends EventEmitter {
 
       debug("Initial networks [%s] ignoring [%s]", Array.from(interfaces.keys()).join(", "), ignored.join(", "));
       this.currentInterfaces = interfaces;
+      this.readIPv4Networks();
     } catch (error) {
       console.warn("CIAO: Reading the network interfaces failed, so nothing is advertised until they can be read. "
         + `They are read again every ${NetworkManager.POLLING_TIME / 1000} seconds. Reason: ${errorMessage(error)}`);
@@ -225,29 +283,100 @@ export class NetworkManager extends EventEmitter {
   }
 
   /**
-   * Whether the IPv4 network address belongs to a loopback interface, read from the loopback flag of the current interfaces, so no second map can drift
-   * from them.
+   * Whether a packet that a socket of the interface heard belongs to that interface. Node tells neither the interface a packet arrived on nor the address it was
+   * sent to, so on Linux, where a socket hears the packets of every interface (see {@link socketsHearOtherInterfaces}), the source decides.
+   *
+   * An IPv4 packet belongs to each interface with an address on a network that holds its source. A link-local IPv6 source names its interface as its zone. Nothing
+   * places any other source: an IPv4 one that no network we know holds, or an IPv6 one without a zone. The socket that heard such a packet decides, as a link can
+   * carry a network its interface is not on (RFC 6762 11), and only the loopback's never keeps one, because nothing but this host is on that link.
+   *
+   * Elsewhere the socket is taken to be right, as it is on macOS, and a device numbered in the network of another of our interfaces is still a neighbor on the link
+   * it was heard on. There nothing places an IPv6 source, and only the loopback's network places an IPv4 one, which keeps the loopback and the links off this host
+   * apart.
+   *
+   * @param name - The name of the interface.
+   * @param source - The address the packet came from, as Node reports it.
    */
-  public isLoopbackNetaddressV4(netaddress: IPv4Address): boolean {
-    for (const networkInterface of this.currentInterfaces.values()) {
-      if (networkInterface.loopback && networkInterface.ipv4Netaddress === netaddress) {
+  public acceptsSource(name: InterfaceName, source: IPAddress): boolean {
+    const hearsOthers = socketsHearOtherInterfaces();
+    let placed = false;
+
+    if (source.includes(":")) {
+      if (!hearsOthers) {
         return true;
+      }
+
+      const zone = zoneOf(source);
+
+      if (zone === name) {
+        return true;
+      }
+
+      placed = zone !== undefined;
+    } else {
+      const address = ipv4ToNumber(source);
+
+      for (const network of this.ipv4Networks) {
+        if (isOnNetwork(address, network)) {
+          if (network.interfaceName === name) {
+            return true;
+          }
+
+          placed ||= hearsOthers || network.loopback;
+        }
       }
     }
 
-    return false;
+    return !placed && !this.currentInterfaces.get(name)?.loopback;
+  }
+
+  /** The interfaces a source is on: those with an address on a network that holds an IPv4 one, in the order the interfaces are known, or the one an IPv6 one names. */
+  public interfacesHolding(source: IPAddress): InterfaceName[] {
+    if (source.includes(":")) {
+      const zone = zoneOf(source);
+
+      return zone === undefined ? [] : [zone];
+    }
+
+    const address = ipv4ToNumber(source);
+
+    return this.ipv4Networks.filter(network => isOnNetwork(address, network)).map(({ interfaceName }) => interfaceName);
+  }
+
+  private readIPv4Networks(): void {
+    this.ipv4Networks = [];
+
+    for (const networkInterface of this.currentInterfaces.values()) {
+      const { loopback, name, otherIpv4 = [] } = networkInterface;
+
+      for (const { ip4Netmask, ipv4Netaddress } of [ networkInterface, ...otherIpv4 ]) {
+        if (ip4Netmask && ipv4Netaddress) {
+          this.ipv4Networks.push({ interfaceName: name, loopback, netaddress: ipv4ToNumber(ipv4Netaddress), netmask: ipv4ToNumber(ip4Netmask) });
+        }
+      }
+    }
   }
 
   private scheduleNextJob(): void {
-    this.currentTimer = setTimeout(this.checkForNewInterfaces.bind(this), NetworkManager.POLLING_TIME);
+    // The host counts its uptime in seconds.
+    const due = os.uptime() + NetworkManager.POLLING_TIME / 1000;
+
+    this.currentTimer = setTimeout(() => void this.checkForNewInterfaces(due), NetworkManager.POLLING_TIME);
     this.currentTimer.unref(); // this timer won't prevent shutdown
   }
 
   /* One check of the polling job. It runs from a timer, so nothing awaits it: a rejection would go unhandled, which ends the host process, and would leave
    * without scheduling the next check, so the interfaces were never read again. A check that fails is therefore logged and the next one scheduled as after
    * any other.
+   *
+   * A check that runs more than a whole interval after it was due says that this host slept, or that the process was held up as long. Either may have cost it its
+   * place on the network, and RFC 6762 8 has a host that wakes probe and announce again, so the next update reports every interface as made again. The host's
+   * uptime decides. It counts the time asleep, which on Linux the clock that timers run by does not, and it does not follow the time of day, which a host without a
+   * battery for its clock sets ahead by hours once it has fetched the time. That says nothing of the network, and is no reason to announce again (RFC 6762 8.3).
    */
-  private async checkForNewInterfaces(): Promise<void> {
+  private async checkForNewInterfaces(due: number): Promise<void> {
+    this.stoodStill ||= os.uptime() - due > NetworkManager.POLLING_TIME / 1000;
+
     try {
       await this.detectInterfaceChanges();
     } catch (error) {
@@ -270,15 +399,30 @@ export class NetworkManager extends EventEmitter {
     let removed: NetworkInterface[] | undefined = undefined;
     let changes: InterfaceChange[] | undefined = undefined;
 
+    const { stoodStill } = this;
+    this.stoodStill = false;
+
     for (const [name, networkInterface] of latestInterfaces) {
       const currentInterface = this.currentInterfaces.get(name);
 
       if (currentInterface) { // the interface could potentially have changed
-        if (!isDeepStrictEqual(currentInterface, networkInterface)) {
+        // A read can find no index for a while, as when the interface has no link-local address. The one known stays, so one made again meanwhile still shows by it.
+        if (currentInterface.index !== undefined) {
+          networkInterface.index ??= currentInterface.index;
+        }
+
+        const madeAgain = stoodStill || currentInterface.mac !== networkInterface.mac
+          || (currentInterface.index !== undefined && currentInterface.index !== networkInterface.index);
+
+        if (madeAgain || !isDeepStrictEqual(currentInterface, networkInterface)) {
           // indeed the interface changed
           const change: InterfaceChange = {
             name: name,
           };
+
+          if (madeAgain) {
+            change.madeAgain = true;
+          }
 
           if (currentInterface.ipv4 !== networkInterface.ipv4) { // check for changed ipv4
             if (currentInterface.ipv4) {
@@ -342,10 +486,12 @@ export class NetworkManager extends EventEmitter {
     }
 
     if (added || removed || changes) { // emit an event only if anything changed
+      this.readIPv4Networks();
+
       const addedString = added? added.map(iface => iface.name).join(","): "";
       const removedString = removed? removed.map(iface => iface.name).join(","): "";
       const changesString = changes? changes.map(iface => {
-        let string = `{ name: ${iface.name} `;
+        let string = `{ name: ${iface.name} ${iface.madeAgain ? "(made again) " : ""}`;
         if (iface.outdatedIpv4 || iface.updatedIpv4) {
           string += `, ${iface.outdatedIpv4} -> ${iface.updatedIpv4} `;
         }
@@ -395,11 +541,13 @@ export class NetworkManager extends EventEmitter {
     const networkInterfaces = os.networkInterfaces();
 
     for (const name of names) {
-      const infos = networkInterfaces[name];
-      if (!infos) {
+      const infos = NetworkManager.addressesOf(name, names, networkInterfaces);
+      if (infos.length === 0) {
         continue;
       }
 
+      const index = NetworkManager.indexOf(name, infos);
+      const otherIpv4: IPv4Assignment[] = [];
       let ipv4Info: NetworkInterfaceInfo | undefined = undefined;
       let ipv6Info: NetworkInterfaceInfo | undefined = undefined;
       let routableIpv6Info: NetworkInterfaceInfo | undefined = undefined;
@@ -411,8 +559,12 @@ export class NetworkManager extends EventEmitter {
           internal = true;
         }
 
-        if (info.family === "IPv4" && !ipv4Info) {
-          ipv4Info = info;
+        if (info.family === "IPv4") {
+          if (!ipv4Info) {
+            ipv4Info = info;
+          } else if (socketsHearOtherInterfaces()) {
+            otherIpv4.push({ ipv4: info.address, ip4Netmask: info.netmask, ipv4Netaddress: getNetAddress(info.address, info.netmask) });
+          }
         } else if (info.family === "IPv6") {
           if (this.excludeIpv6) {
             continue;
@@ -433,10 +585,6 @@ export class NetworkManager extends EventEmitter {
               routableIpv6Info = canonicalInfo;
             }
           }
-        }
-
-        if (ipv4Info && ipv6Info && routableIpv6Info && uniqueLocalIpv6Info) {
-          break;
         }
       }
 
@@ -459,10 +607,18 @@ export class NetworkManager extends EventEmitter {
         mac: (ipv4Info?.mac || ipv6Info?.mac)!,
       };
 
+      if (index !== undefined) {
+        networkInterface.index = index;
+      }
+
       if (ipv4Info) {
         networkInterface.ipv4 = ipv4Info.address;
         networkInterface.ip4Netmask = ipv4Info.netmask;
         networkInterface.ipv4Netaddress = getNetAddress(ipv4Info.address, ipv4Info.netmask);
+      }
+
+      if (otherIpv4.length > 0) {
+        networkInterface.otherIpv4 = otherIpv4;
       }
 
       if (ipv6Info) {
@@ -484,6 +640,37 @@ export class NetworkManager extends EventEmitter {
     }
 
     return interfaces;
+  }
+
+  /* The addresses reported for an interface. On Linux an address can carry a label of its own, the interface's name with a colon and a word after it, and Node lists
+   * it by the label. It is an address of the interface like any other, and comes after those listed by the interface's name. A label that is itself among the
+   * names, because a consumer gave it or no command could list the interfaces, stays an interface of its own, so its address is not read twice.
+   */
+  private static addressesOf(name: InterfaceName, names: InterfaceName[], networkInterfaces: NodeJS.Dict<NetworkInterfaceInfo[]>): NetworkInterfaceInfo[] {
+    const labels = os.platform() === "linux" ? Object.keys(networkInterfaces).filter(label => label.startsWith(name + ":") && !names.includes(label)) : [];
+
+    return [ name, ...labels ].flatMap(listed => networkInterfaces[listed] ?? []);
+  }
+
+  /* The number the host knows an interface by. Linux gives it for every interface, in a file. Elsewhere, and where that file cannot be read, it is the scope id of a
+   * link-local IPv6 address, the one kind of address that has any. It says which interface this is and not what is published, so it is read where IPv6 is excluded too.
+   */
+  private static indexOf(name: InterfaceName, infos: NetworkInterfaceInfo[]): number | undefined {
+    if (os.platform() === "linux") {
+      try {
+        return Number(fs.readFileSync("/sys/class/net/" + name + "/ifindex", "utf8"));
+      } catch (error) {
+        // The interface can have gone since its addresses were read, and a container can be without the file.
+      }
+    }
+
+    for (const info of infos) {
+      if (info.family === "IPv6" && info.scopeid) {
+        return info.scopeid;
+      }
+    }
+
+    return undefined;
   }
 
   /**

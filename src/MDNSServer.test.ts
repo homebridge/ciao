@@ -3,21 +3,24 @@ import type { Mock } from "node:test";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import os from "os";
 import dgram from "dgram";
-import type { SendRejectedResult, TimedSendResult } from "./MDNSServer.ts";
-import { MDNSServer, SendResultFailedRatio, withSendTimeout } from "./MDNSServer.ts";
-import type { NetworkUpdate } from "./NetworkManager.ts";
-import { EventEmitter } from "events";
+import type { MDNSServerOptions, NetworkChange, SendRejectedResult, TimedSendResult } from "./MDNSServer.ts";
+import { broadcastFailure, isFaultToReport, MDNSServer, withSendTimeout } from "./MDNSServer.ts";
+import type { CiaoService } from "./CiaoService.ts";
+import type { NetworkInterface } from "./NetworkManager.ts";
+import { NetworkManager } from "./NetworkManager.ts";
 import { Question } from "./coder/Question.ts";
 import { DNSPacket, QType } from "./coder/DNSPacket.ts";
 import { AAAARecord } from "./coder/records/AAAARecord.ts";
-import { FakeClock } from "./fake-clock.helpers.ts";
+import { FakeClock, settle } from "./fake-clock.helpers.ts";
+import { EVERY_ADDRESS, FakeKernel, FakeSocket } from "./fake-sockets.helpers.ts";
+import { InterfaceNotFoundError } from "./util/errors.ts";
 
 let clock: FakeClock;
 
 // Build an MDNSServer with only the state needed for sent-packet bookkeeping.
 // The real constructor spins up a NetworkManager (enumerates OS interfaces) and
-// arranges sockets — neither is needed for exercising loopback-suppression logic
-// in isolation.
+// arranges sockets - neither is needed for exercising how the server knows its own
+// packets in isolation.
 function makeBareServer(): MDNSServer {
   const server = Object.create(MDNSServer.prototype) as MDNSServer;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -31,376 +34,800 @@ function makeBareServer(): MDNSServer {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (server as any).sockets = new Map();
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (server as any).openSockets = new Map();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (server as any).failedSockets = new Map();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (server as any).networkManager = { shutdown: () => { /* no-op */ } };
   return server;
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
-const maintain = (s: MDNSServer, iface: string, buf: Buffer) =>
-  (s as any).maintainSentPacketsInterface(iface, buf);
-const check = (s: MDNSServer, iface: string, buf: Buffer): boolean =>
-  (s as any).checkIfPacketWasPreviouslySentFromUs(iface, buf);
+const remember = (s: MDNSServer, buf: Buffer): void => (s as any).rememberSentPacket(buf);
+const isOwn = (s: MDNSServer, buf: Buffer): boolean => (s as any).isOwnPacket(buf);
 const hashPacket = (buf: Buffer): string => (MDNSServer as any).hashPacket(buf);
-const sentPacketsMap = (s: MDNSServer): Map<string, Map<string, number[]>> =>
-  (s as any).sentPackets;
+const sentPacketsMap = (s: MDNSServer): Map<string, number> => (s as any).sentPackets;
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
 describe("MDNSServer", () => {
-  describe("handleUpdatedNetworkInterfaces - IPv4 transitions", () => {
+  /* The sockets of a server built by its constructor over stand-in sockets, on a host whose interfaces a row changes. An address family's socket exists only while
+   * its interface holds an address of that family. Those come and go independently: at boot the IPv6 link-local address is up long before DHCP has handed out an
+   * IPv4 one, and a lease can lapse while the link stays up. On Linux a receiver stands beside each socket for each address of its family, bound to the address.
+   */
+  describe("the sockets of a server, which follow the interfaces of its host", () => {
+    const networkInterface = (name: string, addresses: Partial<NetworkInterface>): NetworkInterface => (
+      { loopback: name === "lo", mac: "00:00:5e:00:53:01", name, ...addresses }
+    );
+    const lo = networkInterface("lo", { ipv4: "127.0.0.1" });
+    const eth0 = networkInterface("eth0", { ipv4: "192.0.2.5", ipv6: "fe80::5" });
+    const eth1 = networkInterface("eth1", { ipv4: "198.51.100.5", ipv6: "fe80::6" });
+    const withOthers = (...addresses: string[]): NetworkInterface => (
+      { ...eth0, otherIpv4: addresses.map(ipv4 => ({ ip4Netmask: "255.255.255.0", ipv4, ipv4Netaddress: ipv4.replace(/\d+$/, "0") })) }
+    );
+
+    let bound: boolean;
+    let interfaces: NetworkInterface[];
+    let kernel: FakeKernel;
+    // What went to the console, each line by its level.
+    let lines: string[];
     let server: MDNSServer;
+    // What the handler was told of the sockets, and what it does with that beside.
+    let told: NetworkChange[];
+    let onTold: () => void;
+    // The addresses a bind to is held, and the errors a bind to an address, or a join on one, fails with.
+    let held: Set<string>;
+    let joinRefusals: Record<string, string>;
+    let refusals: Record<string, string>;
+    // When a socket was refused, in seconds from the start of the row.
+    let refusedAt: number[];
 
     beforeEach(() => {
-      // Create server without binding - no real sockets are opened
-      server = new MDNSServer({ handleQuery: () => {}, handleResponse: () => {} });
+      clock = new FakeClock(0);
+      bound = false;
+      held = new Set();
+      joinRefusals = {};
+      lines = [];
+      refusals = {};
+      refusedAt = [];
+      told = [];
+      onTold = () => undefined;
+      for (const level of [ "log", "warn" ] as const) {
+        mock.method(console, level, (line: string) => lines.push(level + ": " + line));
+      }
     });
 
     afterEach(() => {
-      server.getNetworkManager().removeAllListeners();
+      mock.reset();
     });
 
-    it("should handle IPv4 appearing on interface (undefined → address) without crashing", () => {
-      const update: NetworkUpdate = {
-        changes: [{
-          name: "en0",
-          outdatedIpv4: undefined,
-          updatedIpv4: "192.168.1.100",
-        }],
+    // Starts a server on a host with the interfaces given, and settles once its binds have ended but for those held.
+    async function start(platform: "darwin" | "linux" | "win32", present: NetworkInterface[], options: MDNSServerOptions = { advertiseIpv6: true }): Promise<void> {
+      const refusal = (message?: string): Error | undefined => {
+        if (message === undefined) {
+          return undefined;
+        }
+        refusedAt.push(Date.now() / 1000);
+        return new Error(message);
       };
 
-      // This server never ran its network detection; a real change event only comes after it has.
-      // With no socket for the interface, the handler now asks for the interface to bind a new one
-      mock.method(server.getNetworkManager(), "getInterface", () => undefined);
-
-      // Should not throw - before fix this hit assert.fail()
-      assert.doesNotThrow(() => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (server as any).handleUpdatedNetworkInterfaces(update);
+      interfaces = present;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      mock.method(NetworkManager.prototype as any, "getCurrentNetworkInterfaces", async () => new Map(interfaces.map(present => [ present.name, present ])));
+      mock.method(os, "platform", () => platform);
+      kernel = new FakeKernel({
+        delivery: platform === "linux" ? "linux" : "macos", holdBind: address => held.has(address), refuse: address => refusal(refusals[address]),
+        refuseJoin: on => refusal(joinRefusals[on]),
       });
-    });
+      server = new MDNSServer({
+        handleNetworkChange: change => {
+          told.push(change);
+          onTold();
+        }, handleQuery: mock.fn(), handleResponse: mock.fn(),
+      }, options);
+      void server.bind().then(() => bound = true);
+      await settle();
+    }
 
-    it("should handle IPv4 disappearing on interface (address → undefined) without crashing", () => {
-      const update: NetworkUpdate = {
-        changes: [{
-          name: "en0",
-          outdatedIpv4: "192.168.1.100",
-          updatedIpv4: undefined,
-        }],
-      };
+    // Has the server's own read of the interfaces find the ones given, ahead of its next check.
+    async function change(...present: NetworkInterface[]): Promise<void> {
+      interfaces = present;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (server.getNetworkManager() as any).detectInterfaceChanges();
+      await settle();
+    }
 
-      // Should not throw - before fix this hit assert.fail()
-      assert.doesNotThrow(() => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (server as any).handleUpdatedNetworkInterfaces(update);
+    // Ends the binds that are held, and holds none from then on.
+    async function finishBinds(): Promise<void> {
+      held.clear();
+      kernel.opened.filter(({ boundTo }) => boundTo === undefined).forEach(socket => socket.finishBind());
+      await settle();
+    }
+
+    const openSockets = (): FakeSocket[] => kernel.opened.filter(({ closed }) => !closed);
+    // What is open, a socket that joined the group by the address it did so on and sends from.
+    const open = (): string[] => openSockets().map(({ boundTo = "nothing yet", joinedOn, sendsOn }) => (
+      boundTo === EVERY_ADDRESS ? "socket on " + [ ...joinedOn, ...(joinedOn.has(sendsOn) ? [] : ["sending on " + sendsOn]) ].join(" and ") : "receiver at " + boundTo
+    )).sort();
+    // What the interfaces given call for, which is what a server that starts on them opens.
+    const calledFor = (...present: NetworkInterface[]): string[] => present.flatMap(({ ipv4, ipv6, name, otherIpv4 = [] }) => {
+      const addresses = [ ...(ipv4 ? [ipv4] : []), ...(ipv6 ? [ipv6 + "%" + name] : []) ];
+
+      return [ ...addresses.map(address => "socket on " + address),
+        ...(os.platform() === "linux" ? [ ...addresses, ...otherIpv4.map(other => other.ipv4) ] : []).map(address => "receiver at " + address) ];
+    }).sort();
+    // The one timer beside that of the next check of the interfaces.
+    const retryTimers = (): number => clock.timerCount - 1;
+
+    for (const platform of [ "linux", "darwin" ] as const) {
+      it(`are one for each address family of each interface${platform === "linux" ? ", with a receiver at each address" : ""} (${platform})`, async () => {
+        await start(platform, [ lo, withOthers("203.0.113.5"), eth1 ]);
+
+        assert.equal(bound, true);
+        assert.deepEqual(open(), calledFor(...interfaces));
+        assert.equal(openSockets().length, platform === "linux" ? 11 : 5);
+        // A receiver is no socket to send on, so the names the engine sends by are those of the others.
+        assert.deepEqual([...server.getBoundInterfaceNames()], [ "lo", "eth0", "eth0/6", "eth1", "eth1/6" ]);
+        assert.deepEqual([ retryTimers(), lines ], [ 0, [] ]);
       });
-    });
 
-    it("should handle both IPv4 undefined (undefined → undefined) without crashing", () => {
-      const update: NetworkUpdate = {
-        changes: [{
-          name: "en0",
-          outdatedIpv4: undefined,
-          updatedIpv4: undefined,
-        }],
-      };
+      it(`follow an interface that comes, changes its addresses and goes (${platform})`, async () => {
+        await start(platform, [lo]);
 
-      // No-op case: no IPv4 on either side
-      assert.doesNotThrow(() => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (server as any).handleUpdatedNetworkInterfaces(update);
+        // An address of each family arrives while the interface holds one of the other already.
+        for (const present of [
+          [ lo, networkInterface("eth0", { ipv6: "fe80::5" }) ], [ lo, eth0 ], [ lo, eth0, eth1 ], [ lo, { ...eth0, ipv4: "192.0.2.7" }, eth1 ],
+          [ lo, { ...eth0, ipv4: "192.0.2.7", ipv6: "fe80::7" }, eth1 ], [ lo, networkInterface("eth0", { ipv4: "192.0.2.7" }), eth1 ],
+          [ lo, { ...eth0, ipv4: "192.0.2.7" }, eth1 ], [ eth1, lo ], [lo],
+        ]) {
+          await change(...present);
+          assert.deepEqual(open(), calledFor(...present));
+        }
+        assert.deepEqual([ retryTimers(), lines ], [ 0, [] ]);
       });
-    });
-  });
+    }
 
-  describe("an address family's socket exists only while its interface holds an address of that family", () => {
-    // An interface's address families come and go independently: at boot the IPv6 link-local address is up long before
-    // DHCP has handed out an IPv4 one, and a lease can lapse while the link stays up. An advertised family binds a socket
-    // when it gains an address, the socket follows the address as it changes and is closed when the address goes, and a
-    // change to one family leaves the other family's socket alone.
-    /* eslint-disable @typescript-eslint/no-explicit-any */
-    function serverWith(families: string[], sockets: string[] = []) {
-      const server = makeBareServer();
-      (server as any).advertiseFamilies = families;
-      for (const name of sockets) {
-        (server as any).sockets.set(name, { addMembership: mock.fn(), setMulticastInterface: mock.fn(), dropMembership: mock.fn(), close: mock.fn() });
+    it("are readied for the group each on its own, and a receiver for nothing but to hear", async () => {
+      const calls = ({ setMulticastLoopback, setMulticastTTL, setRecvBufferSize, setTTL }: FakeSocket): unknown[] => (
+        [ setMulticastTTL, setTTL, setMulticastLoopback, setRecvBufferSize ].map(({ mock }) => mock.calls.map(call => call.arguments[0]))
+      );
+
+      await start("linux", [ lo, eth0 ]);
+      for (const socket of openSockets()) {
+        const receiver = socket.boundTo !== EVERY_ADDRESS;
+
+        // The packets of the group leave with the greatest TTL (RFC 6762 11), and a querier on this host hears them.
+        assert.deepEqual(calls(socket), receiver ? [ [], [], [], [] ] : [ [255], [255], [true], [800 * 1024] ]);
+        assert.deepEqual([ socket.addMembership.mock.callCount(), socket.setMulticastInterface.mock.callCount() ], receiver ? [ 0, 0 ] : [ 1, 1 ]);
+
+        // A socket joins the group of its own address family, and every socket, a receiver among them, is bound to the port of Multicast DNS.
+        assert.deepEqual(socket.addMembership.mock.calls.map(call => call.arguments[0]),
+          receiver ? [] : [socket.type === "udp6" ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4]);
+        assert.equal(socket.bind.mock.calls[0].arguments[0], MDNSServer.MDNS_PORT);
       }
-      (server as any).networkManager = {
-        getInterface: (name: string) => ({ name, loopback: false, mac: "00:00:00:00:00:00", ipv4: "192.168.1.100", ip4Netmask: "255.255.255.0", ipv6: "fe80::1" }),
-      };
-      const created: string[] = [];
-      mock.method(server as any, "createDgramSocket", (name: unknown, reuse: unknown, type: unknown) => {
-        created.push(name + ":" + type);
-        return {};
+    });
+
+    it("are none for a family that is not advertised, or that the interface has no address of, and nothing says so", async () => {
+      await start("linux", [ lo, eth0 ], {});
+      assert.deepEqual(open(), [ "receiver at 127.0.0.1", "receiver at 192.0.2.5", "socket on 127.0.0.1", "socket on 192.0.2.5" ]);
+      await change(lo, { ...eth0, ipv6: "fe80::7" });
+      await change(lo, networkInterface("eth0", { ipv6: "fe80::7" }));
+      assert.deepEqual(open(), calledFor(lo));
+      assert.deepEqual([ kernel.opened.length, retryTimers(), lines ], [ 4, 0, [] ]);
+    });
+
+    it("stay the ones they are when an address moves, but for the receiver at the address, and when another address of the interface changes", async () => {
+      await start("linux", [ lo, eth0 ]);
+
+      const sockets = openSockets();
+      const kept = (): number[] => sockets.map((socket, index) => socket.closed ? -1 : index).filter(index => index >= 0);
+      const [ , ipv4Socket, ipv6Socket ] = sockets;
+
+      await change(lo, withOthers("203.0.113.5"));
+      await change(lo, withOthers("203.0.113.6"));
+      await change(lo, eth0);
+      assert.deepEqual(kept(), [ 0, 1, 2, 3, 4, 5 ]);
+      assert.deepEqual([ ipv4Socket, ipv6Socket ].map(({ addMembership }) => addMembership.mock.callCount()), [ 1, 1 ]);
+
+      await change(lo, { ...eth0, ipv4: "192.0.2.7" });
+      assert.deepEqual(kept().map(index => sockets[index].boundTo), [ EVERY_ADDRESS, EVERY_ADDRESS, EVERY_ADDRESS, "127.0.0.1", "fe80::5%eth0" ]);
+      assert.deepEqual([ ipv4Socket, ipv6Socket ].map(({ addMembership }) => addMembership.mock.callCount()), [ 2, 1 ]);
+      assert.deepEqual(ipv4Socket.dropMembership.mock.calls.map(call => call.arguments), [[ MDNSServer.MULTICAST_IPV4, "192.0.2.5" ]]);
+
+      await change(lo, { ...eth0, ipv4: "192.0.2.7", ipv6: "fe80::7" });
+      assert.deepEqual(kept().map(index => sockets[index].boundTo), [ EVERY_ADDRESS, EVERY_ADDRESS, EVERY_ADDRESS, "127.0.0.1" ]);
+      assert.deepEqual(ipv6Socket.dropMembership.mock.calls.map(call => call.arguments), [[ MDNSServer.MULTICAST_IPV6, "fe80::5%eth0" ]]);
+      assert.deepEqual(open(), calledFor(...interfaces));
+    });
+
+    it("join the group on the changed address when the membership ended with the one before", async () => {
+      await start("linux", [ lo, eth0 ]);
+      const [ , socket ] = openSockets();
+
+      socket.joinedOn.clear();
+      await change(lo, { ...eth0, ipv4: "192.0.2.7" });
+      assert.deepEqual([ open(), socket.closed, lines ], [ calledFor(...interfaces), false, [] ]);
+    });
+
+    it("are opened anew when they cannot be moved to the changed address, and again after a while, with the receivers beside them, when that fails too", async () => {
+      await start("linux", [ lo, withOthers("203.0.113.5") ]);
+      const [ , socket ] = openSockets();
+
+      joinRefusals["192.0.2.7"] = "addMembership EADDRNOTAVAIL";
+      await change(lo, { ...withOthers("203.0.113.5"), ipv4: "192.0.2.7" });
+      assert.deepEqual([ open(), socket.closed, refusedAt, retryTimers() ], [ calledFor(lo, networkInterface("eth0", { ipv6: "fe80::5" })), true, [ 0, 0 ], 1 ]);
+
+      delete joinRefusals["192.0.2.7"];
+      await clock.advanceWithJobs(2000);
+      assert.deepEqual([ open(), retryTimers(), lines ], [ calledFor(...interfaces), 0, [] ]);
+    });
+
+    it("are opened anew when their packets cannot be made to leave by the changed address", async () => {
+      await start("darwin", [eth0]);
+      const [socket] = openSockets();
+
+      socket.setMulticastInterface.mock.mockImplementation(() => {
+        throw new Error("setMulticastInterface EADDRNOTAVAIL");
       });
-      const bindSocket = mock.method(server as any, "bindSocket", async () => undefined);
-      return { server, created, bindSocket };
+      await change({ ...eth0, ipv4: "192.0.2.7" });
+      assert.deepEqual([ open(), socket.closed, kernel.opened.length, retryTimers() ], [ calledFor(...interfaces), true, 3, 0 ]);
+    });
+
+    it("are closed with their interface or its address, and what they sent stays known, as other sockets can hear it", async () => {
+      await start("linux", [ lo, eth0, eth1 ]);
+      remember(server, Buffer.from([1]));
+
+      await change(lo, networkInterface("eth0", { ipv4: "192.0.2.5" }));
+      assert.deepEqual(open(), calledFor(...interfaces));
+      assert.deepEqual([...server.getBoundInterfaceNames()], [ "lo", "eth0" ]);
+      await change(lo);
+      assert.deepEqual([...server.getBoundInterfaceNames()], ["lo"]);
+      assert.equal(isOwn(server, Buffer.from([1])), true);
+    });
+
+    for (const platform of [ "linux", "darwin" ] as const) {
+      it("are opened anew for an interface that was made again, and for no other (" + platform + ")", async () => {
+        await start(platform, [ lo, { ...eth0, index: 2 }, { ...eth1, index: 3 } ]);
+
+        const onEth0 = (sockets: FakeSocket[]): FakeSocket[] => sockets.filter(({ boundTo, joinedOn }) => (
+          [ boundTo, ...joinedOn ].some(address => [ "192.0.2.5", "fe80::5%eth0" ].includes(address!))
+        ));
+        const others = openSockets().filter(socket => !onEth0([socket]).length);
+        const replaced = onEth0(openSockets());
+
+        await change(lo, { ...eth0, index: 4 }, { ...eth1, index: 3 });
+        assert.deepEqual(open(), calledFor(...interfaces));
+        assert.deepEqual([ replaced.length, replaced.filter(({ closed }) => !closed).length ], [ platform === "linux" ? 4 : 2, 0 ]);
+        assert.deepEqual(others.filter(({ closed }) => closed), []);
+        assert.deepEqual([ retryTimers(), lines ], [ 0, [] ]);
+      });
     }
-    const change = (server: MDNSServer, update: NetworkUpdate) => (server as any).handleUpdatedNetworkInterfaces(update);
-    const eth0 = { name: "eth0", loopback: false, mac: "00:00:00:00:00:00", ipv4: "192.168.1.100", ip4Netmask: "255.255.255.0" };
 
-    // A socket is registered when its bind completes, and a network change can take or move its address, or register another socket under its name, before
-    // that. A pending bind holds its callback past such a change, as the bind racing shutdown row holds it past shutdown, and the network manager reports
-    // whichever record the row sets. A row can instead fail the bind by emitting the error a failed bind emits.
-    function pendingBind(record: object) {
-      const server = makeBareServer();
-      const network: { record?: object } = { record };
-      (server as any).networkManager = { getInterface: () => network.record };
-      let finishBind!: () => void;
-      let emitClose!: () => void;
-      let emitError!: (error: Error) => void;
-      const socket = {
-        on: (event: string, listener: () => void) => {
-          if (event === "close") {
-            emitClose = listener;
-          }
-          return socket;
-        },
-        once: (event: string, listener: (error: Error) => void) => {
-          if (event === "error") {
-            emitError = listener;
-          }
-          return socket;
-        },
-        removeListener: () => socket,
-        bind: (port: number, callback: () => void) => {
-          finishBind = callback;
-        },
-        close: mock.fn(),
-        setRecvBufferSize: mock.fn(),
-        addMembership: mock.fn(),
-        setMulticastInterface: mock.fn(),
-        setMulticastTTL: mock.fn(),
-        setTTL: mock.fn(),
-        setMulticastLoopback: mock.fn(),
-      };
-      const bound: Promise<void> = (server as any).bindSocket(socket, record, "IPv4");
-      return { server, network, socket, bound, finishBind: () => finishBind(), emitClose: () => emitClose(), emitError: (error: Error) => emitError(error) };
+    it("are all opened anew once the host has slept, in the order of the start, the loopback's first on Linux", async () => {
+      await start("linux", [ eth0, lo ]);
+      const { length } = kernel.opened;
+      const groupSockets = (sockets: FakeSocket[]): string[] => sockets.filter(({ boundTo }) => boundTo === EVERY_ADDRESS).map(({ sendsOn }) => sendsOn);
+
+      clock.standStill(3600000);
+      await clock.advanceWithJobs(0);
+      assert.deepEqual([ open(), kernel.opened.length ], [ calledFor(eth0, lo), 2 * length ]);
+      assert.deepEqual(groupSockets(kernel.opened.slice(length)), [ "127.0.0.1", "192.0.2.5", "fe80::5%eth0" ]);
+      assert.deepEqual(groupSockets(kernel.opened.slice(length)), groupSockets(kernel.opened.slice(0, length)));
+    });
+
+    it("print no second line for one that was refused before its interface was made again and still is", async () => {
+      refusals["192.0.2.5"] = "bind EADDRNOTAVAIL 192.0.2.5:5353";
+      await start("linux", [ lo, { ...eth0, index: 2 } ]);
+      await clock.advanceWithJobs(2000);
+      await change(lo, { ...eth0, index: 4 });
+      await clock.advanceWithJobs(2000);
+      assert.deepEqual([ refusedAt, lines.length, retryTimers() ], [ [ 0, 2, 2, 4 ], 1, 1 ]);
+    });
+
+    // What the handler was told since this was last asked.
+    const toldSince = (): NetworkChange[] => told.splice(0);
+    const at = (interfaceName: string, ...addresses: string[]): NetworkChange["gained"] => addresses.map(address => ({ address, interfaceName }));
+    const nothing: NetworkChange = { appeared: [], gained: [], lost: [] };
+
+    it("are told of to the handler once they have followed a change, each once, with the addresses that came and went where one stands", async () => {
+      const routable = { globallyRoutableIpv6: "2001:db8::5", uniqueLocalIpv6: "fd00::5" };
+
+      await start("linux", [ lo, eth0 ]);
+      assert.deepEqual(toldSince(), [{ ...nothing, appeared: [ "lo", "eth0" ] }]);
+
+      for (const [ present, expected ] of [
+        [ [ lo, eth0, eth1 ], { appeared: ["eth1"] } ],
+        [ [ lo, { ...eth0, ipv4: "192.0.2.7" }, eth1 ], { gained: at("eth0", "192.0.2.7"), lost: at("eth0", "192.0.2.5") } ],
+        [ [ lo, { ...eth0, ...routable }, eth1 ], { gained: at("eth0", "192.0.2.5", "2001:db8::5", "fd00::5"), lost: at("eth0", "192.0.2.7") } ],
+        [ [ lo, eth0, eth1 ], { lost: at("eth0", "2001:db8::5", "fd00::5") } ],
+        [ [ lo, networkInterface("eth0", { ipv4: "192.0.2.5" }), eth1 ], { lost: at("eth0", "fe80::5") } ],
+        [ [ lo, eth0, eth1 ], { appeared: ["eth0"], gained: at("eth0", "fe80::5") } ],
+        [ [ lo, { ...eth0, ip4Netmask: "255.255.0.0" }, eth1 ], {} ],
+        [ [ lo, withOthers("203.0.113.5"), eth1 ], {} ],
+        [ [ lo, eth0 ], {} ],
+        [ [ lo, { ...eth0, mac: "00:00:5e:00:53:02" } ], { appeared: ["eth0"] } ],
+      ] satisfies [NetworkInterface[], Partial<NetworkChange>][]) {
+        await change(...present);
+        assert.deepEqual(toldSince(), [{ ...nothing, ...expected }]);
+      }
+
+      await clock.advanceWithJobs(60000);
+      assert.deepEqual(toldSince(), []);
+    });
+
+    it("are not there to tell of on an interface that calls for none, whatever comes to it", async () => {
+      await start("darwin", [lo], {});
+      toldSince();
+      for (const addresses of [ { ipv6: "fe80::7" }, { globallyRoutableIpv6: "2001:db8::7", ipv6: "fe80::7" }, { ipv6: "fe80::8" } ]) {
+        await change(lo, networkInterface("eth0", addresses));
+        assert.deepEqual(toldSince(), [nothing]);
+      }
+      await change(lo, networkInterface("eth0", { ipv4: "192.0.2.5", ipv6: "fe80::8" }));
+      assert.deepEqual(toldSince(), [{ ...nothing, appeared: ["eth0"], gained: at("eth0", "192.0.2.5") }]);
+    });
+
+    for (const [ what, before ] of [ [ "is new", [lo] ], [ "moved to another address", [ lo, networkInterface("eth0", { ipv4: "192.0.2.7" }) ] ] ] satisfies
+      [string, NetworkInterface[]][]) {
+      it("are told of when they open late, as of an interface that appeared, and not while they are refused, when the interface " + what, async () => {
+        await start("linux", before);
+        toldSince();
+        joinRefusals["192.0.2.5"] = "addMembership ENODEV";
+        await change(lo, networkInterface("eth0", { ipv4: "192.0.2.5" }));
+        await clock.advanceWithJobs(6000);
+        assert.deepEqual(toldSince(), [nothing]);
+
+        joinRefusals = {};
+        await clock.advanceWithJobs(300000);
+        assert.deepEqual(toldSince(), [{ ...nothing, appeared: ["eth0"] }]);
+      });
     }
-    /* eslint-enable @typescript-eslint/no-explicit-any */
 
-    it("binds an IPv4 socket for an IPv4 address that arrives later", () => {
-      const { server, created, bindSocket } = serverWith(["IPv4"]);
-      change(server, { changes: [{ name: "eth0", updatedIpv4: "192.168.1.100" }] });
-
-      assert.deepEqual(created, ["eth0:udp4"]);
-      assert.equal(bindSocket.mock.callCount(), 1);
+    it("are told of no more for a receiver that opens late", async () => {
+      refusals["192.0.2.5"] = "bind EADDRNOTAVAIL 192.0.2.5:5353";
+      await start("linux", [ lo, eth0 ]);
+      refusals = {};
+      await clock.advanceWithJobs(300000);
+      assert.deepEqual([ open(), toldSince() ], [ calledFor(lo, eth0), [{ ...nothing, appeared: [ "lo", "eth0" ] }] ]);
     });
 
-    it("binds an IPv6 socket for an IPv6 address that arrives later, when IPv6 is advertised", () => {
-      const { server, created } = serverWith(["IPv4", "IPv6"], ["eth0"]);
-      change(server, { changes: [{ name: "eth0", updatedIpv6: "fe80::1" }] });
+    it("are told of once the receivers beside them are bound as well, so a question sent directly to the host is heard by the time anything is announced", async () => {
+      await start("linux", [lo]);
+      toldSince();
+      held.add("192.0.2.5");
+      await change(lo, networkInterface("eth0", { ipv4: "192.0.2.5" }));
+      assert.deepEqual([ open(), toldSince() ], [ [ "receiver at 127.0.0.1", "receiver at nothing yet", "socket on 127.0.0.1", "socket on 192.0.2.5" ], [] ]);
 
-      assert.deepEqual(created, ["eth0:udp6"]);
+      await finishBinds();
+      assert.deepEqual([ open(), toldSince() ], [ calledFor(...interfaces), [{ ...nothing, appeared: ["eth0"] }] ]);
     });
 
-    it("binds an IPv4 socket for a changed IPv4 address when no IPv4 socket is held", () => {
-      const { server, created, bindSocket } = serverWith(["IPv4"]);
-      change(server, { changes: [{ name: "eth0", outdatedIpv4: "192.168.1.50", updatedIpv4: "192.168.1.100" }] });
+    it("are told of once by two changes of which the second comes while the sockets of the first bind", async () => {
+      await start("linux", [lo]);
+      toldSince();
+      held.add(EVERY_ADDRESS);
+      await change(lo, eth0);
+      await change(lo, { ...eth0, globallyRoutableIpv6: "2001:db8::5" }, eth1);
+      assert.deepEqual(toldSince(), []);
 
-      assert.deepEqual(created, ["eth0:udp4"]);
-      assert.equal(bindSocket.mock.callCount(), 1);
+      await finishBinds();
+
+      const changes = toldSince();
+
+      assert.deepEqual(changes.flatMap(({ appeared }) => appeared).sort(), [ "eth0", "eth1" ]);
+      assert.deepEqual(changes.flatMap(({ gained }) => gained), at("eth0", "2001:db8::5"));
     });
 
-    it("binds nothing for a family that isn't advertised", () => {
-      const { server, created } = serverWith(["IPv4"], ["eth0"]);
-      change(server, { changes: [{ name: "eth0", updatedIpv6: "fe80::1" }] });
-
-      assert.deepEqual(created, []);
+    it("are told of again once they are opened in the place of others that something else closed", async () => {
+      await start("linux", [ lo, eth0 ]);
+      toldSince();
+      openSockets().forEach(socket => socket.close());
+      await settle();
+      await change(lo, eth0, eth1);
+      assert.deepEqual(toldSince(), [{ ...nothing, appeared: [ "lo", "eth0", "eth1" ] }]);
     });
 
-    it("binds each advertised family of an added interface", () => {
-      const { server, created } = serverWith(["IPv4", "IPv6"]);
-      change(server, { added: [{ name: "eth0", loopback: false, mac: "00:00:00:00:00:00", ipv4: "192.168.1.100", ipv6: "fe80::1" }] });
-
-      assert.deepEqual(created, ["eth0:udp4", "eth0:udp6"]);
+    it("are told of to a handler that throws with a line on the console, and again at the next change", async () => {
+      await start("darwin", [lo]);
+      onTold = () => {
+        throw new Error("The handler failed.");
+      };
+      await change(lo, eth0);
+      await change(lo);
+      assert.equal(told.length, 3);
+      assert.deepEqual(lines.map(line => line.split("\n")[0]), Array(2).fill("warn: Error occurred handling a change of the network: Error: The handler failed."));
     });
 
-    it("re-joins on the existing socket rather than opening a second one", () => {
-      const { server, created } = serverWith(["IPv4"], ["eth0"]);
+    it("are told of no more once the server is shut down, though a change was still being followed", async () => {
+      await start("linux", [lo]);
+      toldSince();
+      held.add(EVERY_ADDRESS);
+      await change(lo, eth0);
+      server.shutdown();
+      await finishBinds();
+      await clock.advanceWithJobs(300000);
+      assert.deepEqual(toldSince(), []);
+    });
+
+    // Node drops a packet whose socket closes before it is handed over, and never calls back. The stand-in's send that does nothing models that.
+    it("fail what is still being sent on them as they close, and nothing sent on another, with no line on the console", async () => {
+      const packet = DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new AAAARecord("host.local.", "2001:db8::1")] })[0];
+      const outcomes: string[] = [];
+
+      await start("darwin", [ lo, networkInterface("eth0", { ipv4: "192.0.2.5" }), networkInterface("eth1", { ipv4: "198.51.100.5" }) ], {});
+      await server.send(packet, "eth1");
+      openSockets().forEach(({ send }) => send.mock.mockImplementation(() => undefined));
+      for (const name of [ "lo", "eth0", "eth1" ]) {
+        void server.send(packet, name).then(result => outcomes.push(name + " " + (result as SendRejectedResult).reason.message));
+        server.sendResponse(packet, name);
+      }
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const socket = (server as any).sockets.get("eth0");
-      change(server, { changes: [{ name: "eth0", outdatedIpv4: "192.168.1.50", updatedIpv4: "192.168.1.100" }] });
+      assert.deepEqual(Array.from((server as any).sockets.values(), ({ sends }) => sends.size), [ 2, 2, 2 ]);
 
-      assert.deepEqual(created, []);
-      assert.deepEqual(socket.dropMembership.mock.calls[0].arguments, [ MDNSServer.MULTICAST_IPV4, "192.168.1.50" ]);
-      assert.deepEqual(socket.addMembership.mock.calls[0].arguments, [ MDNSServer.MULTICAST_IPV4, "192.168.1.100" ]);
-      assert.deepEqual(socket.setMulticastInterface.mock.calls[0].arguments, ["192.168.1.100"]);
+      await change(lo, networkInterface("eth1", { ipv4: "198.51.100.5" }));
+      assert.deepEqual(outcomes, ["eth0 The socket closed before the packet was sent."]);
+      server.shutdown();
+      await settle();
+      assert.deepEqual(outcomes, [ "eth0", "lo", "eth1" ].map(name => name + " The socket closed before the packet was sent."));
+      assert.deepEqual(lines, []);
     });
 
-    it("sets the multicast interface and drops the outdated membership on the existing socket when the join fails", () => {
-      const { server } = serverWith(["IPv4"], ["eth0"]);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const socket = (server as any).sockets.get("eth0");
-      socket.addMembership.mock.mockImplementation(() => {
-        throw new Error("addMembership EADDRNOTAVAIL");
+    // Node's documentation of setMulticastInterface gives a zone as the interface's name on most platforms and as its number on Windows.
+    for (const [ platform, zone ] of [ [ "linux", "eth0" ], [ "darwin", "eth0" ], [ "win32", "2" ] ] as const) {
+      it("name the interface of an IPv6 address by its " + (platform === "win32" ? "number" : "name") + " as they join, send and move (" + platform + ")", async () => {
+        await start(platform, [{ ...eth0, index: 2 }]);
+        const [ , socket ] = openSockets();
+        const on = "fe80::5%" + zone, moved = "fe80::7%" + zone;
+
+        await change({ ...eth0, index: 2, ipv6: "fe80::7" });
+        assert.deepEqual(socket.addMembership.mock.calls.map(call => call.arguments), [ [ MDNSServer.MULTICAST_IPV6, on ], [ MDNSServer.MULTICAST_IPV6, moved ] ]);
+        assert.deepEqual(socket.setMulticastInterface.mock.calls.map(call => call.arguments), [ [on], [moved] ]);
+        assert.deepEqual(socket.dropMembership.mock.calls.map(call => call.arguments), [[ MDNSServer.MULTICAST_IPV6, on ]]);
       });
-      change(server, { changes: [{ name: "eth0", outdatedIpv4: "192.168.1.50", updatedIpv4: "192.168.1.100" }] });
+    }
 
-      assert.deepEqual(socket.addMembership.mock.calls[0].arguments, [ MDNSServer.MULTICAST_IPV4, "192.168.1.100" ]);
-      assert.deepEqual(socket.dropMembership.mock.calls[0].arguments, [ MDNSServer.MULTICAST_IPV4, "192.168.1.50" ]);
-      assert.deepEqual(socket.setMulticastInterface.mock.calls[0].arguments, ["192.168.1.100"]);
+    it("are opened once however often the interfaces change while they bind, and join on the address held by then", async () => {
+      held.add(EVERY_ADDRESS);
+      await start("linux", [ lo, eth0 ]);
+      await change(lo, { ...eth0, ipv4: "192.0.2.7" });
+      await change(lo, { ...eth0, ipv4: "192.0.2.8" });
+      assert.deepEqual([ kernel.opened.length, bound ], [ 3, false ]);
+
+      await finishBinds();
+      assert.deepEqual([ open(), bound, kernel.opened.length ], [ calledFor(...interfaces), true, 6 ]);
     });
 
-    it("adds the updated membership and sets the multicast interface on the existing socket when the leave fails", () => {
-      const { server } = serverWith(["IPv4"], ["eth0"]);
+    it("hand a direct packet on under the interface its source is on, when that has a socket of the family, and under the receiver's own otherwise", async () => {
+      const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("_hap._tcp.local.", QType.PTR)] }).encode();
+
+      await start("linux", [ lo, eth0, eth1, networkInterface("wlan0", { ipv4: "203.0.113.5" }) ]);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const socket = (server as any).sockets.get("eth0");
-      socket.dropMembership.mock.mockImplementation(() => {
-        throw new Error("dropMembership EADDRNOTAVAIL");
-      });
-      change(server, { changes: [{ name: "eth0", outdatedIpv4: "192.168.1.50", updatedIpv4: "192.168.1.100" }] });
+      const { handleQuery } = (server as any).handler as { handleQuery: Mock<(packet: DNSPacket, endpoint: { interface: string }) => void> };
+      const receiver = openSockets().find(({ boundTo }) => boundTo === "fe80::5%eth0")!;
 
-      assert.deepEqual(socket.dropMembership.mock.calls[0].arguments, [ MDNSServer.MULTICAST_IPV4, "192.168.1.50" ]);
-      assert.deepEqual(socket.addMembership.mock.calls[0].arguments, [ MDNSServer.MULTICAST_IPV4, "192.168.1.100" ]);
-      assert.deepEqual(socket.setMulticastInterface.mock.calls[0].arguments, ["192.168.1.100"]);
+      // The last names an interface that has an IPv4 socket and no IPv6 one, so the packet stays with eth0, whose it is not.
+      for (const address of [ "fe80::9%eth0", "fe80::9%eth1", "2001:db8::9", "fe80::9%wlan0" ]) {
+        receiver.emit("message", query, { address, family: "IPv6", port: 5353, size: query.length });
+      }
+      assert.deepEqual(handleQuery.mock.calls.map(call => call.arguments[1].interface), [ "eth0/6", "eth1/6", "eth0/6" ]);
     });
 
-    it("closes and forgets the IPv6 socket when the IPv6 address goes away", () => {
-      const { server } = serverWith(["IPv4", "IPv6"], ["eth0/6"]);
+    it("hand on a response that was sent directly to the host only from a network the host is on, and one to the group, or a question, from anywhere", async () => {
+      const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("_hap._tcp.local.", QType.PTR)] }).encode();
+      const response = DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new AAAARecord("host.local.", "2001:db8::1")] })[0].encode();
+
+      await start("linux", [
+        { ...lo, ip4Netmask: "255.0.0.0", ipv4Netaddress: "127.0.0.0" }, { ...withOthers("203.0.113.5"), ip4Netmask: "255.255.255.0", ipv4Netaddress: "192.0.2.0" },
+      ]);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const socket = (server as any).sockets.get("eth0/6");
-      sentPacketsMap(server).set("eth0/6", new Map([["packet", [0]]]));
-      change(server, { changes: [{ name: "eth0", outdatedIpv6: "fe80::1" }] });
+      const { handleQuery, handleResponse } = (server as any).handler as Record<string, Mock<(packet: DNSPacket, endpoint: { address: string }) => void>>;
+      const heardFrom = (handler: typeof handleQuery): string[] => {
+        const addresses = handler.mock.calls.map(call => call.arguments[1].address);
 
-      assert.equal(socket.close.mock.callCount(), 1);
-      assert.deepEqual(Array.from(server.getBoundInterfaceNames()), []);
-      assert.equal(sentPacketsMap(server).has("eth0/6"), false);
+        handler.mock.resetCalls();
+        return addresses;
+      };
+
+      for (const address of [ "192.0.2.9", "203.0.113.9", "127.0.0.1", "198.18.0.9" ]) {
+        kernel.direct(response, { address }, "192.0.2.5");
+      }
+      assert.deepEqual(heardFrom(handleResponse), [ "192.0.2.9", "203.0.113.9", "127.0.0.1" ]);
+
+      kernel.multicast(response, { address: "198.18.0.9" }, "192.0.2.5");
+      kernel.direct(query, { address: "198.18.0.9" }, "192.0.2.5");
+      assert.deepEqual([ heardFrom(handleResponse), heardFrom(handleQuery) ], [ ["198.18.0.9"], ["198.18.0.9"] ]);
+
+      // A receiver of an IPv6 address stands at a link-local one, which only a neighbor reaches, whatever address the neighbor sends from.
+      for (const address of [ "fe80::9", "2001:db8::9" ]) {
+        kernel.direct(response, { address }, "fe80::5%eth0");
+      }
+      assert.deepEqual(heardFrom(handleResponse), [ "fe80::9%eth0", "2001:db8::9" ]);
     });
 
-    it("closes and forgets the IPv4 socket when the IPv4 address goes away", () => {
-      const { server } = serverWith(["IPv4"], ["eth0"]);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const socket = (server as any).sockets.get("eth0");
-      sentPacketsMap(server).set("eth0", new Map([["packet", [0]]]));
-      change(server, { changes: [{ name: "eth0", outdatedIpv4: "192.168.1.100" }] });
-
-      assert.equal(socket.close.mock.callCount(), 1);
-      assert.deepEqual(Array.from(server.getBoundInterfaceNames()), []);
-      assert.equal(sentPacketsMap(server).has("eth0"), false);
-    });
-
-    it("closes and forgets each socket of a removed interface", () => {
-      const { server } = serverWith(["IPv4", "IPv6"], ["eth0", "eth0/6"]);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const ipv4Socket = (server as any).sockets.get("eth0");
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const ipv6Socket = (server as any).sockets.get("eth0/6");
-      sentPacketsMap(server).set("eth0", new Map([["packet", [0]]]));
-      sentPacketsMap(server).set("eth0/6", new Map([["packet", [0]]]));
-      change(server, { removed: [{ name: "eth0", loopback: false, mac: "00:00:00:00:00:00" }] });
-
-      assert.equal(ipv4Socket.close.mock.callCount(), 1);
-      assert.equal(ipv6Socket.close.mock.callCount(), 1);
-      assert.deepEqual(Array.from(server.getBoundInterfaceNames()), []);
-      assert.equal(sentPacketsMap(server).size, 0);
-    });
-
-    it("leaves the IPv4 socket alone on an IPv6-only change", () => {
-      const { server, created } = serverWith(["IPv4", "IPv6"], ["eth0", "eth0/6"]);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const socket = (server as any).sockets.get("eth0");
-      change(server, { changes: [{ name: "eth0", outdatedIpv6: "fe80::1", updatedIpv6: "fe80::2" }] });
-
-      assert.deepEqual(created, []);
-      assert.equal(socket.close.mock.callCount(), 0);
-      assert.equal(socket.dropMembership.mock.callCount(), 0);
-      assert.equal(socket.addMembership.mock.callCount(), 0);
-      assert.equal(socket.setMulticastInterface.mock.callCount(), 0);
-      assert.deepEqual(Array.from(server.getBoundInterfaceNames()), ["eth0", "eth0/6"]);
-    });
-
-    it("closes and leaves unregistered a socket whose bind completes after its interface lost the address", async () => {
-      const { server, network, socket, bound, finishBind } = pendingBind(eth0);
-      network.record = { name: "eth0", loopback: false, mac: "00:00:00:00:00:00" };
-      finishBind();
-      await bound;
-
-      assert.equal(socket.close.mock.callCount(), 1);
-      assert.equal(socket.addMembership.mock.callCount(), 0);
-      assert.deepEqual(Array.from(server.getBoundInterfaceNames()), []);
-    });
-
-    it("closes and leaves unregistered a socket whose bind completes after its interface's address changed", async () => {
-      const { server, network, socket, bound, finishBind } = pendingBind(eth0);
-      network.record = { ...eth0, ipv4: "192.168.1.101" };
-      finishBind();
-      await bound;
-
-      assert.equal(socket.close.mock.callCount(), 1);
-      assert.equal(socket.addMembership.mock.callCount(), 0);
-      assert.deepEqual(Array.from(server.getBoundInterfaceNames()), []);
-    });
-
-    it("closes and leaves unregistered a socket whose bind completes after its interface was removed", async () => {
-      const { server, network, socket, bound, finishBind } = pendingBind(eth0);
-      network.record = undefined;
-      finishBind();
-      await bound;
-
-      assert.equal(socket.close.mock.callCount(), 1);
-      assert.equal(socket.addMembership.mock.callCount(), 0);
-      assert.deepEqual(Array.from(server.getBoundInterfaceNames()), []);
-    });
-
-    it("closes a socket whose bind completes while its name holds a socket, and keeps the holder registered", async () => {
-      const { server, socket, bound, finishBind } = pendingBind(eth0);
-      const holder = { close: mock.fn() };
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).sockets.set("eth0", holder);
-      finishBind();
-      await bound;
-
-      assert.equal(socket.close.mock.callCount(), 1);
-      assert.equal(socket.addMembership.mock.callCount(), 0);
-      assert.equal(holder.close.mock.callCount(), 0);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      assert.equal((server as any).sockets.get("eth0"), holder);
-    });
-
-    it("keeps the holder registered when a socket closed at bind completion emits its close", async () => {
-      // The address moved while the socket was binding, and the socket the change bound for the new address registered first.
-      const { server, network, socket, bound, finishBind, emitClose } = pendingBind(eth0);
-      const holder = { close: mock.fn() };
-      network.record = { ...eth0, ipv4: "192.168.1.101" };
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).sockets.set("eth0", holder);
-      finishBind();
-      await bound;
-      emitClose();
-
-      assert.equal(socket.close.mock.callCount(), 1);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      assert.equal((server as any).sockets.get("eth0"), holder);
-    });
-
-    it("closes and leaves unregistered a socket whose bind fails, and rejects", async () => {
-      const { server, socket, bound, emitError } = pendingBind(eth0);
-      emitError(new Error("bind EADDRINUSE 0.0.0.0:5353"));
-
-      await assert.rejects(bound, /Failed to bind on interface eth0: bind EADDRINUSE 0\.0\.0\.0:5353/);
-      assert.equal(socket.close.mock.callCount(), 1);
-      assert.equal(socket.addMembership.mock.callCount(), 0);
-      assert.deepEqual(Array.from(server.getBoundInterfaceNames()), []);
-    });
-
-    it("registers a socket whose receive buffer size the host refuses", async () => {
-      const { server, socket, bound, finishBind } = pendingBind(eth0);
-      socket.setRecvBufferSize.mock.mockImplementation(() => {
+    it("go on with the receive buffer they have where the host refuses a larger one", async () => {
+      held.add(EVERY_ADDRESS);
+      await start("darwin", [lo]);
+      kernel.opened[0].setRecvBufferSize.mock.mockImplementation(() => {
         throw new Error("Could not get or set buffer size: setsockopt ENOBUFS");
       });
-      finishBind();
-      await bound;
-
-      assert.equal(socket.close.mock.callCount(), 0);
-      assert.deepEqual(socket.addMembership.mock.calls[0].arguments, [ MDNSServer.MULTICAST_IPV4, "192.168.1.100" ]);
-      assert.deepEqual(Array.from(server.getBoundInterfaceNames()), ["eth0"]);
+      await finishBinds();
+      assert.deepEqual([ open(), lines ], [ calledFor(lo), [] ]);
     });
+
+    it("stay open when one meets an error once it is bound, a receiver as any other, and the error is logged unless it is a silenced one", async () => {
+      await start("linux", [ lo, eth0 ]);
+
+      for (const socket of openSockets()) {
+        socket.emit("error", new Error("recvmsg ENOBUFS"));
+        socket.emit("error", new Error("recvmsg EHOSTUNREACH"));
+      }
+      assert.deepEqual(open(), calledFor(lo, eth0));
+      assert.deepEqual(lines.map(line => line.replace(/ : [^]*/, "")), [ "lo", "eth0", "eth0/6", "lo 127.0.0.1", "eth0 192.0.2.5", "eth0/6 fe80::5" ]
+        .map(name => "warn: Encountered MDNS socket error on socket '" + name + "'"));
+      assert.equal(retryTimers(), 0);
+    });
+
+    /* Node closes the sockets of a cluster worker itself when the worker disconnects, all of them in one turn, and each tells of its end in a later one. Such a worker
+     * is on its way out, so none of them is opened again on that account.
+     */
+    it("are forgotten when something else closes them, a socket with its receivers, and opened again no sooner than the interfaces change", async () => {
+      await start("linux", [ lo, eth0 ]);
+      const { length } = kernel.opened;
+
+      openSockets().find(({ sendsOn }) => sendsOn === "192.0.2.5")!.close();
+      await settle();
+      assert.deepEqual([ open(), [...server.getBoundInterfaceNames()] ], [ calledFor(lo, networkInterface("eth0", { ipv6: "fe80::5" })), [ "lo", "eth0/6" ] ]);
+
+      openSockets().forEach(socket => socket.close());
+      await clock.advanceWithJobs(300000);
+      assert.deepEqual([ open(), [...server.getBoundInterfaceNames()], kernel.opened.length, retryTimers(), lines ], [ [], [], length, 0, [] ]);
+
+      await change(lo, eth0, eth1);
+      assert.deepEqual(open(), calledFor(...interfaces));
+    });
+
+    for (const [ event, ...present ] of [
+      ["the server shuts down"], [ "their interface goes", lo ], [ "its address moves", lo, { ...eth0, ipv4: "192.0.2.7" } ],
+    ] satisfies [string, ...NetworkInterface[]][]) {
+      it("throw nothing when " + event + " in the turn in which something else closed them", async () => {
+        await start("linux", [ lo, eth0 ]);
+        openSockets().forEach(socket => socket.close());
+        if (present.length > 0) {
+          await change(...present);
+          await change(...present, eth1);
+          assert.deepEqual(open(), calledFor(...interfaces));
+        }
+        server.shutdown();
+        await settle();
+        assert.deepEqual([ open(), clock.timerCount, lines ], [ [], 0, [] ]);
+      });
+    }
+
+    it("are opened again without a line when the host refused their address for the second in which it checked it for a duplicate", async () => {
+      await start("linux", [lo]);
+      refusals["fe80::5%eth0"] = "bind EADDRNOTAVAIL fe80::5%eth0:5353";
+      await change(lo, eth0);
+      await clock.advanceWithJobs(1500);
+      refusals = {};
+      await clock.advanceWithJobs(500);
+      assert.deepEqual([ open(), refusedAt, retryTimers(), lines ], [ calledFor(lo, eth0), [0], 0, [] ]);
+    });
+
+    it("wait on one timer, however many are refused, and leave none once the server shuts down", async () => {
+      refusals[EVERY_ADDRESS] = "bind EADDRINUSE 0.0.0.0:5353";
+      await start("darwin", [ lo, eth0 ]);
+      assert.deepEqual([ refusedAt, retryTimers() ], [ [ 0, 0, 0 ], 1 ]);
+
+      server.shutdown();
+      assert.equal(clock.timerCount, 0);
+    });
+
+    // A socket can be refused at its bind or at its join, and a receiver at its bind alone, as when its address is still being checked for a duplicate. Some of the
+    // errors are silenced for a send, and none is here.
+    for (const [ what, platform, refuse, name, reason ] of [
+      [ "a socket whose bind is refused", "darwin", reason => refusals[EVERY_ADDRESS] = reason, "The IPv4 socket on eth0", "bind EADDRINUSE 0.0.0.0:5353" ],
+      [ "a socket whose join is refused", "darwin", reason => joinRefusals["192.0.2.5"] = reason, "The IPv4 socket on eth0", "addMembership EADDRNOTAVAIL" ],
+      [ "an IPv6 socket whose join is refused", "darwin", reason => joinRefusals["fe80::5%eth0"] = reason, "The IPv6 socket on eth0", "addMembership EADDRNOTAVAIL" ],
+      [ "a receiver", "linux", reason => refusals["192.0.2.5"] = reason, "The socket for packets sent directly to 192.0.2.5 on eth0",
+        "bind EADDRNOTAVAIL 192.0.2.5:5353" ],
+      [ "an IPv6 receiver", "linux", reason => refusals["fe80::5%eth0"] = reason, "The socket for packets sent directly to fe80::5 on eth0",
+        "bind EADDRNOTAVAIL fe80::5%eth0:5353" ],
+    ] satisfies [string, "darwin" | "linux", (reason: string) => void, string, string][]) {
+      it("are opened again until they stand as after a start, with a line when " + what + " fails twice and one when it opens (" + platform + ")", async () => {
+        const present = [what.includes("IPv6") ? eth0 : networkInterface("eth0", { ipv4: "192.0.2.5" })];
+
+        refuse(reason);
+        await start(platform, present);
+        assert.equal(bound, true);
+
+        await clock.advanceWithJobs(1999);
+        assert.deepEqual(lines, []);
+        await clock.advanceWithJobs(198001);
+        // The wait doubles from two seconds to a minute.
+        assert.deepEqual(refusedAt, [ 0, 2, 6, 14, 30, 62, 122, 182 ]);
+        assert.deepEqual(lines, ["warn: CIAO: " + name + " could not be opened. It is tried again until it is open. Reason: " + reason]);
+        assert.deepEqual([ openSockets().length, retryTimers() ], [ calledFor(...present).length - 1, 1 ]);
+
+        refusals = {};
+        joinRefusals = {};
+        await clock.advanceWithJobs(41999);
+        assert.equal(lines.length, 1);
+        await clock.advanceWithJobs(1);
+        assert.deepEqual([ open(), retryTimers() ], [ calledFor(...present), 0 ]);
+        assert.deepEqual(lines.slice(1), ["log: CIAO: " + name + " is open now."]);
+        assert.deepEqual((setTimeout as Mock<typeof setTimeout>).mock.calls.filter(call => (call.result as NodeJS.Timeout).hasRef()), []);
+
+        const { length } = kernel.opened;
+
+        await clock.advanceWithJobs(300000);
+        assert.equal(kernel.opened.length, length);
+      });
+    }
+
+    it("wait two seconds again after a change of the interfaces, which may be what a refused one waited for, and once none is refused", async () => {
+      refusals["192.0.2.5"] = "bind EADDRNOTAVAIL 192.0.2.5:5353";
+      await start("linux", [ lo, eth0 ]);
+      await clock.advanceWithJobs(70000);
+      await change(lo, eth0, eth1);
+      await clock.advanceWithJobs(7000);
+      assert.deepEqual(refusedAt, [ 0, 2, 6, 14, 30, 62, 70, 72, 76 ]);
+
+      refusals = {};
+      await clock.advanceWithJobs(20000);
+      assert.deepEqual([ open(), retryTimers(), lines.length ], [ calledFor(...interfaces), 0, 2 ]);
+
+      refusals["fe80::7%eth0"] = "bind EADDRNOTAVAIL fe80::7%eth0:5353";
+      refusedAt = [];
+      await change(lo, { ...eth0, ipv6: "fe80::7" }, eth1);
+      await clock.advanceWithJobs(6000);
+      assert.deepEqual(refusedAt, [ 97, 99, 103 ]);
+    });
+
+    it("wait for nothing once the last that was refused is open, though a change opened it ahead of the wait", async () => {
+      held.add("192.0.2.5");
+      refusals["192.0.2.5"] = "bind EADDRNOTAVAIL 192.0.2.5:5353";
+      await start("linux", [ lo, eth0 ]);
+
+      // The receiver is refused while the change still waits for the socket of the interface that came, and the change opens it again once that has bound.
+      held.add(EVERY_ADDRESS);
+      await change(lo, eth0, eth1);
+      kernel.opened.find(({ boundTo, type }) => boundTo === undefined && type === "udp4")!.finishBind();
+      assert.deepEqual([ refusedAt.length, retryTimers() ], [ 1, 1 ]);
+
+      refusals = {};
+      await finishBinds();
+      assert.deepEqual([ open(), lines, retryTimers() ], [ calledFor(...interfaces), [], 0 ]);
+    });
+
+    it("are waited for no longer once nothing calls for them, with a line where the failure had one, and are counted anew when they come back", async () => {
+      const gone = " is no longer needed. Its interface or its address is gone.";
+
+      refusals["192.0.2.5"] = "bind EADDRNOTAVAIL 192.0.2.5:5353";
+      await start("linux", [ lo, eth0 ]);
+      await change(lo);
+      assert.deepEqual([ lines, retryTimers() ], [ [], 0 ]);
+
+      await change(lo, eth0);
+      assert.deepEqual([ lines, retryTimers() ], [ [], 1 ]);
+      await clock.advanceWithJobs(2000);
+      assert.equal(lines.splice(0).length, 1);
+      await change(lo, { ...eth0, ipv4: "192.0.2.7" });
+      assert.deepEqual([ lines.splice(0), retryTimers() ], [ ["log: CIAO: The socket for packets sent directly to 192.0.2.5 on eth0" + gone], 0 ]);
+
+      joinRefusals["198.51.100.5"] = "addMembership ENODEV";
+      await change(lo, eth1);
+      await clock.advanceWithJobs(2000);
+      assert.equal(lines.splice(0).length, 1);
+      await change(lo);
+      assert.deepEqual([ lines, retryTimers() ], [ ["log: CIAO: The IPv4 socket on eth1" + gone], 0 ]);
+    });
+
+    it("give a receiver to none that is refused, and print no line for the receiver", async () => {
+      joinRefusals["192.0.2.5"] = "addMembership ENODEV";
+      await start("linux", [ lo, eth0 ]);
+      await clock.advanceWithJobs(2000);
+      assert.deepEqual(open(), calledFor(lo, networkInterface("eth0", { ipv6: "fe80::5" })));
+      assert.deepEqual(lines, ["warn: CIAO: The IPv4 socket on eth0 could not be opened. It is tried again until it is open. Reason: addMembership ENODEV"]);
+    });
+
+    it("say of a refused receiver that it is open, though its socket was closed and refused meanwhile", async () => {
+      const names = [ "The socket for packets sent directly to 192.0.2.5 on eth0", "The IPv4 socket on eth0" ];
+
+      refusals["192.0.2.5"] = "bind EADDRNOTAVAIL 192.0.2.5:5353";
+      await start("linux", [ lo, eth0 ]);
+      await clock.advanceWithJobs(2000);
+      joinRefusals["192.0.2.5"] = "addMembership ENODEV";
+      openSockets().find(({ sendsOn }) => sendsOn === "192.0.2.5")!.close();
+      await clock.advanceWithJobs(12000);
+      assert.deepEqual(lines.map(line => line.split(" could not")[0]), names.map(name => "warn: CIAO: " + name));
+
+      refusals = {};
+      joinRefusals = {};
+      await clock.advanceWithJobs(16000);
+      assert.deepEqual([ lines.slice(2), open() ], [ names.toReversed().map(name => "log: CIAO: " + name + " is open now."), calledFor(lo, eth0) ]);
+    });
+
+    /* Every moment a socket or its receiver can be at, from the start or on the way to being opened again, by what may end it there. Whatever does leaves what the
+     * interfaces call for and no more: no socket and no timer of the server's own once it shut down, no socket that is opened later on and no wait without an end.
+     */
+    const moments: [string, () => Promise<void>][] = [
+      [ "while the socket binds at the start", async () => {
+        held.add(EVERY_ADDRESS);
+        await start("linux", [ lo, eth0 ]);
+      } ],
+      [ "while its receiver binds at the start", async () => {
+        held.add("192.0.2.5");
+        await start("linux", [ lo, eth0 ]);
+      } ],
+      [ "while a refused socket waits to be opened again", async () => {
+        joinRefusals["192.0.2.5"] = "addMembership ENODEV";
+        await start("linux", [ lo, eth0 ]);
+      } ],
+      [ "while a refused socket binds again", async () => {
+        joinRefusals["192.0.2.5"] = "addMembership ENODEV";
+        await start("linux", [ lo, eth0 ]);
+        held.add(EVERY_ADDRESS);
+        await clock.advanceWithJobs(2000);
+      } ],
+      [ "while the receiver of a socket opened late binds", async () => {
+        joinRefusals["192.0.2.5"] = "addMembership ENODEV";
+        await start("linux", [ lo, eth0 ]);
+        joinRefusals = {};
+        held.add("192.0.2.5");
+        await clock.advanceWithJobs(2000);
+      } ],
+      [ "while a refused receiver waits to be opened again", async () => {
+        refusals["192.0.2.5"] = "bind EADDRNOTAVAIL 192.0.2.5:5353";
+        await start("linux", [ lo, eth0 ]);
+      } ],
+      [ "while a refused receiver binds again", async () => {
+        refusals["192.0.2.5"] = "bind EADDRNOTAVAIL 192.0.2.5:5353";
+        await start("linux", [ lo, eth0 ]);
+        held.add("192.0.2.5");
+        await clock.advanceWithJobs(2000);
+      } ],
+      [ "once a socket opened late stands", async () => {
+        joinRefusals["192.0.2.5"] = "addMembership ENODEV";
+        await start("linux", [ lo, eth0 ]);
+        joinRefusals = {};
+        await clock.advanceWithJobs(2000);
+        assert.deepEqual(open(), calledFor(lo, eth0));
+      } ],
+    ];
+
+    for (const [ moment, reach ] of moments) {
+      it("leave none open and no timer when the server shuts down " + moment, async () => {
+        await reach();
+        server.shutdown();
+        assert.equal(clock.timerCount, 0);
+
+        const { length } = kernel.opened;
+
+        await finishBinds();
+        await clock.advanceWithJobs(300000);
+        assert.deepEqual([ open(), clock.timerCount, kernel.opened.length, bound ], [ [], 0, length, true ]);
+      });
+
+      for (const [ event, ...present ] of [
+        [ "its interface goes", lo ], [ "its address goes", lo, networkInterface("eth0", { ipv6: "fe80::5" }) ],
+        [ "its address moves", lo, { ...eth0, ipv4: "192.0.2.7" } ],
+        [ "its interface is made again and its address moves", lo, { ...eth0, ipv4: "192.0.2.7", mac: "00:00:5e:00:53:02" } ],
+      ] satisfies [string, ...NetworkInterface[]][]) {
+        it("are those called for when " + event + " " + moment, async () => {
+          await reach();
+          await change(...present);
+          await finishBinds();
+          assert.deepEqual([ open(), retryTimers(), bound ], [ calledFor(...present), 0, true ]);
+
+          const { length } = kernel.opened;
+
+          await clock.advanceWithJobs(300000);
+          assert.equal(kernel.opened.length, length);
+        });
+      }
+    }
   });
 
   describe("sendQueryBroadcast aggregation", () => {
-    // Regression: the inner loop used results.concat(value) — concat returns a
-    // *new* array without mutating, so per-packet results were dropped. Empty
-    // results then short-circuited SendResultFailedRatio to 0, hiding total
-    // socket failure as a clean success.
+    // Whoever sends a query asks what the whole of it reached, however many packets that takes, so the results of every packet are handed on.
     it("accumulates per-packet results across multiple split packets", async () => {
       const server = makeBareServer();
       const packetA = {} as DNSPacket;
@@ -423,10 +850,7 @@ describe("MDNSServer", () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const results = await (server as any).sendQueryBroadcast({} as any, {} as any);
 
-      assert.equal(results.length, 4);
-      // SendResultFailedRatio must now see the real outcomes — old behaviour
-      // returned [] which silently rounded to 0.
-      assert.ok(SendResultFailedRatio(results) > 0);
+      assert.deepEqual(results, [ ...perPacketResults.get(packetA)!, ...perPacketResults.get(packetB)! ]);
 
       packetsSpy.mock.restore();
     });
@@ -444,7 +868,7 @@ describe("MDNSServer", () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const results = await (server as any).sendQueryBroadcast({} as any, {} as any);
 
-      assert.equal(SendResultFailedRatio(results), 1);
+      assert.deepEqual(results.map(({ status }: TimedSendResult) => status), [ "rejected", "rejected" ]);
 
       packetsSpy.mock.restore();
     });
@@ -466,8 +890,12 @@ describe("MDNSServer", () => {
     function serverHolding(socket: dgram.Socket): MDNSServer {
       const server = makeBareServer();
 
+      const open = { interfaceName: "lo0", sends: new Set(), socket };
+
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).sockets.set("lo0", socket);
+      (server as any).openSockets.set("lo0", open);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (server as any).sockets.set("lo0", open);
       return server;
     }
 
@@ -502,9 +930,17 @@ describe("MDNSServer", () => {
 
       assert.deepEqual(await server.send(packet, { address: "127.0.0.1", interface: "lo0", port: receiver.address().port }), { interface: "lo0", status: "fulfilled" });
       assert.deepEqual(await received, packet.encode());
-      assert.equal(sentPacketsMap(server).get("lo0")!.size, 1);
+      assert.equal(sentPacketsMap(server).size, 1);
 
       server.shutdown();
+    });
+
+    it("send() on a socket that the server closes in the same turn is rejected, where Node never calls back", async () => {
+      const server = serverHolding(await boundSocket());
+      const sending = server.send(packet, { address: "127.0.0.1", interface: "lo0", port: 9 });
+
+      server.shutdown();
+      assertRefused(await sending, /The socket closed before the packet was sent\./);
     });
 
     it("a broadcast over a closed socket is rejected for that socket", async () => {
@@ -512,6 +948,9 @@ describe("MDNSServer", () => {
       const server = serverHolding(socket);
 
       await new Promise<void>(resolve => socket.close(resolve));
+      Object.assign(server, {
+        advertiseFamilies: ["IPv4"], networkManager: { getInterfaceMap: () => new Map([[ "lo0", { ipv4: "127.0.0.1", loopback: true, mac: "", name: "lo0" } ]]) },
+      });
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const results: TimedSendResult[] = await (server as any).sendOnAllNetworksForService(packet, { advertisesOnInterface: () => true });
@@ -522,31 +961,36 @@ describe("MDNSServer", () => {
   });
 
   describe("a send whose socket reports that the host cannot be reached", () => {
-    // The host is out of reach while a network change waits to be noticed, and the next send works again, so the error is silenced and the send reads as done.
-    it("is fulfilled, and records no packet to be recognized when it loops back, as none went out", async () => {
+    // The host is out of reach while a network change waits to be noticed, and the next send works again, so the console hears nothing of it, whoever sent it.
+    it("is rejected with the error, prints nothing, and records no packet to be recognized when it loops back, as none went out", async () => {
+      const warn = mock.method(console, "warn", () => { /* capture */ });
       const server = makeBareServer();
       const packet = DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new AAAARecord("host.local.", "2001:db8::1")] })[0];
       const send = mock.fn((_message: Buffer, _port: number, _address: string, done: (error: Error) => void) => done(new Error("send EHOSTUNREACH 224.0.0.251:5353")));
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).sockets.set("eth0", { send });
+      (server as any).sockets.set("eth0", { sends: new Set(), socket: { send } });
 
-      assert.deepEqual(await server.send(packet, "eth0"), { interface: "eth0", status: "fulfilled" });
-      assert.equal(send.mock.callCount(), 1);
-      assert.equal(sentPacketsMap(server).size, 0);
+      const { reason, ...rest } = await server.send(packet, "eth0") as SendRejectedResult;
+
+      assert.deepEqual([ reason.message, rest ], [ "send EHOSTUNREACH 224.0.0.251:5353", { interface: "eth0", status: "rejected" } ]);
+      server.sendResponse(packet, "eth0");
+      await settle();
+      assert.deepEqual([ send.mock.callCount(), sentPacketsMap(server).size, warn.mock.callCount() ], [ 2, 0, 0 ]);
+      warn.mock.restore();
     });
   });
 
   describe("a datagram from source port 0", () => {
     it("reaches no handler, while the same bytes from a port that can be answered do", () => {
       const server = makeBareServer();
-      const handler = { handleQuery: mock.fn(), handleResponse: mock.fn() };
+      const handler = { handleNetworkChange: mock.fn(), handleQuery: mock.fn(), handleResponse: mock.fn() };
       const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("_hap._tcp.local.", QType.PTR)] }).encode();
       /* eslint-disable @typescript-eslint/no-explicit-any */
       (server as any).handler = handler;
       (server as any).networkManager = {
         getInterface: () => ({ name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1", ip4Netmask: "255.255.255.0" }),
-        isLoopbackNetaddressV4: () => false,
+        acceptsSource: () => true,
       };
       const receiveFrom = (port: number) => (server as any).handleMessage("eth0", query, { address: "192.0.2.9", family: "IPv4", port, size: query.length }, "IPv4");
       /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -556,6 +1000,36 @@ describe("MDNSServer", () => {
 
       receiveFrom(49152);
       assert.equal(handler.handleQuery.mock.callCount(), 1);
+    });
+  });
+
+  describe("a packet that belongs to another interface", () => {
+    afterEach(() => {
+      mock.reset();
+    });
+
+    it("reaches no handler and costs neither a hash nor a decode, while one of the interface's own costs both", () => {
+      const server = makeBareServer();
+      const handler = { handleNetworkChange: mock.fn(), handleQuery: mock.fn(), handleResponse: mock.fn() };
+      const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("_hap._tcp.local.", QType.PTR)] }).encode();
+      const decoded = mock.method(DNSPacket, "decode");
+      /* eslint-disable @typescript-eslint/no-explicit-any */
+      const hashed = mock.method(MDNSServer as any, "hashPacket");
+      (server as any).handler = handler;
+      (server as any).networkManager = { acceptsSource: (name: string, source: string) => name === "eth0" && source === "192.0.2.9", getInterface: () => ({}) };
+      const receiveOn = (name: string) => (server as any).handleMessage(name, query, { address: "192.0.2.9", family: "IPv4", port: 5353, size: query.length }, "IPv4");
+      /* eslint-enable @typescript-eslint/no-explicit-any */
+      const costs = (): number[] => [ hashed, decoded, handler.handleQuery ].map(spy => spy.mock.callCount());
+
+      // The hash is made only once the server has a packet of its own to compare with.
+      remember(server, Buffer.from([1]));
+      hashed.mock.resetCalls();
+
+      receiveOn("docker0");
+      assert.deepEqual(costs(), [ 0, 0, 0 ]);
+
+      receiveOn("eth0");
+      assert.deepEqual(costs(), [ 1, 1, 1 ]);
     });
   });
 
@@ -599,34 +1073,80 @@ describe("MDNSServer", () => {
         done();
       });
     });
+
+    it("tells the console once of a fault that an answer met, which is sent with no callback", async () => {
+      const warn = mock.method(console, "warn", () => { /* capture */ });
+      const server = makeBareServer();
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (server as any).send = mock.fn(async () => ({
+        status: "rejected",
+        interface: "eth7",
+        reason: new Error("send ENOBUFS"),
+      }));
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (server as any).sendResponse({}, "eth7");
+      await settle();
+      assert.deepEqual(warn.mock.calls.map(call => String(call.arguments[0]).split("\n")[0]),
+        ["Encountered MDNS socket error on socket 'eth7' : Error: send ENOBUFS"]);
+      warn.mock.restore();
+    });
   });
 
-  it("SendResultFailedRatio", () => {
-    assert.equal(SendResultFailedRatio([
-      { status: "fulfilled", interface: "eth0"},
-      { status: "fulfilled", interface: "eth0"},
-      { status: "fulfilled", interface: "eth0"},
-      { status: "fulfilled", interface: "eth0"},
-      { status: "fulfilled", interface: "eth0"},
-    ]), 0);
+  /* The sockets a service's packets go out on are those its interfaces call for, one that is not open among them. A broadcast reached a network when one of them off
+   * the loopback sent it, or the loopback's where that is all there is.
+   */
+  describe("what a broadcast reached", () => {
+    const interfaces = [
+      { ipv4: "127.0.0.1", ipv6: "fe80::1", loopback: true, name: "lo" }, { ipv4: "192.0.2.5", ipv6: "fe80::5", loopback: false, name: "eth0" },
+      { ipv6: "fe80::6", loopback: false, name: "eth1" },
+    ].map(present => ({ mac: "00:00:5e:00:53:01", ...present })) satisfies NetworkInterface[];
+    const sent = (name: string): TimedSendResult => ({ interface: name, status: "fulfilled" });
+    const failed = (name: string, message = "send ENETUNREACH"): TimedSendResult => ({ interface: name, reason: new Error(message), status: "rejected" });
 
-    assert.equal(SendResultFailedRatio([
-      { status: "rejected", interface: "eth0", reason: new Error()},
-      { status: "fulfilled", interface: "eth0"},
-      { status: "rejected", interface: "eth0", reason: new Error()},
-      { status: "fulfilled", interface: "eth0"},
-      { status: "timeout", interface: "eth0"},
-    ]), 0.6);
+    function serverOn(present: NetworkInterface[], advertiseFamilies: string[] = [ "IPv4", "IPv6" ]): MDNSServer {
+      return Object.assign(makeBareServer(), { advertiseFamilies, networkManager: { getInterfaceMap: () => new Map(present.map(held => [ held.name, held ])) } });
+    }
 
-    assert.equal(SendResultFailedRatio([
-      { status: "rejected", interface: "eth0", reason: new Error()},
-      { status: "rejected", interface: "eth0", reason: new Error()},
-      { status: "timeout", interface: "eth0"},
-      { status: "rejected", interface: "eth0", reason: new Error()},
-      { status: "rejected", interface: "eth0", reason: new Error()},
-    ]), 1);
+    it("is asked of the sockets called for, open or not, on the interfaces the service is advertised on", () => {
+      const names = (server: MDNSServer, advertised: string[]): string[] =>
+        server.socketNamesFor({ advertisesOnInterface: (name: string) => advertised.includes(name.split("/")[0]) } as CiaoService);
 
-    assert.equal(SendResultFailedRatio([]), 0);
+      assert.deepEqual(names(serverOn(interfaces), [ "lo", "eth0", "eth1" ]), [ "lo", "lo/6", "eth0", "eth0/6", "eth1/6" ]);
+      assert.deepEqual(names(serverOn(interfaces, ["IPv4"]), [ "lo", "eth0", "eth1" ]), [ "lo", "eth0" ]);
+      assert.deepEqual([ names(serverOn(interfaces), ["eth1"]), names(serverOn(interfaces), ["eth5"]) ], [ ["eth1/6"], [] ]);
+    });
+
+    for (const [ what, reached, results ] of [
+      [ "each interface", true, [ sent("lo"), sent("eth0") ] ],
+      [ "one interface off the loopback and not another", true, [ sent("lo"), failed("eth0"), sent("eth1/6") ] ],
+      [ "the loopback alone, where there is no other", true, [ sent("lo"), failed("lo/6") ] ],
+      [ "the loopback alone, while another failed", false, [ sent("lo"), failed("eth0") ] ],
+      [ "the loopback alone, while another timed out", false, [ sent("lo"), sent("lo/6"), { interface: "eth0", status: "timeout" } ] ],
+      [ "no interface, as each failed", false, [ failed("lo"), failed("eth0") ] ], [ "no interface, as there is none", false, [] ],
+    ] satisfies [string, boolean, TimedSendResult[]][]) {
+      it("is " + (reached ? "a" : "no") + " network when it left on " + what, () => {
+        assert.equal(serverOn(interfaces).reachedNetwork(results), reached);
+      });
+    }
+
+    it("is told by its failure, with what each interface gave or that there was none", () => {
+      const results = [ sent("lo"), failed("eth0") ];
+      const failure = broadcastFailure("The probe", results);
+
+      assert.equal(failure.message, "The probe reached no network (1/2):\n- Failed to send packet on interface eth0: send ENETUNREACH");
+      assert.equal(failure.cause, results);
+      assert.equal(broadcastFailure("The probe", []).message,
+        "The probe reached no network: there is no interface to send on yet, or none with an address that the service is restricted to.");
+    });
+
+    it("is a fault to report when a send timed out or met an error the network being away does not explain", () => {
+      const reasons = [ "EADDRNOTAVAIL", "EHOSTDOWN", "EHOSTUNREACH", "EINVAL", "ENETDOWN", "ENETUNREACH", "EPERM", "ENOBUFS" ];
+
+      assert.deepEqual(reasons.filter(reason => isFaultToReport(failed("eth0", "send " + reason))), ["ENOBUFS"]);
+      assert.equal(isFaultToReport({ interface: "eth0", reason: new InterfaceNotFoundError("The socket is not open."), status: "rejected" }), false);
+      assert.deepEqual([ isFaultToReport({ interface: "eth0", status: "timeout" }), isFaultToReport(sent("eth0")) ], [ true, false ]);
+    });
   });
 
   describe("hashPacket", () => {
@@ -652,67 +1172,74 @@ describe("MDNSServer", () => {
     });
   });
 
-  describe("sentPackets loopback suppression", () => {
-    it("matches a previously maintained packet exactly once", () => {
+  describe("the packets a server knows for its own", () => {
+    beforeEach(() => {
+      clock = new FakeClock();
+    });
+
+    afterEach(() => {
+      mock.reset();
+    });
+
+    it("are those it sent, however often one comes back, until five seconds have passed", () => {
       const server = makeBareServer();
       const packet = Buffer.from([1, 2, 3, 4, 5]);
 
-      maintain(server, "eth0", packet);
-      assert.equal(check(server, "eth0", packet), true);
-      // A second loopback of the same packet must not be silenced — we only sent it once.
-      assert.equal(check(server, "eth0", packet), false);
+      remember(server, packet);
+      assert.deepEqual([ packet, packet, packet ].map(copy => isOwn(server, copy)), [ true, true, true ]);
+
+      clock.advance(4999);
+      assert.equal(isOwn(server, packet), true);
+
+      clock.advance(1);
+      assert.equal(isOwn(server, packet), false);
     });
 
-    it("returns false for a packet never sent on that interface", () => {
+    it("do not include one it never sent", () => {
       const server = makeBareServer();
-      assert.equal(check(server, "eth0", Buffer.from([9, 9, 9])), false);
+
+      remember(server, Buffer.from([1]));
+      assert.equal(isOwn(server, Buffer.from([9, 9, 9])), false);
     });
 
-    it("preserves duplicate-packet semantics (two sends -> two matches)", () => {
-      // Regression guard: if the store collapses duplicates to a single key/timestamp,
-      // the second loopback of a rapidly-repeated packet would be handed to the handler
-      // as if it were a legitimate incoming query.
+    it("are kept from the last time each was sent, as a probe goes out three times with the same bytes", () => {
       const server = makeBareServer();
       const packet = Buffer.from([0xde, 0xad, 0xbe, 0xef]);
 
-      maintain(server, "eth0", packet);
-      maintain(server, "eth0", packet);
+      remember(server, packet);
+      clock.advance(3000);
+      remember(server, packet);
 
-      assert.equal(check(server, "eth0", packet), true);
-      assert.equal(check(server, "eth0", packet), true);
-      assert.equal(check(server, "eth0", packet), false);
+      clock.advance(MDNSServer.SENT_PACKETS_TTL - 1);
+      assert.equal(isOwn(server, packet), true);
+
+      clock.advance(1);
+      assert.equal(isOwn(server, packet), false);
     });
 
-    it("isolates tracking per interface", () => {
-      const server = makeBareServer();
-      const packet = Buffer.from([7, 7, 7]);
-
-      maintain(server, "eth0", packet);
-      assert.equal(check(server, "eth1", packet), false);
-      assert.equal(check(server, "eth0", packet), true);
-    });
-
-    it("removes the hash key once its timestamp array is drained", () => {
+    it("cost no hash of a packet heard while there are none", () => {
       const server = makeBareServer();
       const packet = Buffer.from([1, 2, 3]);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const hashed = mock.method(MDNSServer as any, "hashPacket");
 
-      maintain(server, "eth0", packet);
-      const ifaceMap = sentPacketsMap(server).get("eth0")!;
-      assert.equal(ifaceMap.size, 1);
+      assert.equal(isOwn(server, packet), false);
+      assert.equal(hashed.mock.callCount(), 0);
 
-      check(server, "eth0", packet);
-      assert.equal(ifaceMap.size, 0);
+      remember(server, packet);
+      clock.advance(MDNSServer.SENT_PACKETS_TTL);
+      hashed.mock.resetCalls();
+      assert.equal(isOwn(server, packet), false);
+      assert.equal(hashed.mock.callCount(), 0);
     });
 
-    it("silences our own packet looped back to an interface's IPv6 socket", () => {
-      // A packet sent on the IPv6 socket is kept under "<name>/6", while the socket hands what it
-      // receives on with the interface's own name. Unsilenced, an announcement comes back as
-      // another host's, and a service with an empty TXT record takes its own TXT for a conflict.
+    it("reach no handler from an interface's IPv6 socket, while another host's do", () => {
       const server = makeBareServer();
-      const handler = { handleQuery: mock.fn(), handleResponse: mock.fn() };
+      const handler = { handleNetworkChange: mock.fn(), handleQuery: mock.fn(), handleResponse: mock.fn() };
       /* eslint-disable @typescript-eslint/no-explicit-any */
       (server as any).handler = handler;
       (server as any).networkManager = {
+        acceptsSource: () => true,
         getInterface: () => ({ name: "eth0", loopback: false, mac: "00:00:00:00:00:00", ipv6: "fe80::1" }),
       };
       const ours = DNSPacket.createDNSResponsePacketsFromRRSet({
@@ -726,7 +1253,7 @@ describe("MDNSServer", () => {
       );
       /* eslint-enable @typescript-eslint/no-explicit-any */
 
-      maintain(server, "eth0/6", ours);
+      remember(server, ours);
       receive(ours);
       assert.equal(handler.handleResponse.mock.callCount(), 0);
 
@@ -743,21 +1270,14 @@ describe("MDNSServer", () => {
       mock.reset();
     });
 
-    it("evicts unmatched entries once they exceed SENT_PACKETS_TTL", () => {
+    it("drops the entries that have lapsed", () => {
       const server = makeBareServer();
-      const packet = Buffer.from([1, 2, 3]);
 
-      maintain(server, "eth0", packet);
-      assert.equal(sentPacketsMap(server).get("eth0")!.size, 1);
+      remember(server, Buffer.from([1, 2, 3]));
+      assert.equal(sentPacketsMap(server).size, 1);
 
-      // One full TTL gets the cleanup pass to fire; a hair beyond TTL makes every
-      // recorded timestamp strictly older than the cutoff.
-      clock.advance(MDNSServer.SENT_PACKETS_TTL + 1);
-
-      assert.equal(sentPacketsMap(server).get("eth0")!.size, 0);
-      // The previously-tracked packet must no longer be silenced — if it arrived now
-      // it is a genuine external packet as far as we can tell.
-      assert.equal(check(server, "eth0", packet), false);
+      clock.advance(MDNSServer.SENT_PACKETS_TTL);
+      assert.equal(sentPacketsMap(server).size, 0);
     });
 
     it("reschedules itself while younger entries remain", () => {
@@ -765,82 +1285,29 @@ describe("MDNSServer", () => {
       const oldPacket = Buffer.from([1]);
       const youngPacket = Buffer.from([2]);
 
-      maintain(server, "eth0", oldPacket);
+      remember(server, oldPacket);
       // Age the first entry partway through its TTL, then record a second packet.
       clock.advance(MDNSServer.SENT_PACKETS_TTL / 2);
-      maintain(server, "eth0", youngPacket);
+      remember(server, youngPacket);
 
-      // First cleanup fires at t = TTL: oldPacket is now past its cutoff, youngPacket
-      // is half-expired and should survive.
-      clock.advance(MDNSServer.SENT_PACKETS_TTL / 2 + 1);
-      const ifaceMap = sentPacketsMap(server).get("eth0")!;
-      assert.equal(ifaceMap.has(hashPacket(oldPacket)), false);
-      assert.equal(ifaceMap.has(hashPacket(youngPacket)), true);
+      // First cleanup fires at t = TTL: oldPacket has lapsed, youngPacket is half-expired and should survive.
+      clock.advance(MDNSServer.SENT_PACKETS_TTL / 2);
+      assert.deepEqual([...sentPacketsMap(server).keys()], [hashPacket(youngPacket)]);
 
       // Advance past the reschedule so the remaining entry also expires.
       clock.advance(MDNSServer.SENT_PACKETS_TTL);
-      assert.equal(ifaceMap.size, 0);
+      assert.equal(sentPacketsMap(server).size, 0);
     });
 
     it("stops rescheduling once the store is drained", () => {
       const server = makeBareServer();
-      maintain(server, "eth0", Buffer.from([1]));
+      remember(server, Buffer.from([1]));
 
-      clock.advance(MDNSServer.SENT_PACKETS_TTL + 1);
-      assert.equal(sentPacketsMap(server).get("eth0")!.size, 0);
+      clock.advance(MDNSServer.SENT_PACKETS_TTL);
+      assert.equal(sentPacketsMap(server).size, 0);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       assert.equal((server as any).sentPacketsCleanupTimer, undefined);
       assert.equal(clock.timerCount, 0);
-    });
-  });
-
-  describe("bindSocket - interface with no address for the family", () => {
-    /**
-     * A dual-stack host routinely has interfaces carrying only one family, and
-     * the bind path treats that as normal - it closes the socket and resolves.
-     * It must therefore not write to the console: it fires once per interface
-     * per family at bind time and again on every network change, so on a
-     * healthy default start it would print several times, which is what broke
-     * quiet-console consumers in #72.
-     */
-    it("reports a missing address through debug, not the console", async () => {
-      const server = makeBareServer();
-      const networkInterface = { name: "en0", loopback: false, mac: "00:00:00:00:00:00" };
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).networkManager = { getInterface: () => networkInterface };
-      let closed = false;
-      const socket = {
-        once: () => socket,
-        on: () => socket,
-        removeListener: () => socket,
-        setRecvBufferSize: () => { /* no-op */ },
-        close: () => {
-          closed = true;
-        },
-        bind: (port: number, callback: () => void) => callback(),
-      };
-
-      const logSpy = mock.method(console, "log", () => { /* capture */ });
-      const warnSpy = mock.method(console, "warn", () => { /* capture */ });
-
-      try {
-        // "IPv4" is the value of IPFamily.IPv4.
-        /* eslint-disable @typescript-eslint/no-explicit-any */
-        await (server as any).bindSocket(
-          socket as any,
-          networkInterface as any,
-          "IPv4" as any,
-        );
-        /* eslint-enable @typescript-eslint/no-explicit-any */
-
-        assert.equal(logSpy.mock.callCount(), 0);
-        assert.equal(warnSpy.mock.callCount(), 0);
-        // The socket is still cleaned up - going quiet must not mean doing less.
-        assert.equal(closed, true);
-      } finally {
-        logSpy.mock.restore();
-        warnSpy.mock.restore();
-      }
     });
   });
 
@@ -851,76 +1318,40 @@ describe("MDNSServer", () => {
 
     for (const loopbackFirst of [true, false]) {
       it(`delivers direct LAN and local questions on Linux (loopback first: ${loopbackFirst})`, async () => {
-        const lan = { name: "uplink", loopback: false, ipv4: "192.0.2.1", ip4Netmask: "255.255.255.0" };
+        const lan = { name: "uplink", loopback: false, ipv4: "192.0.2.1", ip4Netmask: "255.255.255.0", ipv4Netaddress: "192.0.2.0" };
         const local = { name: "local", loopback: true, ipv4: "127.0.0.1", ip4Netmask: "255.0.0.0", ipv4Netaddress: "127.0.0.0" };
         const interfaces = new Map((loopbackFirst ? [local, lan] : [lan, local]).map(iface => [iface.name, iface]));
         const handleQuery = mock.fn();
-        const server = makeBareServer();
-        Object.assign(server, {
-          handler: { handleQuery },
-          advertiseFamilies: ["IPv4"],
-          networkManager: {
-            shutdown: mock.fn(),
-            waitForInit: () => Promise.resolve(),
-            getInterfaceMap: () => interfaces,
-            getInterface: (name: string) => interfaces.get(name),
-            isLoopbackNetaddressV4: (address: string) => address === local.ipv4Netaddress,
-          },
-        });
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        mock.method(NetworkManager.prototype as any, "getCurrentNetworkInterfaces", async () => interfaces);
+        const server = new MDNSServer({ handleNetworkChange: mock.fn(), handleQuery, handleResponse: mock.fn() });
 
-        // Linux delivers direct unicast to the most recently bound wildcard socket.
-        const receivers = new Map<string, dgram.Socket>();
+        const kernel = new FakeKernel({ delivery: "linux" });
         mock.method(os, "platform", () => "linux");
-        mock.method(dgram, "createSocket", () => {
-          const socket = Object.assign(new EventEmitter(), {
-            bind: (_port: number, address: string | (() => void), done?: () => void) => {
-              const key = typeof address === "string" ? address : "*";
-              receivers.set(key, socket);
-              if (typeof address === "function") {
-                address();
-              } else {
-                done?.();
-              }
-            },
-            close: () => socket.emit("close"),
-            setRecvBufferSize: mock.fn(), addMembership: mock.fn(), setMulticastInterface: mock.fn(),
-            setTTL: mock.fn(), setMulticastTTL: mock.fn(), setMulticastLoopback: mock.fn(),
-          }) as unknown as dgram.Socket;
-          return socket;
-        });
         await server.bind();
         assert.deepEqual(new Set(server.getBoundInterfaceNames()), new Set(interfaces.keys()));
         const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("test._hap._tcp.local", QType.SRV, true)] });
         for (const [destination, source] of [[lan.ipv4, "192.0.2.2"], [local.ipv4, local.ipv4]]) {
-          const receiver = receivers.get(destination) ?? receivers.get("*")!;
-          receiver.emit("message", query.encode(), { address: source, port: 5353 });
+          kernel.direct(query.encode(), { address: source }, destination);
         }
         assert.deepEqual(handleQuery.mock.calls.map(call => call.arguments[1].interface), [lan.name, local.name]);
         server.shutdown();
       });
     }
 
-    it("binds each advertised family of each interface through bindInterface and leaves the server bound", async () => {
-      const networkInterface = { name: "en0", loopback: false, mac: "00:00:00:00:00:00", ipv4: "192.168.1.2", ipv6: "fe80::1" };
-      const server = makeBareServer();
-      /* eslint-disable @typescript-eslint/no-explicit-any */
-      (server as any).bound = false;
-      (server as any).advertiseFamilies = ["IPv4", "IPv6"];
-      (server as any).networkManager = {
-        waitForInit: () => Promise.resolve(),
-        getInterfaceMap: () => new Map([[networkInterface.name, networkInterface]]),
-        getInterface: () => networkInterface,
+    it("asks for IPv6 alone on an IPv6 socket, and on no IPv4 one, which Node refuses to bind with it", async () => {
+      const en0 = {
+        name: "en0", loopback: false, mac: "00:00:5e:00:53:01", ip4Netmask: "255.255.255.0", ipv4: "192.0.2.1", ipv4Netaddress: "192.0.2.0", ipv6: "fe80::1",
       };
-      mock.method(server as any, "createDgramSocket", () => ({}));
-      const bindSocket = mock.method(server as any, "bindSocket", async () => undefined);
-      const bindInterface = mock.method(server as any, "bindInterface");
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      mock.method(NetworkManager.prototype as any, "getCurrentNetworkInterfaces", async () => new Map([[ en0.name, en0 ]]));
+      const kernel = new FakeKernel();
+      const server = new MDNSServer({ handleNetworkChange: mock.fn(), handleQuery: mock.fn(), handleResponse: mock.fn() }, { advertiseIpv6: true });
 
       await server.bind();
-
-      assert.deepEqual(bindInterface.mock.calls.map((call: any) => call.arguments), [["en0", "IPv4"], ["en0", "IPv6"]]);
-      assert.equal(bindSocket.mock.callCount(), 2);
-      assert.equal((server as any).bound, true);
-      /* eslint-enable @typescript-eslint/no-explicit-any */
+      assert.deepEqual(new Set(kernel.sockets.map(({ ipv6Only, type }) => type + ", IPv6 alone: " + ipv6Only)),
+        new Set([ "udp4, IPv6 alone: false", "udp6, IPv6 alone: true" ]));
+      server.shutdown();
     });
   });
 
@@ -962,18 +1393,7 @@ describe("MDNSServer", () => {
 
     it("closes a socket whose bind completes after shutdown", async () => {
       const server = makeServer(() => Promise.resolve());
-      let finishBind!: () => void;
-      const socket = {
-        on: () => socket,
-        once: () => socket,
-        removeListener: () => socket,
-        bind: (port: number, callback: () => void) => {
-          finishBind = callback;
-        },
-        close: mock.fn(),
-        setRecvBufferSize: mock.fn(),
-        addMembership: mock.fn(),
-      };
+      const socket = new FakeSocket({ holdBind: () => true });
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       mock.method(dgram, "createSocket", () => socket as any);
 
@@ -981,7 +1401,7 @@ describe("MDNSServer", () => {
       // let bind() get past waitForInit() and start binding the socket
       await new Promise(resolve => setImmediate(resolve));
       server.shutdown();
-      finishBind();
+      socket.finishBind();
       await bound;
 
       assert.ok(socket.close.mock.callCount() > 0);
@@ -989,102 +1409,6 @@ describe("MDNSServer", () => {
       assert.deepEqual(Array.from(server.getBoundInterfaceNames()), []);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       assert.equal((server as any).bound, false);
-    });
-  });
-
-  describe("IPv6 multicast membership - joined on the socket's own interface", () => {
-    /**
-     * A link-local address carries no scope by itself, so a membership joined by it alone is joined
-     * at scope 0: the kernel picks the default multicast interface, which may be another one (a
-     * loopback socket ends up on the Wi-Fi interface), or refuses with EADDRNOTAVAIL where there is
-     * none. The zone names the interface, as setMulticastInterface already does.
-     */
-    function membershipSocket() {
-      const calls = {
-        addMembership: [] as string[][],
-        dropMembership: [] as string[][],
-        setMulticastInterface: [] as string[][],
-      };
-      const socket = {
-        calls,
-        once: () => socket,
-        on: () => socket,
-        removeListener: () => socket,
-        setRecvBufferSize: () => { /* no-op */ },
-        setMulticastInterface: (...args: string[]) => {
-          calls.setMulticastInterface.push(args);
-        },
-        setMulticastTTL: () => { /* no-op */ },
-        setTTL: () => { /* no-op */ },
-        setMulticastLoopback: () => { /* no-op */ },
-        close: () => { /* no-op */ },
-        bind: (port: number, callback: () => void) => callback(),
-        addMembership: (...args: string[]) => {
-          calls.addMembership.push(args);
-        },
-        dropMembership: (...args: string[]) => {
-          calls.dropMembership.push(args);
-        },
-      };
-      return socket;
-    }
-
-    it("joins the IPv6 group on the interface the socket is bound for", async () => {
-      const server = makeBareServer();
-      const socket = membershipSocket();
-      const networkInterface = { name: "eth0", loopback: false, mac: "00:00:00:00:00:00", ipv6: "fe80::1" };
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).networkManager = { getInterface: () => networkInterface };
-
-      // "IPv6" is the value of IPFamily.IPv6.
-      /* eslint-disable @typescript-eslint/no-explicit-any */
-      await (server as any).bindSocket(
-        socket as any,
-        networkInterface as any,
-        "IPv6" as any,
-      );
-      /* eslint-enable @typescript-eslint/no-explicit-any */
-
-      assert.deepEqual(socket.calls.addMembership, [[MDNSServer.MULTICAST_IPV6, "fe80::1%eth0"]]);
-    });
-
-    it("keeps joining the IPv4 group by the interface's address", async () => {
-      const server = makeBareServer();
-      const socket = membershipSocket();
-      const networkInterface = { name: "eth0", loopback: false, mac: "00:00:00:00:00:00", ipv4: "192.0.2.1" };
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).networkManager = { getInterface: () => networkInterface };
-
-      /* eslint-disable @typescript-eslint/no-explicit-any */
-      await (server as any).bindSocket(
-        socket as any,
-        networkInterface as any,
-        "IPv4" as any,
-      );
-      /* eslint-enable @typescript-eslint/no-explicit-any */
-
-      assert.deepEqual(socket.calls.addMembership, [[MDNSServer.MULTICAST_IPV4, "192.0.2.1"]]);
-    });
-
-    it("drops and joins again on the interface when its link-local address changes", () => {
-      const server = makeBareServer();
-      const socket = membershipSocket();
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).sockets.set("eth0/6", socket);
-      const update: NetworkUpdate = {
-        changes: [{
-          name: "eth0",
-          outdatedIpv6: "fe80::1",
-          updatedIpv6: "fe80::2",
-        }],
-      };
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).handleUpdatedNetworkInterfaces(update);
-
-      assert.deepEqual(socket.calls.dropMembership, [[MDNSServer.MULTICAST_IPV6, "fe80::1%eth0"]]);
-      assert.deepEqual(socket.calls.addMembership, [[MDNSServer.MULTICAST_IPV6, "fe80::2%eth0"]]);
-      assert.deepEqual(socket.calls.setMulticastInterface, [["fe80::2%eth0"]]);
     });
   });
 });

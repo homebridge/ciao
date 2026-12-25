@@ -13,9 +13,10 @@ import { TXTRecord } from "./coder/records/TXTRecord.ts";
 import { ResourceRecord } from "./coder/ResourceRecord.ts";
 import { SERVICE_TYPE_ENUMERATION_NAME } from "./dns-sd.ts";
 import { Protocol } from "./Protocol.ts";
-import type { InterfaceName, IPAddress, NetworkUpdate } from "./NetworkManager.ts";
+import type { InterfaceAddress, NetworkChange } from "./MDNSServer.ts";
+import type { InterfaceName, IPAddress } from "./NetworkManager.ts";
 import { NetworkManager } from "./NetworkManager.ts";
-import { Announcer } from "./responder/Announcer.ts";
+import type { Announcer } from "./responder/Announcer.ts";
 import { ServiceState } from "./ServiceState.ts";
 import { dnsLowerCase } from "./util/dns-equal.ts";
 import { escapeLabel, splitLabels, splitRelativeName, wireLength } from "./util/dns-labels.ts";
@@ -355,11 +356,25 @@ export class CiaoService extends EventEmitter {
 
   private txt: Buffer[];
   /**
-   * Whether the TXT set is still owed an announcing step (RFC 6762 8.4). A change of the set raises it, a silent one included, the {@link Announcer} lowers it
-   * when the first packet of a step carries the set, and the {@link Responder} raises it again when the step of an update fails.
+   * Whether the TXT set is still owed an announcing step (RFC 6762 8.4). A change of the set raises it, a silent one included. The {@link Announcer} lowers it with
+   * each packet of a step that carries the set, until one of them has reached a network, and the {@link Responder} raises it again when the step of an update fails.
    * @private
    */
   txtUnannounced = true;
+  /**
+   * Whether an address the service published went since every record was last announced, so other hosts may still hold it (RFC 6762 8.4). The service raises it at
+   * the change that takes the address. The {@link Announcer} lowers it with each packet of a step that carries every record, until one of them has reached a network,
+   * and the {@link Responder} raises it again when such a step fails.
+   * @private
+   */
+  addressesUnannounced = false;
+  /**
+   * When the {@link Announcer} last sent a packet that announced records of the service, an update's among them, so that it can keep the second between two such packets
+   * (RFC 6762 6) where the {@link Responder} asks for it. A goodbye does not count. Other hosts keep a withdrawn record for one more second (RFC 6762 10.1), and an
+   * announcement that waited as long after the goodbye would come as they let go of it.
+   * @private
+   */
+  lastAnnouncedAt = -Infinity;
 
   /**
    * this field is entirely controlled by the Responder class
@@ -387,6 +402,11 @@ export class CiaoService extends EventEmitter {
    * Responder without passing through {@link advertise}, find it still set.
    */
   private advertisementIntent = false;
+  /**
+   * Whether the listeners are still to be told of a rename after a conflict. {@link incrementName} raises it and {@link informAboutNameUpdates} lowers it. It is kept
+   * here and not by the Prober that renamed the service, as a probe that fails after the rename is tried again by another one.
+   */
+  private renameUntold = false;
 
   /**
    * Constructs a new service. Please use {@link Responder.createService} to create new service.
@@ -505,9 +525,10 @@ export class CiaoService extends EventEmitter {
    *  - The service name (and hostname) will be probed unique on all interfaces (as defined in RFC 6762 8.1).
    *  - Once probed unique the service will be announced (as defined in RFC 6762 8.3).
    *
-   *  The returned promise resolves once the service was probed unique and its announcement has started. A probe query that could not be sent
-   *  is retried after a delay, and the promise resolves once a retry gets through. It also resolves, without announcing, when the advertisement
-   *  is withdrawn first: by {@link end}, by {@link destroy} or by the shutdown of the Responder. A second call while the service is still probing
+   *  The returned promise resolves once the service was probed unique and its announcement has started. A probe that left this host on no interface is tried
+   *  again every two seconds, and the promise of a single call stays pending until one gets through, for as long as that takes when the interfaces the service is
+   *  restricted to are not there. The loopback counts where there is no other interface to send on. The promise also resolves, without announcing, when the
+   *  advertisement is withdrawn first: by {@link end}, by {@link destroy} or by the shutdown of the Responder. A second call while the service is still probing
    *  resolves once that probing, and any advertisement queued behind it, has settled. The promise rejects when the service is already announced.
    */
   public advertise(): Promise<void> {
@@ -691,8 +712,7 @@ export class CiaoService extends EventEmitter {
     assert(txt, "txt cannot be undefined");
 
     const updated = CiaoService.txtBuffersFromRecord(txt);
-    // In any other state the records are not in use, and the probe or the announcement ahead builds them with the set held by then.
-    const recordsInUse = this.serviceState === ServiceState.ANNOUNCED || this.serviceState === ServiceState.ANNOUNCING;
+    const recordsInUse = this.recordsInUse();
 
     if (!new TXTRecord(this.fqdn, updated).dataEquals(new TXTRecord(this.fqdn, this.txt))) {
       debug("[%s] Updating txt record%s...", this.name, silent? " silently": "");
@@ -774,53 +794,25 @@ export class CiaoService extends EventEmitter {
   }
 
   /**
-   * @param networkUpdate
-   * @private
+   * Builds the records anew for the interfaces as they are now, and asks for no more than the change calls for.
+   *
+   * An interface the service is advertised on, or an address it publishes, that is new has it published again. Whether its name is still its own there is not
+   * known, so it is probed (RFC 6762 8), and on every interface, which keeps it the same name on all of them. An address it published that went is told of by
+   * announcing the records without it, with no probe, as the name was its own all along (RFC 6762 8.4). Anything else is no concern of other hosts, an interface
+   * that went among it, as nothing can be sent there.
+   *
+   * @param change - What the sockets of the server stand for now that they did not before.
+   * @private called by the {@link Responder} for a service that is announced, announcing or being probed
    */
-  handleNetworkInterfaceUpdate(networkUpdate: NetworkUpdate): void {
+  handleNetworkInterfaceUpdate(change: NetworkChange): void {
     assert(!this.destroyed, "Cannot update network of destroyed service!");
-    // this will currently only be called when service is ANNOUNCED or in ANNOUNCING state
-
-    // An announcement of a service that stays announced need not carry the records a network change touches, so the change is handled as on any announced
-    // service, and the republish it leads to takes that announcement over.
-    if (!this.isAnnounced()) {
-      if (this.serviceState === ServiceState.ANNOUNCING) {
-        this.rebuildServiceRecords();
-
-        if (this.currentAnnouncer!.hasSentLastAnnouncement()) {
-          // if the announcer hasn't sent the last announcement, the above call of rebuildServiceRecords will
-          // result in updated records on the next announcement. Otherwise, we still need to announce the updated records
-          this.currentAnnouncer!.awaitAnnouncement().then(() => {
-            // A destroy() can land in the promise jobs between the end of the announcement and this one, and it leaves no records to update.
-            if (!this.destroyed) {
-              this.handleNetworkInterfaceUpdate(networkUpdate);
-            }
-          }, reason => {
-            // A cancelled announcement gave way to whatever cancelled it, and a failed one is handled by the code that started it, so neither leaves the
-            // change anything to do.
-            if (reason !== Announcer.CANCEL_REASON) {
-              debug("[%s] The announcement a network change waited on failed: %s", this.name, reason);
-            }
-          });
-        }
-      }
-
-      return; // service records are rebuilt short before the 'announce' step
-    }
-
-    // we don't care about removed interfaces. We can't send goodbye records on a non-existing interface
 
     this.rebuildServiceRecords();
-    // records for a removed interface are now no longer present after the call above
-    // records for a new interface got now built by the call above
 
-    if (networkUpdate.added || networkUpdate.changes) {
-      // a new network interface got added. We must return into probing state,
-      // as we don't know if we still own uniqueness for our service name on the new network.
-      // To make things easy and keep the SAME name on all networks, we probe on ALL interfaces.
+    const { appeared, gained, lost } = change;
+    const publishes = ({ address, interfaceName }: InterfaceAddress): boolean => this.publishes(interfaceName, address);
 
-      // at this moment the new socket won't be bound. Though probing steps are delayed,
-      // thus, when sending the first request, the socket will be bound, and we don't need to wait here
+    if (appeared.some(name => this.advertisesOnInterface(name)) || gained.some(publishes)) {
       this.emit(InternalServiceEvent.REPUBLISH, error => {
         if (error) {
           // The Responder retries a failed advertisement itself and hands a republish no error. Should one ever arrive it is reported here, and what
@@ -828,6 +820,10 @@ export class CiaoService extends EventEmitter {
           console.warn(`CIAO: [${this.fqdn}] Failed to re-announce the service after a network change: ${error.stack ?? error}`);
         }
       });
+    } else if (this.recordsInUse() && lost.some(address => publishes(address) && this.advertisesOnInterface(address.interfaceName))) {
+      // On an interface where the service holds no address any more it is no longer advertised, so there nothing is left to announce.
+      this.addressesUnannounced = true;
+      this.emit(InternalServiceEvent.RECORD_UPDATE);
     }
   }
 
@@ -945,16 +941,21 @@ export class CiaoService extends EventEmitter {
     }
 
     if (!nameCheckOnly) {
+      this.renameUntold = true;
       this.rebuildServiceRecords(); // rebuild all services
     }
   }
 
   /**
-   * @private called by the Prober once finished with probing to signal a (or more)
-   *   name change(s) happened {@see incrementName}.
+   * @private called by the Prober whenever a probe has succeeded, to signal that a (or more)
+   *   name change(s) happened since the listeners were last told {@see incrementName}.
    */
   informAboutNameUpdates(): void {
-    // we trust the prober that this function is only called when the name was actually changed
+    if (!this.renameUntold) {
+      return;
+    }
+
+    this.renameUntold = false;
 
     const nameCalled = this.emitNameUpdate(ServiceEvent.NAME_CHANGED, this.name);
     const hostnameCalled = this.emitNameUpdate(ServiceEvent.HOSTNAME_CHANGED, domainFormatter.removeTLD(this.hostname, this.serviceDomain));
@@ -1018,31 +1019,22 @@ export class CiaoService extends EventEmitter {
     let subtypePTRs: PTRRecord[] | undefined = undefined;
 
     for (const [name, networkInterface] of this.networkManager.getInterfaceMap()) {
-      if (!this.advertisesOnInterface(name, true)) {
-        continue;
-      }
-
-      let restrictedAddresses: IPAddress[] | undefined = this.restrictedAddresses? this.restrictedAddresses.get(name): undefined;
-      if (restrictedAddresses && restrictedAddresses.length === 0) {
-        restrictedAddresses = undefined;
-      }
-
-      if (networkInterface.ipv4 && (!restrictedAddresses || restrictedAddresses.includes(networkInterface.ipv4))) {
+      if (networkInterface.ipv4 && this.publishes(name, networkInterface.ipv4)) {
         aRecordMap[name] = new ARecord(this.hostname, networkInterface.ipv4, true);
         reverseAddressMap[networkInterface.ipv4] = new PTRRecord(formatReverseAddressPTRName(networkInterface.ipv4), this.hostname);
       }
 
-      if (networkInterface.ipv6 && !this.disableIpv6 && (!restrictedAddresses || restrictedAddresses.includes(networkInterface.ipv6))) {
+      if (networkInterface.ipv6 && this.publishes(name, networkInterface.ipv6)) {
         aaaaRecordMap[name] = new AAAARecord(this.hostname, networkInterface.ipv6, true);
         reverseAddressMap[networkInterface.ipv6] = new PTRRecord(formatReverseAddressPTRName(networkInterface.ipv6), this.hostname);
       }
 
-      if (networkInterface.globallyRoutableIpv6 && !this.disableIpv6 && (!restrictedAddresses || restrictedAddresses.includes(networkInterface.globallyRoutableIpv6))) {
+      if (networkInterface.globallyRoutableIpv6 && this.publishes(name, networkInterface.globallyRoutableIpv6)) {
         aaaaRoutableRecordMap[name] = new AAAARecord(this.hostname, networkInterface.globallyRoutableIpv6, true);
         reverseAddressMap[networkInterface.globallyRoutableIpv6] = new PTRRecord(formatReverseAddressPTRName(networkInterface.globallyRoutableIpv6), this.hostname);
       }
 
-      if (networkInterface.uniqueLocalIpv6 && !this.disableIpv6 && (!restrictedAddresses || restrictedAddresses.includes(networkInterface.uniqueLocalIpv6))) {
+      if (networkInterface.uniqueLocalIpv6 && this.publishes(name, networkInterface.uniqueLocalIpv6)) {
         aaaaUniqueLocalRecordMap[name] = new AAAARecord(this.hostname, networkInterface.uniqueLocalIpv6, true);
         reverseAddressMap[networkInterface.uniqueLocalIpv6] = new PTRRecord(formatReverseAddressPTRName(networkInterface.uniqueLocalIpv6), this.hostname);
       }
@@ -1091,6 +1083,21 @@ export class CiaoService extends EventEmitter {
       !!this.serviceRecords?.a[interfaceName] || !!this.serviceRecords?.aaaa[interfaceName]
       || !!this.serviceRecords?.aaaaR[interfaceName] || !!this.serviceRecords?.aaaaULA[interfaceName]
     );
+  }
+
+  // Whether the records are the ones other hosts are told. In any other state they are not in use, and the probe or the announcement ahead builds them anew.
+  private recordsInUse(): boolean {
+    return this.serviceState === ServiceState.ANNOUNCED || this.serviceState === ServiceState.ANNOUNCING;
+  }
+
+  /**
+   * Whether the service publishes an address of an interface while the host holds it there: one the service is not restricted away from, and none over IPv6 when its
+   * IPv6 records are off. It is asked of an address that came or went as well as of one that is there, so it goes by the options of the service and not by its records.
+   */
+  private publishes(name: InterfaceName, address: IPAddress): boolean {
+    const restrictedTo = this.restrictedAddresses?.get(name) ?? [];
+
+    return this.advertisesOnInterface(name, true) && (restrictedTo.length === 0 || restrictedTo.includes(address)) && !(this.disableIpv6 && net.isIPv6(address));
   }
 
   /**

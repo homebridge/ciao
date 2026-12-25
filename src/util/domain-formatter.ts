@@ -368,3 +368,17 @@ export function getNetAddress(address: string, netmask: string): string {
     throw new Error("Illegal argument. Address is not an ip address!");
   }
 }
+
+/**
+ * The number an IPv4 address stands for, as the signed 32 bits the bitwise operators work on, so that addresses can be compared under a netmask without taking
+ * their text apart again.
+ */
+export function ipv4ToNumber(address: string): number {
+  let number = 0;
+
+  for (const octet of address.split(".")) {
+    number = number << 8 | Number(octet);
+  }
+
+  return number;
+}

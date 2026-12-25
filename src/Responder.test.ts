@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import type { Mock } from "node:test";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
-import dgram from "dgram";
-import { EventEmitter } from "events";
 import type { PublishCallback, ServiceOptions, UnpublishCallback } from "./CiaoService.ts";
 import { CiaoService, InternalServiceEvent, ServiceEvent, ServiceState } from "./CiaoService.ts";
 import { dnsTypeToString } from "./coder/dns-string-utils.ts";
 import { DNSPacket, PacketType, QType, RType } from "./coder/DNSPacket.ts";
 import { Question } from "./coder/Question.ts";
-import type { EndpointInfo, MDNSServerOptions, TimedSendResult } from "./MDNSServer.ts";
+import type { EndpointInfo, MDNSServerOptions, NetworkChange, TimedSendResult } from "./MDNSServer.ts";
 import { MDNSServer } from "./MDNSServer.ts";
 import type { NetworkInterface } from "./NetworkManager.ts";
 import { NetworkManager } from "./NetworkManager.ts";
@@ -24,24 +22,30 @@ import { SRVRecord } from "./coder/records/SRVRecord.ts";
 import { TXTRecord } from "./coder/records/TXTRecord.ts";
 import type { ResourceRecord } from "./coder/ResourceRecord.ts";
 import { FakeClock } from "./fake-clock.helpers.ts";
+import { FakeKernel, reachedNetwork } from "./fake-sockets.helpers.ts";
 
 let clock: FakeClock;
 
 const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
 
+const sentPacket: TimedSendResult = { interface: "en0", status: "fulfilled" };
 // The rejected send result the real server resolves for a socket error, which makes a probe query or a goodbye fail when every send carries it.
 const failedSend: TimedSendResult = { interface: "en0", reason: new Error("The fake server fails this send."), status: "rejected" };
 
-/* The fake server the advertise-chain rows drive. It binds no socket: every probe query and every packet reads as sent unless a row overrides it, and
- * it reports no bound interface, so an announcement or a goodbye sends nothing until a row names one.
+// What the server tells of when it has opened a socket on an interface, which has every service that is not restricted elsewhere published again.
+const interfaceAppeared: NetworkChange = { appeared: ["en1"], gained: [], lost: [] };
+
+/* The fake server the advertise-chain rows drive. It binds no socket: it reports one, that of en0, on which every probe query and every packet reads as sent unless
+ * a row overrides it.
  */
 function makeChainServer() {
   return {
-    getBoundInterfaceNames: mock.fn((): string[] => []),
     getNetworkManager: mock.fn(() => networkManager),
-    send: mock.fn<(...parameters: [unknown, string]) => Promise<TimedSendResult>>(async () => ({ interface: "en0", status: "fulfilled" })),
-    sendQueryBroadcast: mock.fn<(...parameters: [unknown, CiaoService]) => Promise<TimedSendResult[]>>(async () => []),
+    reachedNetwork,
+    send: mock.fn<(...parameters: [unknown, string]) => Promise<TimedSendResult>>(async () => sentPacket),
+    sendQueryBroadcast: mock.fn<(...parameters: [unknown, CiaoService]) => Promise<TimedSendResult[]>>(async () => [sentPacket]),
     shutdown: mock.fn(),
+    socketNamesFor: () => ["en0"],
   };
 }
 
@@ -57,10 +61,12 @@ interface ChainResponder {
   announcedServices: Map<string, CiaoService>;
   currentProber?: Prober;
   refCount: number;
+  server: ChainServer;
   servicePointer: Map<string, string[]>;
   servicesWithRecordsOut: Map<CiaoService, string>;
   advertiseAfter(service: CiaoService, milliseconds: number, callback: PublishCallback): Promise<void>;
   advertiseService(service: CiaoService, callback: PublishCallback): Promise<void>;
+  announce(service: CiaoService): Promise<void>;
   answerQuestion(question: Question, askedOn: string): QueryResponse[];
   enqueueDelayedMulticastResponse(packet: DNSPacket, interfaceName: string, time: number): void;
   handleQuery(packet: DNSPacket, endpoint: EndpointInfo): void;
@@ -124,14 +130,13 @@ function makeChainService(internals: ChainResponder, name: string, options: Part
   return { callbacks, service };
 }
 
-/* Gives the fake server one bound interface and records, in order, each packet it is given to announce or withdraw a service, and its own shutdown. A
+/* Records, in order, each packet the fake server is given to announce or withdraw a service, and its own shutdown. A
  * packet reads as an announcement or a goodbye by the ttl of its type PTR, which a goodbye sets to zero, then as the service's instance name, then as
  * "with addresses" when it carries an A record. The packet of an update carries no type PTR and reads as "update".
  */
 function recordTraffic(server: ChainServer): string[] {
   const traffic: string[] = [];
 
-  server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
   server.send.mock.mockImplementation(async packet => {
     const records = [...(packet as DNSPacket).answers.values()];
     const typePTR = records.find(record => record.type === RType.PTR) as PTRRecord | undefined;
@@ -161,29 +166,12 @@ const Constructed = Responder as unknown as new (options?: MDNSServerOptions) =>
 };
 
 /* Stands in for every UDP socket a Responder built by its own constructor opens, and hands each datagram one is given to the function passed, decoded, with the
- * address its socket joined the group on, which names the interface it goes out on. The send settles when that function calls back. The sockets are returned by
- * that same address, for a row that has one receive a packet.
+ * address that names the interface it goes out on. The send settles when that function calls back. A row has the sockets hear a packet through the kernel returned.
  */
-function standInForSockets(send: (packet: DNSPacket, on: string, done: (error?: Error) => void) => void): Map<string, EventEmitter> {
-  const sockets: Map<string, EventEmitter> = new Map();
-
-  mock.method(dgram, "createSocket", () => {
-    let joinedOn = "";
-    const socket = Object.assign(new EventEmitter(), {
-      addMembership: (_group: string, address: string) => {
-        joinedOn = address;
-        sockets.set(address, socket);
-      },
-      bind: (_port: number, done: () => void) => done(), close: () => socket.emit("close"),
-      send: (message: Buffer, _port: number, _address: string, done: (error?: Error) => void) =>
-        send(DNSPacket.decode({ address: "192.0.2.5", family: "IPv4", port: MDNSServer.MDNS_PORT }, message), joinedOn, done),
-      setMulticastInterface: mock.fn(), setMulticastLoopback: mock.fn(), setMulticastTTL: mock.fn(), setRecvBufferSize: mock.fn(), setTTL: mock.fn(),
-    });
-
-    return socket as unknown as dgram.Socket;
+function standInForSockets(send: (packet: DNSPacket, on: string, done: (error?: Error) => void) => void): FakeKernel {
+  return new FakeKernel({
+    send: ({ message, on }, done) => send(DNSPacket.decode({ address: "192.0.2.5", family: "IPv4", port: MDNSServer.MDNS_PORT }, message), on, done),
   });
-
-  return sockets;
 }
 
 interface Settlement {
@@ -203,6 +191,15 @@ function track(promise: Promise<unknown>): Settlement {
   });
 
   return settlement;
+}
+
+// Has the server fail every packet of the announcement that comes next, so that fails with the last of them, 3 seconds after the first.
+function failNextAnnouncement(server: ChainServer): void {
+  const sent = server.send.mock.callCount();
+
+  for (let packet = 0; packet < Announcer.STEP_REPETITIONS; packet++) {
+    server.send.mock.mockImplementationOnce(async () => failedSend, sent + packet);
+  }
 }
 
 // Runs the promise jobs already queued and the ones they queue in turn, firing no timer, as the event loop does before its next timer.
@@ -277,13 +274,14 @@ function nsecTypesOf(records: Map<string, ResourceRecord>, name: string): RType[
   return record?.rrTypeWindows.flatMap(window => window.rrtypes);
 }
 
-// Advertises a service and runs the clock past its probing and its last announcement, so it ends ANNOUNCED.
+// Advertises a service and runs the clock past its probing and its last announcement, so it ends ANNOUNCED. The packets sent so far count for nothing.
 async function makeAnnouncedChainService(internals: ChainResponder, name: string): Promise<{ callbacks: Mock<PublishCallback>[]; service: CiaoService }> {
   const made = makeChainService(internals, name);
 
   void made.service.advertise();
   await advance(4000);
   assert.equal(made.service.serviceState, ServiceState.ANNOUNCED);
+  internals.server.send.mock.resetCalls();
 
   return made;
 }
@@ -330,7 +328,7 @@ describe("Responder", () => {
       mock.method(NetworkManager.prototype as any, "getCurrentNetworkInterfaces", async () => new Map([[ en0.name, en0 ]]));
 
       // The server is the real one, as it is what refuses a packet past the 9000 octets of RFC 6762 17.
-      const sockets = standInForSockets((packet, _on, done) => {
+      const kernel = standInForSockets((packet, _on, done) => {
         sent.push(packet);
         done();
       });
@@ -343,7 +341,7 @@ describe("Responder", () => {
       await advance(64000);
       sent.length = 0;
 
-      sockets.get(en0.ipv4!)!.emit("message", browse.encode(), { address: "192.0.2.9", family: "IPv4", port: MDNSServer.MDNS_PORT });
+      kernel.multicast(browse.encode(), { address: "192.0.2.9" }, en0.ipv4!);
       await advance(500);
       assert.equal(new Set(sent.flatMap(packet => [...packet.answers.keys()])).size, 60);
       assert.equal(warn.mock.callCount(), 0);
@@ -498,12 +496,13 @@ describe("Responder", () => {
           });
         }
 
+        const log = mock.method(console, "log", () => { /* the line on the service being advertised at last */ });
         const responder = new Constructed();
         const service = responder.createService({ name: "Kitchen", port: 4711, type: "http" });
+        const advertised = track(service.advertise());
 
-        void service.advertise();
         await advance(5000);
-        assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+        assert.deepEqual([ advertised.state, service.serviceState ], [ "pending", ServiceState.UNANNOUNCED ]);
         assert.deepEqual([...responder.server.getBoundInterfaceNames()], []);
 
         readInterfaces.mock.mockImplementation(async () => new Map([[ en0.name, en0 ]]));
@@ -512,7 +511,7 @@ describe("Responder", () => {
         assert.deepEqual(sent, [
           PacketType.QUERY, PacketType.QUERY, PacketType.QUERY, PacketType.RESPONSE, PacketType.RESPONSE, PacketType.RESPONSE,
         ]);
-        assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+        assert.deepEqual([ advertised.state, service.serviceState, log.mock.callCount() ], [ "resolved", ServiceState.ANNOUNCED, 1 ]);
 
         const shutdown = track(responder.shutdown());
 
@@ -538,7 +537,8 @@ describe("Responder", () => {
     const en1: NetworkInterface = {
       name: "en1", loopback: false, mac: "00:00:5e:00:53:02", ip4Netmask: "255.255.255.0", ipv4: "198.51.100.5", ipv4Netaddress: "198.51.100.0",
     };
-    const socketNames: Record<string, string> = { "192.0.2.5": "en0", "198.51.100.5": "en1", "fe80::5%en0": "en0/6" };
+    const en2: NetworkInterface = { ...en1, name: "en2", ipv4: "203.0.113.5", ipv4Netaddress: "203.0.113.0" };
+    const socketNames: Record<string, string> = { "192.0.2.5": "en0", "198.51.100.5": "en1", "203.0.113.5": "en2", "fe80::5%en0": "en0/6" };
     const everySocket = [ "en0", "en0/6", "en1" ];
 
     // One packet of an update on each socket named, with the TXT record holding "a" with the value given.
@@ -546,8 +546,8 @@ describe("Responder", () => {
     // The announcing step of an update: its first packet at the time given, and the others 1 and 3 seconds after it.
     const step = (at: number, value: string, names = everySocket): Sent[] => [ at, at + 1000, at + 3000 ].flatMap(time => update(time, value, names));
     // One packet of every record of the service on each socket, each with the addresses of its interface.
-    const everyRecord = (at: number, value: string): Sent[] => everySocket.map(name =>
-      [ at, name, "PTR SRV TXT(a=" + value + ") PTR A " + (name === "en1" ? "" : "AAAA ") + "| NSEC NSEC" ]);
+    const everyRecord = (at: number, value: string, names = everySocket): Sent[] => names.map(name =>
+      [ at, name, "PTR SRV TXT(a=" + value + ") PTR A " + (name.startsWith("en0") ? "AAAA " : "") + "| NSEC NSEC" ]);
     const goodbye = (at: number, value: string): Sent[] => everySocket.map(name =>
       [ at, name, "goodbye PTR SRV TXT(a=" + value + ") A " + (name === "en1" ? "" : "AAAA ") + "| NSEC NSEC" ]);
 
@@ -556,7 +556,7 @@ describe("Responder", () => {
     let start: number;
     // Answers for a send where a row sets it. Without it each send goes through at once.
     let settleSend: ((done: (error?: Error) => void) => void) | undefined;
-    let sockets: Map<string, EventEmitter>;
+    let kernel: FakeKernel;
     let readInterfaces: Mock<() => Promise<Map<string, NetworkInterface>>>;
 
     // A packet by the types of its answers and of its additionals, a TXT record with its strings, and "goodbye" ahead of a packet whose every ttl is zero.
@@ -585,7 +585,7 @@ describe("Responder", () => {
       mock.method(Math, "random", () => 0);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       readInterfaces = mock.method(NetworkManager.prototype as any, "getCurrentNetworkInterfaces", async () => new Map([[ en0.name, en0 ], [ en1.name, en1 ]]));
-      sockets = standInForSockets((packet, address, done) => {
+      kernel = standInForSockets((packet, address, done) => {
         datagrams.push({ at: Date.now() - start, on: socketNames[address], packet });
         if (settleSend) {
           settleSend(done);
@@ -619,8 +619,7 @@ describe("Responder", () => {
 
     // Has the IPv4 socket of en0 receive a response of another host.
     function hear(...answers: ResourceRecord[]): void {
-      sockets.get("192.0.2.5")!.emit("message", new DNSPacket({ answers, type: PacketType.RESPONSE }).encode(),
-        { address: "192.0.2.9", family: "IPv4", port: MDNSServer.MDNS_PORT });
+      kernel.multicast(new DNSPacket({ answers, type: PacketType.RESPONSE }).encode(), { address: "192.0.2.9" }, "192.0.2.5");
     }
 
     // Has the service hear its own SRV record with a ttl under half its own, which it answers with one packet of every record to correct the ttl.
@@ -765,7 +764,8 @@ describe("Responder", () => {
         }
         await advance(10000);
         assert.deepEqual(sentResponses(), [ ...update(51, "2"), ...step(111, "3") ]);
-        assert.equal(log.mock.callCount(), error ? 1 : 0);
+        // The older step had not failed when it was taken over, as its next packet could have got through.
+        assert.equal(log.mock.callCount(), 0);
       });
     }
 
@@ -809,7 +809,8 @@ describe("Responder", () => {
       });
     }
 
-    it("that arrives after the first packet of the service's announcement is carried by the rest of it, and has its own step once that has settled", async () => {
+    it("that arrives after the first packet of the service's announcement is carried by the rest of it, and has its own step a second after that has "
+      + "settled", async () => {
       const { service } = advertising();
 
       await advance(1000);
@@ -818,19 +819,21 @@ describe("Responder", () => {
       await advance(1000);
       service.updateTxt({ a: "3" });
       await advance(15000);
-      assert.deepEqual(sentResponses(), [ ...everyRecord(751, "1"), ...everyRecord(1751, "2"), ...everyRecord(3751, "3"), ...step(3752, "3") ]);
+      assert.deepEqual(sentResponses(), [ ...everyRecord(751, "1"), ...everyRecord(1751, "2"), ...everyRecord(3751, "3"), ...step(4752, "3") ]);
     });
 
     it("that waits for the service's announcement is carried by the next one when that announcement fails", async () => {
       const { service } = advertising();
 
-      await advance(1000);
-      service.updateTxt({ a: "2" });
+      await advance(750);
       settleSend = done => done(new Error("The send failed."));
-      await advance(1000);
+      await advance(250);
+      service.updateTxt({ a: "2" });
+      await advance(3000);
       settleSend = undefined;
       await advance(15000);
-      assert.deepEqual(sentResponses(), [ ...everyRecord(751, "1"), ...everyRecord(1751, "2"), ...[ 4503, 5503, 7503 ].flatMap(at => everyRecord(at, "2")) ]);
+      // The announcement fails with its last packet, and the service is probed again 2 seconds after it.
+      assert.deepEqual(sentResponses(), [ ...everyRecord(751, "1"), ...[ 1751, 3751, 6503, 7503, 9503 ].flatMap(at => everyRecord(at, "2")) ]);
       assert.equal(service.serviceState, ServiceState.ANNOUNCED);
     });
 
@@ -859,7 +862,7 @@ describe("Responder", () => {
     }
 
     for (const [ outcome, error ] of [ [ "has gone out", undefined ], [ "has failed", new Error("The send failed.") ] ] satisfies [string, Error | undefined][]) {
-      it(`that arrives while a packet correcting a ttl is being sent goes out once that packet ${outcome}`, async () => {
+      it(`that arrives while a packet correcting a ttl is being sent goes out a second after that packet ${outcome}`, async () => {
         const warn = mock.method(console, "warn", () => { /* swallow */ });
         const held: ((error?: Error) => void)[] = [];
         const { service } = await announced();
@@ -876,7 +879,7 @@ describe("Responder", () => {
           done(error);
         }
         await advance(10000);
-        assert.deepEqual(sentResponses(), [ ...everyRecord(0, "1"), ...step(100, "2") ]);
+        assert.deepEqual(sentResponses(), [ ...everyRecord(0, "1"), ...step(1101, "2") ]);
         assert.equal(warn.mock.callCount(), error ? 1 : 0);
       });
     }
@@ -888,10 +891,10 @@ describe("Responder", () => {
       settleSend = done => done(new Error("The send failed."));
       service.updateTxt({ a: "2" });
       await advance(10000);
-      assert.deepEqual(sentResponses(), update(51, "2"));
+      assert.deepEqual(sentResponses(), step(51, "2"));
       assert.equal(service.serviceState, ServiceState.ANNOUNCED);
       assert.deepEqual(log.mock.calls.map(call => call.arguments), [[
-        "Failed to send records update for 'Kitchen._hap._tcp.local.':"
+        "[Kitchen._hap._tcp.local.] failed to broadcast records update: The announcement reached no network:"
           + everySocket.map(name => "\n- Failed to send packet on interface " + name + ": The send failed.").join(""),
       ]]);
 
@@ -945,8 +948,8 @@ describe("Responder", () => {
       service.updateTxt({ a: "10" });
       await advance(1000);
       service.updateTxt({ a: "11" });
-      sockets.get("192.0.2.5")!.emit("message", new DNSPacket({ questions: [new Question(service.getFQDN(), QType.TXT)], type: PacketType.QUERY }).encode(),
-        { address: "192.0.2.9", family: "IPv4", port: MDNSServer.MDNS_PORT });
+      kernel.multicast(new DNSPacket({ questions: [new Question(service.getFQDN(), QType.TXT)], type: PacketType.QUERY }).encode(),
+        { address: "192.0.2.9" }, "192.0.2.5");
       await advance(20000);
 
       // The first credit was spent at 50, so the next one is there at 6050.
@@ -1059,7 +1062,9 @@ describe("Responder", () => {
       }
     }
 
-    for (const [ moment, at, before ] of [ [ "waiting", 20, [] ], [ "under way", 500, update(51, "2") ] ] satisfies [string, number, Sent[]][]) {
+    // The announcement leaves once the probe is over, and once the last packet that announced the service is a second old, for which the goodbye does not count.
+    for (const [ moment, at, before, first ] of [ [ "waiting", 20, [], 1000 ], [ "under way", 500, update(51, "2"), 1252 ] ] satisfies
+      [string, number, Sent[], number][]) {
       it(`that is ${moment} when the service is withdrawn and advertised again is carried by that announcement alone`, async () => {
         const { service } = await announced();
 
@@ -1069,7 +1074,7 @@ describe("Responder", () => {
         void service.advertise();
         await advance(15000);
         assert.deepEqual(sentQueries(), [ at + 1, at + 251, at + 501 ]);
-        assert.deepEqual(sentResponses(), [ ...before, ...goodbye(at, "2"), ...[ 752, 1752, 3752 ].flatMap(time => everyRecord(at + time, "2")) ]);
+        assert.deepEqual(sentResponses(), [ ...before, ...goodbye(at, "2"), ...[ first, first + 1000, first + 3000 ].flatMap(time => everyRecord(time, "2")) ]);
       });
     }
 
@@ -1096,17 +1101,19 @@ describe("Responder", () => {
       assert.deepEqual(sentResponses(), [ 751, 1751, 3751 ].flatMap(time => everyRecord(time, "2")));
     });
 
-    // The interfaces are read every 15 seconds, the next time 11249 ms after the last announcement.
-    for (const [ moment, at, before ] of [ [ "waiting", 11230, [] ], [ "under way", 11000, update(11051, "2") ] ] satisfies [string, number, Sent[]][]) {
+    // The interfaces are read every 15 seconds, the next time 11249 ms after the last announcement. The one that follows leaves once the probe is over, and once the
+    // packet of the update is a second old.
+    for (const [ moment, at, before, first ] of [ [ "waiting", 11230, [], 12001 ], [ "under way", 11000, update(11051, "2"), 12051 ] ] satisfies
+      [string, number, Sent[], number][]) {
       it(`that is ${moment} when an interface appears gives way to the service being probed and announced again, which carries its set`, async () => {
         const { service } = await announced();
 
         await advance(at);
-        readInterfaces.mock.mockImplementation(async () => new Map([[ en0.name, en0 ], [ en1.name, en1 ], [ "en2", { ...en1, name: "en2", ipv4: undefined } ]]));
+        readInterfaces.mock.mockImplementation(async () => new Map([[ en0.name, en0 ], [ en1.name, en1 ], [ en2.name, en2 ]]));
         service.updateTxt({ a: "2" });
         await advance(15000);
         assert.deepEqual(sentQueries(), [ 11250, 11500, 11750 ]);
-        assert.deepEqual(sentResponses(), [ ...before, ...[ 12001, 13001, 15001 ].flatMap(time => everyRecord(time, "2")) ]);
+        assert.deepEqual(sentResponses(), [ ...before, ...[ first, first + 1000, first + 3000 ].flatMap(time => everyRecord(time, "2", [ ...everySocket, "en2" ])) ]);
         assert.equal(service.serviceState, ServiceState.ANNOUNCED);
       });
     }
@@ -1345,7 +1352,7 @@ describe("Responder", () => {
       await advance(1900);
       assert.equal(failing.service.serviceState, ServiceState.UNANNOUNCED);
 
-      releaseQueuedSend([]);
+      releaseQueuedSend([sentPacket]);
       await advance(2000);
 
       assert.deepEqual(probedNames(server), [ "Failing", "Queued", "Queued", "Queued", "Failing", "Failing", "Failing" ]);
@@ -1376,17 +1383,19 @@ describe("Responder", () => {
       assert.equal(service.serviceState, ServiceState.PROBING);
     });
 
-    it("an announcement whose send fails is tried again at 2 s, and not a millisecond sooner", async () => {
+    it("an announcement whose every send fails ends with the last and is tried again at 2 s, and not a millisecond sooner", async () => {
       const { internals, server } = makeChainResponder();
       const { service } = makeChainService(internals, "Failing");
 
-      // The first announcement goes out on one bound interface and fails there, which starts the wait. Probing takes 750 ms, and the announcer's first timer
-      // has no delay, which the clock makes a millisecond.
-      server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
-      server.send.mock.mockImplementationOnce(async () => failedSend);
+      // The last packet of the announcement starts the wait. Probing takes 750 ms, the announcer's first timer has no delay, which the clock makes a millisecond,
+      // and the last packet follows the first by 3 seconds.
+      failNextAnnouncement(server);
       void service.advertise();
-      await advance(751);
-      assert.equal(server.send.mock.callCount(), 1);
+      await advance(3750);
+      assert.equal(service.serviceState, ServiceState.ANNOUNCING);
+
+      await advance(1);
+      assert.equal(server.send.mock.callCount(), 3);
       assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
 
       await advance(1999);
@@ -1396,9 +1405,34 @@ describe("Responder", () => {
       assert.equal(service.serviceState, ServiceState.PROBING);
     });
 
-    it("a probe that keeps failing warns on the console once, at the fifth failure in a row, and again only after an announcement got through", async () => {
+    for (const probeFails of [ false, true ]) {
+      it("an error that ends the retry of a failed announcement is told, " + (probeFails ? "after a probe that failed as well" : "at the first retry"), async () => {
+        const { internals, server } = makeChainResponder();
+        const { service } = makeChainService(internals, "Failing");
+        const told = mock.method(console, "error", () => undefined);
+
+        failNextAnnouncement(server);
+        void service.advertise();
+        await advance(4000);
+        assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
+
+        if (probeFails) {
+          server.sendQueryBroadcast.mock.mockImplementationOnce(async () => [failedSend]);
+        }
+        mock.method(internals, "announce", () => {
+          throw new Error("The announcement cannot begin.");
+        });
+        await advance(10000);
+        assert.deepEqual(told.mock.calls.map(call => call.arguments),
+          [["[Failing._http._tcp.local.] giving up advertising after retry: The announcement cannot begin."]]);
+      });
+    }
+
+    it("a probe that keeps failing warns on the console once, at the fifth failure in a row, and again only after an announcement got through, which it "
+      + "tells", async () => {
       const { internals, server } = makeChainResponder();
       const { service } = makeChainService(internals, "Failing");
+      const log = mock.method(console, "log", () => undefined);
       const warn = mock.method(console, "warn", () => undefined);
 
       server.sendQueryBroadcast.mock.mockImplementation(async () => [failedSend]);
@@ -1412,24 +1446,62 @@ describe("Responder", () => {
       assert.equal(warn.mock.callCount(), 1);
       assert.equal(warn.mock.calls[0].arguments.length, 1);
       assert.match(warn.mock.calls[0].arguments[0], /\[Failing\._http\._tcp\.local\.\] Failed probing 5 times in a row/);
-      assert.match(warn.mock.calls[0].arguments[0], /Last reason: Probing failed as of socket errors!/);
+      assert.match(warn.mock.calls[0].arguments[0],
+        /Last reason: The probe reached no network:\n- Failed to send packet on interface en0: The fake server fails this send\./);
 
       await advance(20000);
       assert.equal(warn.mock.callCount(), 1);
 
       // The sends work again: the service is announced, and the count starts over.
-      server.sendQueryBroadcast.mock.mockImplementation(async () => []);
+      server.sendQueryBroadcast.mock.mockImplementation(async () => [sentPacket]);
       await advance(6000);
       assert.equal(service.serviceState, ServiceState.ANNOUNCED);
+      assert.deepEqual(log.mock.calls.map(call => call.arguments), [["CIAO: [Failing._http._tcp.local.] The service is advertised now."]]);
 
-      void service.end();
-      await advance(3000);
-      assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
-
+      // The service is probed again with no withdrawal between, which would end the count as well.
       server.sendQueryBroadcast.mock.mockImplementation(async () => [failedSend]);
-      void service.advertise();
+      service.handleNetworkInterfaceUpdate(interfaceAppeared);
       await advance(9000);
       assert.equal(warn.mock.callCount(), 2);
+    });
+
+    it("an attempt that failed settles and leaves its caller to the retry, so nothing holds it once the retry has begun", async () => {
+      const { internals, server } = makeChainResponder();
+      const { service } = makeChainService(internals, "Failing");
+      const attempts = mock.method(internals, "advertiseService");
+
+      server.sendQueryBroadcast.mock.mockImplementation(async () => [failedSend]);
+
+      const advertised = track(service.advertise());
+      const attempt = track(attempts.mock.calls[0].result!);
+
+      await advance(0);
+      assert.deepEqual([ attempt.state, advertised.state ], [ "resolved", "pending" ]);
+
+      server.sendQueryBroadcast.mock.mockImplementation(async () => [sentPacket]);
+      await advance(5000);
+      assert.deepEqual([ attempts.mock.callCount(), advertised.state ], [ 2, "resolved" ]);
+    });
+
+    it("a warned-of service whose announcement gives way to a republish is told to be advertised once that one got through, and not one that is withdrawn", async () => {
+      const { internals, server } = makeChainResponder();
+      const log = mock.method(console, "log", () => undefined);
+      const services = [ "Republished", "Withdrawn" ].map(name => makeChainService(internals, name).service);
+
+      mock.method(console, "warn", () => undefined);
+      server.sendQueryBroadcast.mock.mockImplementation(async () => [failedSend]);
+      services.forEach(service => void service.advertise());
+      await advance(9000);
+      server.sendQueryBroadcast.mock.mockImplementation(async () => [sentPacket]);
+      await advance(2700);
+      assert.deepEqual(services.map(({ serviceState }) => serviceState), [ ServiceState.ANNOUNCING, ServiceState.ANNOUNCING ]);
+
+      services[0].handleNetworkInterfaceUpdate(interfaceAppeared);
+      void services[1].end();
+      await advance(10);
+      assert.equal(log.mock.callCount(), 0);
+      await advance(10000);
+      assert.deepEqual(log.mock.calls.map(call => call.arguments), [["CIAO: [Republished._http._tcp.local.] The service is advertised now."]]);
     });
 
     it("a probe failure count starts over when end() withdraws the advertisement", async () => {
@@ -1559,7 +1631,6 @@ describe("Responder", () => {
         const { internals, server } = makeChainResponder();
         const { service } = await makeAnnouncedChainService(internals, "Leaving");
 
-        server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
         server.send.mock.mockImplementationOnce(() => new Promise(resolve => {
           releaseGoodbye = resolve;
         }));
@@ -1606,7 +1677,6 @@ describe("Responder", () => {
       // The ttl of the type PTR tells an announcement, which carries the record's ttl, from a goodbye, which carries zero.
       const sent: string[] = [];
 
-      server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
       server.send.mock.mockImplementation(packet => {
         const ptr = [...(packet as DNSPacket).answers.values()].find(record => record.type === RType.PTR)!;
 
@@ -1674,7 +1744,6 @@ describe("Responder", () => {
         const { service } = await makeAnnouncedChainService(internals, "Kitchen");
         let release = (): void => undefined;
 
-        server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
         server.send.mock.mockImplementationOnce(() => new Promise(resolve => {
           release = () => resolve({ interface: "en0", status: "fulfilled" });
         }));
@@ -1705,14 +1774,14 @@ describe("Responder", () => {
         assert.equal(warnSpy.mock.callCount(), 0);
       });
 
-      // The update that waited on the packet starts its own step ahead of the republish, whose handlers run after its own.
+      // The update that waited on the packet waits out the second after it, and the republish comes first.
       it("a network change in the call that ends the packet is still resolved when an update waits on it, whose set the repeated announcement carries", async () => {
         const { release, server, service } = await correctingTTL();
         const traffic = recordTraffic(server);
 
         service.updateTxt({ a: "2" });
         await advance(60);
-        settleThen(service.currentAnnouncer!, "promiseResolve", () => service.handleNetworkInterfaceUpdate({ added: [] }));
+        settleThen(service.currentAnnouncer!, "promiseResolve", () => service.handleNetworkInterfaceUpdate(interfaceAppeared));
         release();
         await advance(10000);
 
@@ -1888,7 +1957,7 @@ describe("Responder", () => {
       async function queueBehindAnother(internals: ChainResponder, service: CiaoService): Promise<void> {
         void makeChainService(internals, "Probing").service.advertise();
         await advance(0);
-        service.handleNetworkInterfaceUpdate({ added: [] });
+        service.handleNetworkInterfaceUpdate(interfaceAppeared);
         await drainJobs();
       }
 
@@ -1901,14 +1970,14 @@ describe("Responder", () => {
           return ServiceState.UNANNOUNCED;
         } ],
         [ "being probed again", async (internals, server, service) => {
-          service.handleNetworkInterfaceUpdate({ added: [] });
+          service.handleNetworkInterfaceUpdate(interfaceAppeared);
           await advance(300);
           return ServiceState.PROBING;
         } ],
         [ "waiting to retry its announcement", async (internals, server, service) => {
-          server.send.mock.mockImplementationOnce(async () => failedSend);
-          service.handleNetworkInterfaceUpdate({ added: [] });
-          await advance(800);
+          failNextAnnouncement(server);
+          service.handleNetworkInterfaceUpdate(interfaceAppeared);
+          await advance(3800);
           return ServiceState.UNANNOUNCED;
         } ],
       ];
@@ -1999,7 +2068,7 @@ describe("Responder", () => {
           assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
         } ],
         [ "renamed while being probed again", async (internals, server, service) => {
-          service.handleNetworkInterfaceUpdate({ added: [] });
+          service.handleNetworkInterfaceUpdate(interfaceAppeared);
           await advance(100);
           internals.handleResponse(conflictFor(service), endpoint);
           assert.equal(service.getFQDN(), "Leaving (2)._http._tcp.local.");
@@ -2013,7 +2082,7 @@ describe("Responder", () => {
           assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
         } ],
         [ "waiting out the second after a lost tiebreak, its name claimed meanwhile", async (internals, server, service) => {
-          service.handleNetworkInterfaceUpdate({ added: [] });
+          service.handleNetworkInterfaceUpdate(interfaceAppeared);
           await advance(100);
 
           const queries = server.sendQueryBroadcast.mock.callCount();
@@ -2122,7 +2191,7 @@ describe("Responder", () => {
 
           const traffic = recordTraffic(server);
 
-          service.handleNetworkInterfaceUpdate({ added: [] });
+          service.handleNetworkInterfaceUpdate(interfaceAppeared);
           await advance(100);
           assert.equal(service.serviceState, ServiceState.PROBING);
 
@@ -2189,7 +2258,7 @@ describe("Responder", () => {
             void queued.advertise();
           }
           await advance(0);
-          service.handleNetworkInterfaceUpdate({ added: [] });
+          service.handleNetworkInterfaceUpdate(interfaceAppeared);
 
           return { internals, server, service, successor, traffic };
         }
@@ -2280,7 +2349,7 @@ describe("Responder", () => {
         it("keeps the addresses while the other is being probed again", async () => {
           const { first, second, traffic } = await announcedPair();
 
-          second.handleNetworkInterfaceUpdate({ added: [] });
+          second.handleNetworkInterfaceUpdate(interfaceAppeared);
           await advance(300);
           assert.equal(second.serviceState, ServiceState.PROBING);
 
@@ -2294,7 +2363,7 @@ describe("Responder", () => {
             const { internals, second, traffic } = await announcedPair();
 
             if (state === "being probed again") {
-              second.handleNetworkInterfaceUpdate({ added: [] });
+              second.handleNetworkInterfaceUpdate(interfaceAppeared);
               await advance(300);
               assert.equal(second.serviceState, ServiceState.PROBING);
             }
@@ -2344,18 +2413,18 @@ describe("Responder", () => {
           const { service } = makeChainService(internals, "Leaving");
           let ended = undefined as Settlement | undefined;
 
+          if (outcome === "fails") {
+            failNextAnnouncement(server);
+          }
+
           void service.advertise();
           await advance(3000);
-          assert.deepEqual(traffic, [ "announcement Leaving", "announcement Leaving" ]);
+          assert.equal(server.send.mock.callCount(), 2);
 
           settleThen(service.currentAnnouncer!, outcome === "resolves" ? "promiseResolve" : "promiseReject", () => void afterJobs(jobs, () => {
             ended = track(service.end());
           }));
           traffic.length = 0;
-
-          if (outcome === "fails") {
-            server.send.mock.mockImplementationOnce(async () => failedSend);
-          }
 
           await advance(20000);
           assert.equal(ended?.state, "resolved");
@@ -2426,13 +2495,13 @@ describe("Responder", () => {
        */
       for (const [ label, reachEnd ] of [
         [ "its repeated probe", async (_, service, act) => {
-          service.handleNetworkInterfaceUpdate({ added: [] });
+          service.handleNetworkInterfaceUpdate(interfaceAppeared);
           await advance(749);
           clock.advance(1);
           act();
         } ],
         [ "its last announcement", async (_, service, act) => {
-          service.handleNetworkInterfaceUpdate({ added: [] });
+          service.handleNetworkInterfaceUpdate(interfaceAppeared);
           await advance(3000);
           settleThen(service.currentAnnouncer!, "promiseResolve", act);
         } ],
@@ -2534,7 +2603,7 @@ describe("Responder", () => {
 
         void service.advertise();
         await advance(749);
-        server.send.mock.mockImplementationOnce(async () => failedSend);
+        failNextAnnouncement(server);
         announceSpy.mock.mockImplementationOnce(function(this: Announcer) {
           const announcement = realAnnounce.call(this);
 
@@ -2658,7 +2727,6 @@ describe("Responder", () => {
       };
 
       // The goodbyes go out on one bound interface in the order the services were announced: the first fails at once, the second is held.
-      server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
       server.send.mock.mockImplementationOnce(async () => failedSend, 0);
       server.send.mock.mockImplementationOnce(() => new Promise(resolve => {
         releasePendingGoodbye = resolve;
@@ -2680,7 +2748,8 @@ describe("Responder", () => {
 
       assert.deepEqual(order, [ "pending goodbye sent", "server shut down" ]);
       assert.equal(shutdown.state, "rejected");
-      assert.deepEqual(shutdown.reason, new Error("Goodbye failed as of socket errors!", { cause: [failedSend] }));
+      assert.deepEqual(shutdown.reason, new Error("The goodbye reached no network:\n- Failed to send packet on interface en0: The fake server fails this send.",
+        { cause: [failedSend] }));
 
       // Each goodbye's send races a timeout that expires on its own, so the row reads the timers once that has passed.
       await advance(MDNSServer.SEND_TIMEOUT);
@@ -2738,7 +2807,7 @@ describe("Responder", () => {
       // The new Prober's first query is due at once and has not gone out, so this is its timer and nothing else.
       assert.equal(clock.timerCount, 1);
 
-      releaseCancelledSend([]);
+      releaseCancelledSend([sentPacket]);
       await drainJobs();
 
       assert.equal(service.getFQDN(), "Kitchen._http._tcp.local.");
@@ -2790,7 +2859,7 @@ describe("Responder", () => {
         await advance(0);
         assert.equal(probing.serviceState, ServiceState.PROBING);
 
-        changed.service.handleNetworkInterfaceUpdate({ added: [] });
+        changed.service.handleNetworkInterfaceUpdate(interfaceAppeared);
         await drainJobs();
         assert.equal(changed.service.serviceState, ServiceState.UNANNOUNCED);
 
@@ -2806,7 +2875,7 @@ describe("Responder", () => {
         const { internals, server } = makeChainResponder();
         const changed = await makeAnnouncedChainService(internals, "Changed");
 
-        changed.service.handleNetworkInterfaceUpdate({ added: [] });
+        changed.service.handleNetworkInterfaceUpdate(interfaceAppeared);
         await advance(1000);
 
         assert.deepEqual(changed.callbacks.map(callback => callback.mock.calls.map(call => call.arguments)), [ [[]], [[]] ]);
@@ -2852,13 +2921,12 @@ describe("Responder", () => {
       const retrySpy = mock.method(internals, "advertiseAfter");
       const { callbacks, service } = makeChainService(internals, "Reannounced");
 
-      // The first announcement goes out on one bound interface and fails there, at 750 ms once probing has finished, so its retry falls due at 2750 ms.
-      server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
-      server.send.mock.mockImplementationOnce(async () => failedSend);
+      // The first announcement fails with its last packet, at 3751 ms, so its retry falls due at 5751 ms.
+      failNextAnnouncement(server);
 
       const firstCall = track(service.advertise());
 
-      await advance(800);
+      await advance(3800);
       assert.equal(firstCall.state, "resolved");
       assert.equal(service.serviceState, ServiceState.UNANNOUNCED);
       assert.equal(retrySpy.mock.callCount(), 1);
@@ -2934,46 +3002,6 @@ describe("Responder", () => {
         assert.equal(advertiseStuck.state, "pending");
         assert.equal(advertiseQueued.state, "resolved");
         assert.equal(queued.serviceState, ServiceState.ANNOUNCING);
-      });
-    });
-
-    /* Node reports an unhandled rejection only after a real turn of the event loop, so this row runs on real timers and ends on one: the runner then hears the
-     * rejection while the row still runs and fails the row, where a later one would fail the file.
-     */
-    describe("announcement waits of a service", () => {
-      const realTurn = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 10));
-
-      beforeEach(() => {
-        mock.reset();
-      });
-
-      it("updateTxt() and a network update after the last announcement raise no unhandled rejection when the announcer is then cancelled", async () => {
-        const server = makeChainServer();
-        const service = new CiaoService(networkManager, { name: "Waiting", port: 4711, type: "http" });
-        let announcementReason: unknown = undefined;
-
-        // The one announcement goes out on a bound interface and its send is held, so the announcer has sent its last announcement and is pending.
-        server.getBoundInterfaceNames.mock.mockImplementation(() => ["en0"]);
-        server.send.mock.mockImplementation(() => new Promise(() => undefined));
-        service.rebuildServiceRecords();
-        service.serviceState = ServiceState.ANNOUNCING;
-
-        const announcer = new Announcer(server as unknown as MDNSServer, service, { repetitions: 1 });
-
-        service.currentAnnouncer = announcer;
-        // The Responder handles the announcement's own rejection in production, so this row does too and leaves only the waits under test to be read.
-        announcer.announce().catch(reason => {
-          announcementReason = reason;
-        });
-        await realTurn();
-        assert.equal(announcer.hasSentLastAnnouncement(), true);
-
-        service.updateTxt({ version: "2" });
-        service.handleNetworkInterfaceUpdate({ added: [] });
-        await announcer.cancel();
-        await realTurn();
-
-        assert.equal(announcementReason, Announcer.CANCEL_REASON);
       });
     });
   });

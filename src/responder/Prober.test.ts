@@ -11,10 +11,12 @@ import type { NetworkManager } from "../NetworkManager.ts";
 import type { Responder } from "../Responder.ts";
 import { Prober } from "./Prober.ts";
 import { FakeClock } from "../fake-clock.helpers.ts";
+import { reachedNetwork } from "../fake-sockets.helpers.ts";
 
 let clock: FakeClock;
 
 const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
+const sentPacket: TimedSendResult = { interface: "en0", status: "fulfilled" };
 
 /**
  * Enough of a CiaoService for the Prober to build its record set and name its
@@ -207,7 +209,8 @@ describe("Prober", () => {
       const twin = new CiaoService(networkManager, { name: "Kitchen", port: 4712, type: "http" });
       const rejection = mock.fn();
       const server = {
-        sendQueryBroadcast: mock.fn<(...parameters: [DNSProbeQueryDefinition, CiaoService]) => Promise<TimedSendResult[]>>(async () => []),
+        reachedNetwork,
+        sendQueryBroadcast: mock.fn<(...parameters: [DNSProbeQueryDefinition, CiaoService]) => Promise<TimedSendResult[]>>(async () => [sentPacket]),
       };
       let release: (results: TimedSendResult[]) => void = () => {
         throw new Error("The Prober sent no second probe query.");
@@ -236,7 +239,7 @@ describe("Prober", () => {
     }
 
     for (const [ label, results ] of [
-      [ "is sent", [] ],
+      [ "is sent", [sentPacket] ],
       [ "fails", [failedSend] ],
     ] satisfies [string, TimedSendResult[]][]) {
       it(`a tiebreak lost with the second query held, which then ${label}, leaves one timer and probes again one second after the loss`, async () => {
@@ -264,6 +267,40 @@ describe("Prober", () => {
       });
     }
 
+    for (const heldQuery of [ 1, 2, 3 ]) {
+      it("a probe started over with query " + heldQuery + " held leaves one timer, sends three more queries and ends once, whatever becomes of the held "
+        + "one", async () => {
+        const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, type: "http" });
+        const server = {
+          reachedNetwork,
+          sendQueryBroadcast: mock.fn<(...parameters: [DNSProbeQueryDefinition, CiaoService]) => Promise<TimedSendResult[]>>(async () => [sentPacket]),
+        };
+        const ended = mock.fn();
+        let release = (): void => undefined;
+
+        server.sendQueryBroadcast.mock.mockImplementationOnce(() => new Promise(resolve => {
+          release = () => resolve([failedSend]);
+        }), heldQuery - 1);
+        service.rebuildServiceRecords();
+        service.serviceState = ServiceState.PROBING;
+
+        const prober = new Prober({ getAnnouncedServices: () => [] } as unknown as Responder, server as unknown as MDNSServer, service);
+
+        void prober.probe().then(ended);
+        await clock.advanceWithJobs((heldQuery - 1) * 250);
+        assert.deepEqual([ server.sendQueryBroadcast.mock.callCount(), clock.timerCount ], [ heldQuery, 0 ]);
+
+        prober.startOver();
+        assert.equal(clock.timerCount, 1);
+        release();
+        await clock.advanceWithJobs(749);
+        assert.deepEqual([ server.sendQueryBroadcast.mock.callCount(), clock.timerCount, ended.mock.callCount() ], [ heldQuery + 3, 1, 0 ]);
+
+        await clock.advanceWithJobs(1);
+        assert.deepEqual([ server.sendQueryBroadcast.mock.callCount(), clock.timerCount, ended.mock.callCount() ], [ heldQuery + 3, 0, 1 ]);
+      });
+    }
+
     it("a goodbye for the probed name is no conflict, while a live record beside it still renames the service", async () => {
       const held = await probingWithSecondQueryHeld();
       const goodbye = held.twin.srvRecord();
@@ -287,7 +324,7 @@ describe("Prober", () => {
       held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [held.twin.srvRecord()] })[0], endpoint);
       assert.equal(held.service.getFQDN(), "Kitchen (2)._http._tcp.local.");
 
-      held.release([]);
+      held.release([sentPacket]);
       await clock.advanceWithJobs(0);
       assert.equal(clock.timerCount, 1);
 

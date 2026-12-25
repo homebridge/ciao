@@ -6,7 +6,7 @@ import { QType } from "../coder/dns-constants.ts";
 import { Question } from "../coder/Question.ts";
 import type { ResourceRecord } from "../coder/ResourceRecord.ts";
 import type { EndpointInfo, MDNSServer, TimedSendResult } from "../MDNSServer.ts";
-import { SendResultFailedRatio, SendResultFormatError } from "../MDNSServer.ts";
+import { broadcastFailure, SendResultFormatError } from "../MDNSServer.ts";
 import type { Responder } from "../Responder.ts";
 import { ServiceState } from "../ServiceState.ts";
 import { toError } from "../util/errors.ts";
@@ -41,15 +41,14 @@ export class Prober {
   private promiseResolve?: (value?: void | PromiseLike<void>) => void;
   private promiseReject?: (reason?: unknown) => void;
 
-  private serviceEncounteredNameChange = false;
   private sentFirstProbeQuery = false; // we MUST ignore responses received BEFORE the first probe is sent
   private sentQueriesForCurrentTry = 0;
   private sentQueries = 0;
   /**
-   * Numbers the current probing attempt. An attempt ends when it succeeds or fails, and early by a cancel, a lost tiebreak or a rename, and every ending
-   * goes through {@link clear}, which moves the number on. Each probe query captures the number before it is sent, and a query whose send resolves
+   * Numbers the current probing attempt. An attempt ends when it succeeds or fails, and early by a cancel, a lost tiebreak, a rename or {@link startOver}, and
+   * every ending goes through {@link clear}, which moves the number on. Each probe query captures the number before it is sent, and a query whose send resolves
    * after its attempt has ended must not re-arm the timer: whatever ended the attempt owns the Prober by then, and the service state alone cannot tell, as
-   * the service is still probing after a lost tiebreak or a rename, and can be probing again under a new Prober after a cancel.
+   * the service is still probing after all but the cancel, and can be probing again under a new Prober after that.
    */
   private attempt = 0;
 
@@ -89,9 +88,31 @@ export class Prober {
       this.promiseResolve = resolve;
       this.promiseReject = reject;
 
-      this.timer = setTimeout(this.sendProbeRequest.bind(this), Math.random() * PROBE_INTERVAL);
-      this.timer.unref();
+      this.awaitFirstQuery();
     });
+  }
+
+  // RFC 6762 8.1. The first query waits a random time, so that hosts that one event set off, such as a link that came up among them, do not all probe at once.
+  private awaitFirstQuery(): void {
+    this.timer = setTimeout(this.sendProbeRequest.bind(this), Math.random() * PROBE_INTERVAL);
+    this.timer.unref();
+  }
+
+  /**
+   * Probes again from the first query, for a change of the network that the queries sent so far did not take in. The promise of {@link probe} stays pending
+   * meanwhile.
+   *
+   * While no query of the attempt is out there is nothing to repeat, as the first one goes out on every interface with the records of that moment. The wait ahead of it
+   * is then left as it is, because the second after a lost tiebreak (RFC 6762 8.2) is not to be cut short.
+   */
+  public startOver(): void {
+    if (this.timer && this.sentQueriesForCurrentTry === 0) {
+      return;
+    }
+
+    debug("Probing for '%s' starts over for a change of the network", this.service.getFQDN());
+    this.clear();
+    this.awaitFirstQuery();
   }
 
   public cancel(): void {
@@ -126,13 +147,14 @@ export class Prober {
       debug("Probing for '%s' finished successfully", this.service.getFQDN());
       this.promiseResolve!();
 
-      if (this.serviceEncounteredNameChange) {
-        this.service.informAboutNameUpdates();
-      }
+      this.service.informAboutNameUpdates();
     }
   }
 
   private sendProbeRequest(): void {
+    // The query is on its way from here on, so what starts the probe over has one to repeat.
+    this.timer = undefined;
+
     if (this.sentQueriesForCurrentTry === 0) { // this is the first query sent, init some stuff
       // RFC 6762 8.2. When a host is probing for a group of related records with the same
       //    name (e.g., the SRV and TXT record describing a DNS-SD service), only
@@ -142,11 +164,8 @@ export class Prober {
       //    cases, the Authority Section must contain *all* the records and
       //    proposed rdata being probed for uniqueness.
 
-      // it states *all* records, though we include ALL A/AAAA records as well, even
-      // though it may not be relevant data if the probe query is published on different interfaces.
-      // Having the same "format" probed on all interfaces, the simultaneous probe tiebreaking
-      // algorithm can work correctly. Otherwise, we would conflict with ourselves in a situation were
-      // a device is connected to the same network via Wi-Fi and Ethernet.
+      // It states all records, every A and AAAA record among them, though some are of no use on the interface a probe goes out on. The probe is then one
+      // packet for every interface, and a tiebreak (RFC 6762 8.2) compares the same records whichever interface another host's probe is heard on.
       this.records = [
         this.service.srvRecord(), this.service.txtRecord(),
         this.service.ptrRecord(), ...this.service.subtypePtrRecords(),
@@ -208,16 +227,14 @@ export class Prober {
         return;
       }
 
-      const failRatio = SendResultFailedRatio(results);
-      if (failRatio === 1) {
-        // debug: rejected below, and the Responder logs and retries it (homebridge/ciao#72)
-        debug(SendResultFormatError(results, `Failed to send probe queries for '${this.service.getFQDN()}'`));
+      if (!this.server.reachedNetwork(results)) {
+        // The console hears nothing of it here, as the Responder logs the failure and retries it (homebridge/ciao#72).
         this.endProbing(false);
-        this.promiseReject!(new Error("Probing failed as of socket errors!"));
-        return; // all failed => thus probing failed
+        this.promiseReject!(broadcastFailure("The probe", results));
+        return;
       }
 
-      if (failRatio > 0) {
+      if (results.some(({ status }) => status !== "fulfilled")) {
         // some queries on some interfaces failed, but not all. We log that but consider that to be a success
         // at this point we are not responsible for removing stale network interfaces or something
 
@@ -306,8 +323,6 @@ export class Prober {
 
     this.service.serviceState = ServiceState.PROBING;
 
-    this.serviceEncounteredNameChange = true;
-
     this.timer = setTimeout(this.sendProbeRequest.bind(this), 1000);
     this.timer.unref();
   }
@@ -351,7 +366,7 @@ export class Prober {
     }
     // now run the actual tiebreaking algorithm to decide the winner
 
-    // tiebreaking is actually run pretty often, as we always receive our own packets
+    // A tiebreak is run for another host's probe alone, as the server hands us none of our own packets while it knows them.
 
     // first of all build our own records
     const answers = this.records; // already sorted
@@ -371,8 +386,8 @@ export class Prober {
       this.timer = setTimeout(this.sendProbeRequest.bind(this), 1000);
       this.timer.unref();
     }
-    // Otherwise it is a tie: both sides hold exactly the same records, so there is no conflict. This is the common case, as we receive our own probe
-    // queries too, so it is not logged.
+    // Otherwise it is a tie: both sides hold exactly the same records, so there is no conflict (RFC 6762 8.2.1). A probe of our own that comes back once the
+    // server has forgotten it ends here too, so a tie is not logged.
   }
 
 }

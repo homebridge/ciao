@@ -1,20 +1,17 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
-import dgram from "dgram";
-import { EventEmitter } from "events";
 import { ServiceState } from "./CiaoService.ts";
 import { DNSPacket, PacketType } from "./coder/DNSPacket.ts";
-import { MDNSServer } from "./MDNSServer.ts";
 import { NetworkManager } from "./NetworkManager.ts";
 import { Responder } from "./Responder.ts";
 import { FakeClock } from "./fake-clock.helpers.ts";
+import { FakeKernel } from "./fake-sockets.helpers.ts";
 
 /* A host with two interfaces on one network hears each of its packets twice. The socket a packet went out on hears it at once, as multicast loopback is on, and
  * the socket of the other interface hears it when the network has carried it there. An access point can hold a multicast packet back for a while, which is
  * 200 ms here.
  *
- * The server knows a packet for its own once on each socket it sent it on, and its own loopback has used that up by the time the second copy arrives. So the
- * Responder is handed that copy as it would be another host's.
+ * Neither copy may read as another host's, whatever the service has come to hold since the packet was sent.
  */
 describe("Responder, hearing its own packets on another interface of the same network", () => {
   // The Responder built by its own constructor, as getResponder() would hand every row the same one.
@@ -25,8 +22,6 @@ describe("Responder, hearing its own packets on another interface of the same ne
   let sent: PacketType[];
 
   beforeEach(() => {
-    const sockets: Map<string, EventEmitter> = new Map();
-
     clock = new FakeClock();
     sent = [];
     mock.method(Math, "random", () => 0);
@@ -35,29 +30,15 @@ describe("Responder, hearing its own packets on another interface of the same ne
         name: "en" + index, loopback: false, mac: "00:00:5e:00:53:0" + index, ip4Netmask: "255.255.255.0", ipv4, ipv4Netaddress: "192.0.2.0",
       } ]),
     ));
-    mock.method(dgram, "createSocket", () => {
-      let own = "";
-      const socket = Object.assign(new EventEmitter(), {
-        addMembership: (_group: string, address: string) => {
-          own = address;
-          sockets.set(address, socket);
-        },
-        bind: (_port: number, done: () => void) => done(), close: () => socket.emit("close"),
-        send: (message: Buffer, _port: number, _address: string, done: () => void) => {
-          const source = { address: own, family: "IPv4", port: MDNSServer.MDNS_PORT };
-
-          if (own === addresses[0]) {
-            sent.push(DNSPacket.decode(source, message).type);
-          }
-          done();
-          for (const [ address, receiver ] of sockets) {
-            setTimeout(() => receiver.emit("message", message, source), address === own ? 0 : 200);
-          }
-        },
-        setMulticastInterface: mock.fn(), setMulticastLoopback: mock.fn(), setMulticastTTL: mock.fn(), setRecvBufferSize: mock.fn(), setTTL: mock.fn(),
-      });
-
-      return socket as unknown as dgram.Socket;
+    new FakeKernel({
+      carry: on => addresses.map(address => [ address, address === on ? 0 : 200 ]),
+      delivery: "macos",
+      send: ({ message, on }, done) => {
+        if (on === addresses[0]) {
+          sent.push(DNSPacket.decode({ address: on, family: "IPv4", port: 5353 }, message).type);
+        }
+        done();
+      },
     });
   });
 

@@ -6,13 +6,15 @@ import { Responder } from "./Responder.ts";
 import type { NetworkManager } from "./NetworkManager.ts";
 import { Announcer } from "./responder/Announcer.ts";
 import { FakeClock } from "./fake-clock.helpers.ts";
+import { reachedNetwork } from "./fake-sockets.helpers.ts";
 
 let clock: FakeClock;
 
 interface FakeResponderInternal {
   server: {
-    sendQueryBroadcast: Mock<() => Promise<never[]>>;
-    getBoundInterfaceNames: Mock<() => never[]>;
+    reachedNetwork: typeof reachedNetwork;
+    sendQueryBroadcast: Mock<() => Promise<{ status: string; interface: string }[]>>;
+    socketNamesFor: () => string[];
     send: Mock<() => Promise<{ status: string; interface: string }>>;
   };
   promiseChain: Promise<void>;
@@ -33,8 +35,9 @@ interface FakeResponderFacade {
 
 function makeFakeResponder() {
   const server = {
-    sendQueryBroadcast: mock.fn(async () => []),
-    getBoundInterfaceNames: mock.fn(() => []),
+    reachedNetwork,
+    sendQueryBroadcast: mock.fn(async () => [{ status: "fulfilled", interface: "en0" }]),
+    socketNamesFor: () => ["en0"],
     send: mock.fn(async () => ({ status: "fulfilled", interface: "en0" })),
   };
 

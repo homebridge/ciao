@@ -1,4 +1,5 @@
 import { mock } from "node:test";
+import os from "os";
 
 interface PendingTimer {
   callback: () => void;
@@ -16,7 +17,7 @@ export function settle(): Promise<void> {
 }
 
 /**
- * A clock a test moves by hand, standing in for the global `setTimeout`, `clearTimeout` and `Date`.
+ * A clock a test moves by hand, standing in for the global `setTimeout`, `clearTimeout` and `Date`, and for `os.uptime()`.
  *
  * It runs one timer at a time, in the order of their due times and of their arming where those are equal, with the clock reading each timer's own due time,
  * as the event loop does. A timer armed while the clock moves, by another timer or by a promise job between two of them, waits at least a millisecond, as it
@@ -31,6 +32,8 @@ export class FakeClock {
   private readonly pending = new Map<NodeJS.Timeout, PendingTimer>();
   // Raised from the first timer of an advance to its end.
   private advancing = false;
+  // How many milliseconds the time of day was set ahead, which the host's uptime knows nothing of.
+  private setAhead = 0;
 
   constructor(now = Date.now()) {
     mock.timers.enable({ apis: ["Date"], now });
@@ -38,6 +41,7 @@ export class FakeClock {
     mock.method(globalThis, "clearTimeout", (timer?: NodeJS.Timeout) => {
       this.pending.delete(timer!);
     });
+    mock.method(os, "uptime", () => (Date.now() - this.setAhead) / 1000);
   }
 
   /** The number of timers armed and neither run nor cleared. */
@@ -79,6 +83,20 @@ export class FakeClock {
       this.advancing = false;
     }
     mock.timers.setTime(end);
+  }
+
+  /** Moves the time of day and the uptime on and runs nothing, as while the host sleeps. A timer that fell due meanwhile runs late, once the clock is moved again. */
+  standStill(milliseconds: number): void {
+    mock.timers.setTime(Date.now() + milliseconds);
+  }
+
+  /** Sets the time of day ahead, as a host does that has fetched the time. No time passes by that, so every timer is as far from being due as before. */
+  setTimeOfDayAhead(milliseconds: number): void {
+    this.setAhead += milliseconds;
+    for (const timer of this.pending.values()) {
+      timer.due += milliseconds;
+    }
+    mock.timers.setTime(Date.now() + milliseconds);
   }
 
   private arm(callback: () => void, delay = 0): NodeJS.Timeout {

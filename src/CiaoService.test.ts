@@ -8,9 +8,9 @@ import { DNSLabelCoder } from "./coder/DNSLabelCoder.ts";
 import { DNSPacket, QType, RClass, RType } from "./coder/DNSPacket.ts";
 import { Question } from "./coder/Question.ts";
 import { AAAARecord } from "./coder/records/AAAARecord.ts";
+import type { NetworkChange } from "./MDNSServer.ts";
 import type { NetworkInterface } from "./NetworkManager.ts";
 import { NetworkManager } from "./NetworkManager.ts";
-import type { Announcer } from "./responder/Announcer.ts";
 import { dnsLowerCase } from "./util/dns-equal.ts";
 import { escapeLabel, splitLabels, wireLength } from "./util/dns-labels.ts";
 import { FakeClock } from "./fake-clock.helpers.ts";
@@ -678,7 +678,7 @@ describe("CiaoService", () => {
 
       service.on(InternalServiceEvent.REPUBLISH, (callback: PublishCallback) => callback(new Error("The republish failed.")));
       service.serviceState = ServiceState.ANNOUNCED;
-      service.handleNetworkInterfaceUpdate({ added: [{ name: "en1", loopback: false, mac: "00:00:5e:00:53:02", ipv4: "192.0.2.7" }] });
+      service.handleNetworkInterfaceUpdate({ appeared: ["en1"], gained: [], lost: [] });
 
       assert.equal(exit.mock.callCount(), 0);
       assert.equal(log.mock.callCount(), 0);
@@ -687,30 +687,87 @@ describe("CiaoService", () => {
     });
   });
 
-  /* A network update that comes in once the last announcement is out waits for that announcement to settle. Node reports an unhandled rejection only after a
-   * real turn of the event loop, so the row ends on one: the runner then hears the rejection while the row still runs and fails the row, where a later one would
-   * fail the file.
+  /* What a service asks of its Responder as the network of its host changes, by what it is restricted to and whether it publishes IPv6 addresses. The host holds the
+   * interfaces a row gives by the time the service is told. A name to be verified is probed again (RFC 6762 8), and an address that went is announced away (8.4).
    */
-  describe("a network update waiting for the last announcement", () => {
-    it("should be dropped, with no unhandled rejection, when destroy() lands before it runs", async () => {
-      const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
-      const service = new CiaoService(networkManager, { name: "Test Service", port: 4711, type: "http" });
-      const republish = mock.fn();
+  describe("a change of the network", () => {
+    const eth0: NetworkInterface = {
+      name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.5", ipv6: "fe80::5", globallyRoutableIpv6: "2001:db8::5", uniqueLocalIpv6: "fd00::5",
+    };
+    const eth1: NetworkInterface = { name: "eth1", loopback: false, mac: "00:00:5e:00:53:02", ipv4: "198.51.100.5" };
+    const at = (interfaceName: string, address: string): NetworkChange["gained"] => [{ address, interfaceName }];
+    const nothing: NetworkChange = { appeared: [], gained: [], lost: [] };
+    const appeared = { appeared: ["eth0"] };
 
-      service.on(InternalServiceEvent.UNPUBLISH, callback => callback());
-      service.on(InternalServiceEvent.REPUBLISH, republish);
-      service.serviceState = ServiceState.ANNOUNCING;
-      service.currentAnnouncer = {
-        awaitAnnouncement: async () => undefined, hasSentLastAnnouncement: () => true, leavesServiceAnnounced: () => false,
-      } as unknown as Announcer;
+    for (const [ asksFor, rows ] of [
+      [ "to be published again", [
+        [ "an interface that appeared", {}, [eth0], appeared ],
+        [ "an interface that appeared and that it is restricted to", { restrictedAddresses: ["eth0"] }, [eth0], appeared ],
+        [ "an interface that appeared with the address it is restricted to", { restrictedAddresses: ["192.0.2.5"] }, [eth0], appeared ],
+        [ "an IPv4 address that came", {}, [eth0], { gained: at("eth0", "192.0.2.5"), lost: at("eth0", "192.0.2.4") } ],
+        [ "a link-local IPv6 address that came", {}, [eth0], { gained: at("eth0", "fe80::5") } ],
+        [ "a routable IPv6 address that came", {}, [eth0], { gained: at("eth0", "2001:db8::5") } ],
+        [ "a unique local IPv6 address that came", {}, [eth0], { gained: at("eth0", "fd00::5") } ],
+      ] ],
+      [ "nothing", [
+        [ "a change that brought and took nothing", {}, [eth0], {} ],
+        [ "an interface that appeared and that it is not restricted to", { restrictedAddresses: ["eth1"] }, [ eth0, eth1 ], appeared ],
+        [ "an interface it is restricted to an address of, which appeared with another", { restrictedAddresses: ["192.0.2.5"] }, [{ ...eth0, ipv4: "192.0.2.4" }],
+          appeared ],
+        [ "an address that came to an interface it is not restricted to", { restrictedAddresses: ["eth1"] }, [ eth0, eth1 ], { gained: at("eth0", "192.0.2.5") } ],
+        [ "an address that came beside the one it is restricted to", { restrictedAddresses: ["192.0.2.5"] }, [eth0], { gained: at("eth0", "2001:db8::5") } ],
+        [ "an IPv6 address that came, its IPv6 records off", { disabledIpv6: true }, [eth0], { gained: at("eth0", "2001:db8::5") } ],
+        [ "an IPv6 address that went, its IPv6 records off", { disabledIpv6: true }, [eth0], { lost: at("eth0", "2001:db8::6") } ],
+        [ "an address that went from an interface it is not restricted to", { restrictedAddresses: ["eth1"] }, [ eth0, eth1 ], { lost: at("eth0", "192.0.2.4") } ],
+        [ "an address that went beside the one it is restricted to", { restrictedAddresses: ["192.0.2.5"] }, [eth0], { lost: at("eth0", "2001:db8::6") } ],
+        [ "the address it is restricted to, which another took the place of", { restrictedAddresses: ["192.0.2.5"] }, [{ ...eth0, ipv4: "192.0.2.4" }],
+          { gained: at("eth0", "192.0.2.4"), lost: at("eth0", "192.0.2.5") } ],
+      ] ],
+      [ "its records to be announced", [
+        [ "an address that went", {}, [eth0], { lost: at("eth0", "2001:db8::6") } ],
+        [ "an address that went from an interface it is restricted to", { restrictedAddresses: ["eth0"] }, [ eth0, eth1 ], { lost: at("eth0", "2001:db8::6") } ],
+        [ "an address that went as an interface appeared that it is not restricted to", { restrictedAddresses: ["eth1"] }, [ eth0, eth1 ],
+          { ...appeared, lost: at("eth1", "2001:db8::6") } ],
+      ] ],
+    ] satisfies [string, [string, Partial<ServiceOptions>, NetworkInterface[], Partial<NetworkChange>][]][]) {
+      for (const [ what, options, interfaces, change ] of rows) {
+        it("should have the service ask for " + asksFor + ": " + what, () => {
+          // An address given to restrict a service is looked up on the host as the service is created.
+          const resolveInterface = mock.method(NetworkManager, "resolveInterface", () => "eth0");
+          const networkManager = { getInterfaceMap: () => new Map(interfaces.map(present => [ present.name, present ])) } as unknown as NetworkManager;
+          const service = new CiaoService(networkManager, { name: "Test Service", port: 4711, type: "http", ...options });
+          const asked: string[] = [];
 
-      service.handleNetworkInterfaceUpdate({ added: [] });
-      await service.destroy();
-      await new Promise(resolve => setTimeout(resolve, 10));
+          resolveInterface.mock.restore();
+          service.on(InternalServiceEvent.REPUBLISH, () => asked.push("to be published again"));
+          service.on(InternalServiceEvent.RECORD_UPDATE, () => asked.push("its records to be announced"));
+          service.serviceState = ServiceState.ANNOUNCED;
+          service.handleNetworkInterfaceUpdate({ ...nothing, ...change });
 
-      assert.equal(service.isDestroyed(), true);
-      assert.equal(republish.mock.callCount(), 0);
-    });
+          assert.deepEqual(asked, asksFor === "nothing" ? [] : [asksFor]);
+          // The records follow the interfaces, whatever is asked for.
+          assert.equal(service.getRecordsGeneration(), 1);
+        });
+      }
+    }
+
+    // The records of a service that is being probed are announced once the probe is over, so nothing needs to be announced of them before.
+    for (const [ state, asked ] of [ [ ServiceState.PROBING, 0 ], [ ServiceState.ANNOUNCING, 1 ] ] satisfies [ServiceState, number][]) {
+      it("should have a service that is " + state + " ask to be published again as an announced one does, and " + (asked ? "" : "not ")
+        + "to announce its records", () => {
+        const networkManager = { getInterfaceMap: () => new Map([[ "eth0", eth0 ]]) } as unknown as NetworkManager;
+        const service = new CiaoService(networkManager, { name: "Test Service", port: 4711, type: "http" });
+        const [ republish, update ] = [ mock.fn(), mock.fn() ];
+
+        service.on(InternalServiceEvent.REPUBLISH, republish);
+        service.on(InternalServiceEvent.RECORD_UPDATE, update);
+        service.serviceState = state;
+        service.handleNetworkInterfaceUpdate({ ...nothing, ...appeared });
+        assert.deepEqual([ republish, update ].map(spy => spy.mock.callCount()), [ 1, 0 ]);
+        service.handleNetworkInterfaceUpdate({ ...nothing, lost: at("eth0", "2001:db8::6") });
+        assert.deepEqual([ republish, update ].map(spy => spy.mock.callCount()), [ 1, asked ]);
+      });
+    }
   });
 
   describe("TXT values", () => {

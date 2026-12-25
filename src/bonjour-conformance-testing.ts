@@ -4,6 +4,7 @@ process.env.BCT = "yes"; // set bonjour conformance testing env (used to enable 
 import http from "http";
 import readline from "readline";
 import ciao, { ServiceType } from "./index.ts";
+import { errorMessage } from "./util/errors.ts";
 
 const rl = readline.createInterface({
   input: process.stdin,
@@ -46,7 +47,10 @@ server.on("listening", () => {
 const exitHandler = (signal: number): void => {
   rl.close();
 
-  responder.shutdown().then(() => {
+  // The exit code tells of the signal whether or not the goodbye went out.
+  responder.shutdown().catch(error => {
+    console.error("The shutdown failed, so other hosts may hold the service until its records expire: " + errorMessage(error));
+  }).then(() => {
     process.exit(128 + signal);
   });
 };

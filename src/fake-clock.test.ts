@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
+import os from "os";
 import { FakeClock, settle } from "./fake-clock.helpers.ts";
 
 /* The rows a clock moved by one tick over the whole span gets wrong come first: it reads the end of the span in every timer it runs, so a timer armed by
@@ -69,6 +70,34 @@ describe("FakeClock", () => {
 
     await settle();
     assert.deepEqual(ran, [ "first timer", "second timer", "job of the first timer" ]);
+  });
+
+  it("runs a timer that fell due while the clock stood still once it moves again, at the time it then is", () => {
+    const ran: number[] = [];
+
+    setTimeout(() => ran.push(Date.now() - start), 100);
+    clock.standStill(5000);
+    assert.deepEqual(ran, []);
+
+    clock.advance(0);
+    assert.deepEqual(ran, [5000]);
+  });
+
+  it("sets the time of day ahead by itself, with no timer due any sooner, while the uptime goes on with the time that passes, a sleep's among it", () => {
+    const ran: number[] = [];
+    const upSince = os.uptime();
+    // In whole milliseconds, as the difference of two such numbers of seconds is off by a little.
+    const uptime = (): number => Math.round((os.uptime() - upSince) * 1000);
+
+    setTimeout(() => ran.push(uptime()), 100);
+    clock.setTimeOfDayAhead(3600000);
+    assert.deepEqual([ Date.now() - start, uptime() ], [ 3600000, 0 ]);
+
+    clock.advance(99);
+    assert.deepEqual(ran, []);
+    clock.advance(1);
+    clock.standStill(5000);
+    assert.deepEqual([ ran, uptime() ], [ [100], 5100 ]);
   });
 
   it("runs timers in the order they fall due, and in the order they were armed where that is the same", () => {

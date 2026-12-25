@@ -13,6 +13,7 @@ import type { NetworkInterface, NetworkManager } from "./NetworkManager.ts";
 import { Responder } from "./Responder.ts";
 import { InterfaceNotFoundError } from "./util/errors.ts";
 import { FakeClock } from "./fake-clock.helpers.ts";
+import { reachedNetwork } from "./fake-sockets.helpers.ts";
 
 let clock: FakeClock;
 
@@ -56,9 +57,11 @@ function makeQueryResponder(options: Partial<ServiceOptions> = {}, addresses: Pa
     pendingUpdates: new Map(),
     promiseChain: Promise.resolve(),
     server: {
-      getBoundInterfaceNames: () => [],
+      reachedNetwork,
+      send: async () => ({ interface: "en0", status: "fulfilled" }),
       sendQueryBroadcast: async () => [],
       sendResponse: (packet: DNSPacket, destination: EndpointInfo | string) => sent.push([ packet, destination ]),
+      socketNamesFor: () => ["en0"],
     },
     servicePointer: new Map(),
     servicesWithRecordsOut: new Map(),
@@ -309,7 +312,7 @@ describe("Responder.handleQuery", () => {
 
     for (const [ label, withdraw ] of [
       [ "end()", service => void service.end() ],
-      [ "a network change, which has it probed again", service => service.handleNetworkInterfaceUpdate({ added: [] }) ],
+      [ "a network change, which has it probed again", service => service.handleNetworkInterfaceUpdate({ appeared: ["en1"], gained: [], lost: [] }) ],
     ] satisfies [string, (service: CiaoService) => void][]) {
       it(`is not sent after ${label}`, () => {
         const { responder, sent, service } = makeQueryResponder();

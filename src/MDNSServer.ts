@@ -1,5 +1,4 @@
 import assert from "assert";
-import os from "os";
 import { createHash } from "crypto";
 import createDebug from "debug";
 import type { Socket } from "dgram";
@@ -13,6 +12,7 @@ import type {
 import { OpCode, PacketType, RCode } from "./coder/dns-constants.ts";
 import { DNSPacket } from "./coder/DNSPacket.ts";
 import type {
+  InterfaceChange,
   InterfaceName,
   IPAddress,
   NetworkInterface,
@@ -22,9 +22,10 @@ import {
   IPFamily,
   NetworkManager,
   NetworkManagerEvent,
+  socketsHearOtherInterfaces,
+  zoneNaming,
 } from "./NetworkManager.ts";
-import { getNetAddress } from "./util/domain-formatter.ts";
-import { errorMessage, errorStack, InterfaceNotFoundError, toError } from "./util/errors.ts";
+import { ERR_INTERFACE_NOT_FOUND, errorMessage, errorStack, InterfaceNotFoundError, toError } from "./util/errors.ts";
 
 const debug = createDebug("ciao:MDNSServer");
 
@@ -56,27 +57,11 @@ export type TimedSendResult = SendFulfilledResult | SendRejectedResult | SendTim
 export type SendCallback = (error?: Error | null) => void;
 
 /**
- * Returns the ration of rejected SendResults in the array.
- * A ratio of 0 indicates all sends were successful.
- * A ration of 1 indicates all sends failed.
- * A number in between signals that some of the sends failed.
- *
- * @param results - Array of {@link SendResult}
+ * Whether the console is to hear of a send that failed. The errors that a network which is away gives are no fault to report, and the server itself tells of a
+ * socket that is not open. A send that timed out, or met any other error, is a fault.
  */
-export function SendResultFailedRatio(results: SendResult[] | TimedSendResult[]): number {
-  if (results.length === 0) {
-    return 0;
-  }
-
-  let failedCount = 0;
-
-  for (const result of results) {
-    if (result.status !== "fulfilled") {
-      failedCount++;
-    }
-  }
-
-  return failedCount / results.length;
+export function isFaultToReport(result: TimedSendResult): boolean {
+  return result.status === "timeout" || (result.status === "rejected" && !MDNSServer.isSilencedSocketError(result.reason));
 }
 
 export function SendResultFormatError(results: SendResult[] | TimedSendResult[], prefix?: string, includeStack = false): string {
@@ -126,6 +111,18 @@ export function SendResultFormatError(results: SendResult[] | TimedSendResult[],
 
     return string;
   }
+}
+
+/**
+ * The error of a broadcast that reached no network (see {@link MDNSServer.reachedNetwork}). Its message says what each interface gave, and its cause holds the results.
+ *
+ * @param what - What was broadcast, as the subject of the message.
+ * @param results - The outcome of each send, none when there was nothing to send on.
+ */
+export function broadcastFailure(what: string, results: TimedSendResult[]): Error {
+  return new Error(results.length > 0
+    ? SendResultFormatError(results, what + " reached no network")
+    : what + " reached no network: there is no interface to send on yet, or none with an address that the service is restricted to.", { cause: results });
 }
 
 /**
@@ -179,19 +176,87 @@ export interface MDNSServerOptions {
   advertiseIpv6?: boolean;
 }
 
+/** An address of this host, with the interface it is on. */
+export interface InterfaceAddress {
+  address: IPAddress;
+  interfaceName: InterfaceName;
+}
+
+/**
+ * What the sockets of the server stand for that they did not when its handler was last told. An interface without a socket is not in it, as nothing can be sent there.
+ */
+export interface NetworkChange {
+  /** The interfaces a socket was opened on: one that is new, one that was made again, and one whose socket could not be opened until now. */
+  appeared: InterfaceName[];
+  /** The addresses that came to an interface, in place of another or beside those it had. */
+  gained: InterfaceAddress[];
+  /** The addresses that went from an interface, one that another took the place of among them. */
+  lost: InterfaceAddress[];
+}
+
+/** The layer above the server, which is handed what the server hears: the packets of other hosts, and what a change of this host's network came to. */
 export interface PacketHandler {
 
   handleQuery(packet: DNSPacket, rinfo: EndpointInfo): void;
 
   handleResponse(packet: DNSPacket, rinfo: EndpointInfo): void;
 
+  /** Called once the sockets have followed a change of the network, or one was opened late, so whatever is sent from here on leaves by them. */
+  handleNetworkChange(change: NetworkChange): void;
+
+}
+
+/** A socket that an interface calls for: one that joins the group there, or a receiver, which hears what is sent directly to one address of the interface. */
+interface WantedSocket {
+  /** The address the socket joins the group on and sends from, or the one a receiver is bound to. */
+  address: IPAddress;
+  /** The name of the socket that answers what a receiver hears. Only a receiver has one. */
+  beside?: InterfaceName;
+  family: IPFamily;
+  interfaceName: InterfaceName;
+  /** What names the interface beside an IPv6 address. */
+  zone: string;
+}
+
+/** A socket that is called for and could not be opened. */
+interface FailedSocket {
+  /** What the socket is, as a line on it says. */
+  description: string;
+  /** Whether the console was told of it. */
+  reported: boolean;
+}
+
+/** A socket the server has opened. */
+interface OpenSocket {
+  /** The address the socket stands on, as {@link WantedSocket} has it. None while the socket still binds. */
+  address?: IPAddress;
+  beside?: InterfaceName;
+  /** Whether the handler was told of the socket. A socket opened in the place of another is told of again. */
+  handlerTold: boolean;
+  interfaceName: InterfaceName;
+  /** What fails each send that is under way, for when the socket closes first. Node drops the packet then and never calls back. */
+  sends: Set<() => void>;
+  /** Settles once the socket stands, or is closed. */
+  settled: Promise<void>;
+  socket: Socket;
+}
+
+// The name of an interface's socket for one address family, which the handler is given with a packet and gives back to send one.
+function socketNameOf(name: InterfaceName, family: IPFamily): InterfaceName {
+  return family === IPFamily.IPv6 ? name + "/6" : name;
+}
+
+// The address a socket of the family joins the group on. An interface often has none of one family, on a healthy dual-stack host too, so nothing is said of it (#72).
+function addressOf(networkInterface: NetworkInterface, family: IPFamily): IPAddress | undefined {
+  return family === IPFamily.IPv6 ? networkInterface.ipv6 : networkInterface.ipv4;
 }
 
 /**
  * This class can be used to create a mdns server to send and receive mdns packets on the local network.
  *
  * It binds one udp4 socket for every interface that holds an IPv4 address, and one udp6 socket for every interface that holds a link-local IPv6
- * address when {@link MDNSServerOptions.advertiseIpv6} is set. An IPv6 socket goes by the interface's name with "/6" appended.
+ * address when {@link MDNSServerOptions.advertiseIpv6} is set. An IPv6 socket goes by the interface's name with "/6" appended. On Linux receivers
+ * stand beside them, a socket for each IPv4 address of the interface and one for its link-local IPv6 address, each of which hears what is sent directly to it.
  */
 export class MDNSServer {
 
@@ -205,20 +270,38 @@ export class MDNSServer {
   public static readonly MULTICAST_IPV6 = "FF02::FB";
 
   public static readonly SEND_TIMEOUT = 200; // milliseconds
-  // Sent packets are tracked to suppress multicast loopback. Entries older than this
-  // are pruned: loopback normally completes in <1ms, so 5s gives ample headroom while
-  // preventing unbounded growth when packets never loop back (observed on some Linux
-  // setups and busy mDNS networks).
+  // How long a packet we sent is known for our own when it comes back. The kernel's copy is back within a millisecond, while one that a second interface on the
+  // same network hears has been across that network, where an access point can hold it for a while. The span leaves room for that and bounds what is kept.
   public static readonly SENT_PACKETS_TTL = 5000; // milliseconds
+  // How long a socket that could not be opened waits to be opened again. Each time it fails again the wait doubles, up to the longest.
+  public static readonly RETRY_DELAY = 2000; // milliseconds
+  public static readonly LONGEST_RETRY_DELAY = 60 * 1000; // milliseconds
 
   private readonly handler: PacketHandler;
   private readonly networkManager: NetworkManager;
 
-  private readonly sockets: Map<InterfaceName, Socket> = new Map();
-  // Per-interface map of packet-hash -> array of send timestamps. An array (not a single
-  // timestamp) is required so that duplicate packets sent in quick succession each have a
-  // corresponding loopback suppression — matching the original array-based semantics.
-  private readonly sentPackets: Map<InterfaceName, Map<string, number[]>> = new Map();
+  /* Every socket the server has open, from the moment it is opened, so whatever closes an interface or the server closes a socket that still binds as well. One
+   * that joins the group goes by its interface's name for the family, and a receiver by the name of the socket it stands beside with its address after it.
+   *
+   * Only Linux has receivers. It hands a direct packet to one socket alone, the one bound last of those bound to every address, across every program on the host. A
+   * socket bound to the address itself comes ahead of them all, so a direct question (RFC 6762 5.5) reaches us unless another program binds that address after we
+   * did. A receiver joins no group and sends nothing. It hears everything sent directly to its address, the unicast answers another program here asked for among it
+   * (RFC 6762 15.1). Such a program asks for a multicast answer the next time (RFC 6762 5.4), which every socket hears. On macOS the program that would lose its
+   * first answers is the system's own responder, which every other program there finds devices through.
+   */
+  private readonly openSockets: Map<string, OpenSocket> = new Map();
+  // Those of the open sockets that have joined the group, which are the ones a packet is sent on.
+  private readonly sockets: Map<InterfaceName, OpenSocket> = new Map();
+  // The sockets that are called for and could not be opened, by their names. While there are any, one timer runs that has them all opened again.
+  private readonly failedSockets: Map<string, FailedSocket> = new Map();
+  private retryDelay = MDNSServer.RETRY_DELAY;
+  private retryTimer: NodeJS.Timeout | undefined;
+  /* The packets we sent within the last SENT_PACKETS_TTL, by the hash of their bytes, each with the time it lapses. One record serves every socket and a match
+   * uses nothing up, because how often a packet comes back, and on which socket, is the platform's to decide: Linux hands each socket on the port every copy, and
+   * a host with two interfaces on one network hears on each what it sent on the other. A packet of another host with these very bytes carries our own records,
+   * which RFC 6762 8.2 and 9 call no conflict, so taking it for ours loses nothing.
+   */
+  private readonly sentPackets: Map<string, number> = new Map();
   private sentPacketsCleanupTimer: NodeJS.Timeout | undefined;
 
   // RFC 6762 15.1. If we are not the first responder bound to 5353 we can't receive unicast responses
@@ -261,6 +344,30 @@ export class MDNSServer {
     return this.sockets.keys();
   }
 
+  /**
+   * The names of the sockets a service's packets go out on: those its interfaces call for, open or not. A send on one that is not open fails, so whoever broadcasts
+   * for the service sees that an interface was left out.
+   */
+  public socketNamesFor(service: CiaoService): InterfaceName[] {
+    // I don't like the fact that we put the check inside the MDNSServer, as it should be independent of the above layer.
+    // Though I think this is currently the easiest approach.
+    return Array.from(this.wantedSockets()).filter(([ name, { beside } ]) => beside === undefined && service.advertisesOnInterface(name)).map(([name]) => name);
+  }
+
+  /**
+   * Whether a broadcast reached a network. What goes out on the loopback nearly always leaves and is heard by this host alone, so it counts only where the loopback was
+   * all there was to send on, as on a host without a network. A broadcast with nothing to send on reached nobody.
+   *
+   * @param results - The outcome of the send on each socket that {@link socketNamesFor} names.
+   */
+  public reachedNetwork(results: TimedSendResult[]): boolean {
+    const loopbacks = new Set(Array.from(this.networkManager.getInterfaceMap().values()).filter(({ loopback }) => loopback)
+      .flatMap(({ name }) => this.advertiseFamilies.map(family => socketNameOf(name, family))));
+    const beyondThisHost = results.filter(({ interface: name }) => !loopbacks.has(name));
+
+    return (beyondThisHost.length > 0 ? beyondThisHost : results).some(({ status }) => status === "fulfilled");
+  }
+
   public async bind(): Promise<void> {
     if (this.closed) {
       throw new Error("Cannot rebind closed server!");
@@ -274,73 +381,20 @@ export class MDNSServer {
     // wait for the first network interfaces to be discovered
     await this.networkManager.waitForInit();
 
-    // shutdown() may have run while we were waiting. It only closes the sockets it can see,
-    // so any socket opened from here on would stay open and keep the process alive (#27).
-    if (this.closed) {
-      return;
-    }
+    await this.followInterfaces();
 
-    const promises: Promise<void>[] = [];
-
-    const interfaces = Array.from(this.networkManager.getInterfaceMap().values());
-
-    // Linux delivers direct unicast (RFC 6762 §5.5) to the last matching wildcard
-    // socket. If loopback binds last, its source filter discards LAN questions.
-    // Only prefer a LAN when there is exactly one IPv4 interface to choose.
-    const lan = interfaces.filter(iface => iface.ipv4 && !iface.loopback);
-    const loopback = os.platform() === "linux" && lan.length === 1 && this.advertiseFamilies.includes(IPFamily.IPv4)
-      ? interfaces.find(iface => iface.ipv4 && iface.loopback)
-      : undefined;
-    if (loopback) {
-      await this.bindInterface(loopback.name, IPFamily.IPv4);
-      const socket = this.sockets.get(loopback.name);
-      if (socket) {
-        promises.push(this.bindLocalUnicast(socket, loopback));
-      }
-    }
-
-    for (const iface of interfaces) {
-      for (const family of this.advertiseFamilies) {
-        if (iface === loopback && family === IPFamily.IPv4) {
-          continue;
-        }
-        promises.push(this.bindInterface(iface.name, family));
-      }
-    }
-
-    return Promise.all(promises).then(() => {
-      // shutdown() may have run while the sockets were binding, and a closed server is never bound.
-      this.bound = !this.closed;
-      // map void[] to void
-    });
-  }
-
-  // Keep direct localhost questions off the LAN wildcard socket. An
-  // address-specific bind wins over a wildcard without joining multicast.
-  private bindLocalUnicast(owner: Socket, iface: NetworkInterface): Promise<void> {
-    return new Promise(resolve => {
-      const receiver = this.createDgramSocket(iface.name, true, "udp4");
-      const close = (): void => {
-        receiver.removeListener("error", close);
-        owner.removeListener("close", close);
-        receiver.close();
-        resolve();
-      };
-      owner.once("close", close);
-      receiver.once("error", close);
-      receiver.bind(MDNSServer.MDNS_PORT, iface.ipv4!, () => {
-        receiver.removeListener("error", close);
-        resolve();
-      });
-    });
+    // shutdown() may have run while we were waiting, and a closed server is never bound.
+    this.bound = !this.closed;
   }
 
   public shutdown(): void {
     this.networkManager.shutdown();
 
-    for (const socket of this.sockets.values()) {
-      socket.close();
+    for (const name of this.openSockets.keys()) {
+      this.closeSocket(name);
     }
+
+    this.startRetriesOver();
 
     if (this.sentPacketsCleanupTimer !== undefined) {
       clearTimeout(this.sentPacketsCleanupTimer);
@@ -350,7 +404,7 @@ export class MDNSServer {
     this.bound = false;
     this.closed = true;
 
-    this.sockets.clear();
+    this.failedSockets.clear();
     this.sentPackets.clear();
   }
 
@@ -369,9 +423,7 @@ export class MDNSServer {
       const results: TimedSendResult[] = [];
 
       for (const value of values) {
-        // Array.concat returns a new array without mutating; use push so per-packet
-        // results are actually accumulated. The previous form silently produced an
-        // empty array, hiding socket failures from probe/query failure-ratio checks.
+        // Every packet's results are kept, as whoever asks what the broadcast reached reads them all. push() adds to the array, where concat() would return another.
         results.push(...value);
       }
 
@@ -394,7 +446,7 @@ export class MDNSServer {
       if (result.status === "rejected") {
         if (callback) {
           callback(new Error("Encountered socket error on " + result.interface + ": " + result.reason.message));
-        } else {
+        } else if (isFaultToReport(result)) {
           MDNSServer.logSocketError(result.interface, result.reason);
         }
       } else if (callback) {
@@ -414,16 +466,10 @@ export class MDNSServer {
     this.assertBeforeSend(message, IPFamily.IPv4);
 
     const promises: Promise<TimedSendResult>[] = [];
-    for (const [name, socket] of this.sockets) {
-      if (!service.advertisesOnInterface(name)) {
-        // I don't like the fact that we put the check inside the MDNSServer, as it should be independent of the above layer.
-        // Though I think this is currently the easiest approach.
-        continue;
-      }
-
+    for (const name of this.socketNamesFor(service)) {
       const isIPv6 = name.endsWith("/6");
 
-      const send = this.sendOnSocket(socket, name, message, MDNSServer.MDNS_PORT, isIPv6 ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4);
+      const send = this.sendOnSocket(name, message, MDNSServer.MDNS_PORT, isIPv6 ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4);
 
       promises.push(withSendTimeout(send, name));
     }
@@ -461,47 +507,54 @@ export class MDNSServer {
 
     this.assertBeforeSend(message, isIPv6 ? IPFamily.IPv6 : IPFamily.IPv4);
 
-    const socket = this.sockets.get(name);
-    if (!socket) {
+    if (!this.sockets.has(name)) {
       throw new InterfaceNotFoundError(`Could not find socket for given network interface '${name}'`);
     }
 
-    return this.sendOnSocket(socket, name, message, port, address);
+    return this.sendOnSocket(name, message, port, address);
   }
 
   /**
    * Sends one message on one socket and settles with the outcome. The returned promise never rejects: the socket reports a failed send to its callback but
-   * throws for a destination it refuses, port zero among them, and for a socket that is closed, and both arrive here as a rejected result carrying the reason.
-   * Whoever waits on a send therefore reads one answer and needs no rejection handler of its own.
+   * throws for a destination it refuses, port zero among them, and for a socket that is closed, and says nothing of a packet that it closes ahead of. Each arrives
+   * here as a rejected result carrying the reason, as does a socket that is not open. Whoever waits on a send therefore reads one answer and needs no rejection
+   * handler of its own.
    *
-   * @param socket - The socket to send on.
    * @param name - The name the socket is held under, reported with the result.
    * @param message - The encoded packet.
    * @param port - The destination port.
    * @param address - The destination address.
    */
-  private sendOnSocket(socket: Socket, name: InterfaceName, message: Buffer, port: number, address: string): Promise<SendResult> {
-    return new Promise(resolve => {
-      const reject = (reason: Error): void => resolve({ status: "rejected", interface: name, reason: reason });
+  private sendOnSocket(name: InterfaceName, message: Buffer, port: number, address: string): Promise<SendResult> {
+    const open = this.sockets.get(name);
+    const { promise, resolve } = Promise.withResolvers<SendResult>();
+    const reject = (reason: Error): void => resolve({ status: "rejected", interface: name, reason: reason });
+    const fail = (): void => reject(new InterfaceNotFoundError("The socket closed before the packet was sent."));
 
-      try {
-        socket.send(message, port, address, error => {
-          if (error && !MDNSServer.isSilencedSocketError(error)) {
-            reject(error);
-            return;
-          }
+    if (!open) {
+      reject(new InterfaceNotFoundError("The socket is not open."));
+      return promise;
+    }
 
-          // Only a packet that went out can loop back to us, so a silenced error records none.
-          if (!error) {
-            this.maintainSentPacketsInterface(name, message);
-          }
+    open.sends.add(fail);
+    void promise.then(() => open.sends.delete(fail));
 
-          resolve({ status: "fulfilled", interface: name });
-        });
-      } catch (error) {
-        reject(toError(error));
-      }
-    });
+    try {
+      open.socket.send(message, port, address, error => {
+        if (error) {
+          reject(error);
+          return;
+        }
+
+        // Only a packet that went out can loop back to us.
+        this.rememberSentPacket(message);
+        resolve({ status: "fulfilled", interface: name });
+      });
+    } catch (error) {
+      reject(toError(error));
+    }
+
+    return promise;
   }
 
   private checkUnicastResponseFlag(packet: DNSPacket): void {
@@ -520,50 +573,27 @@ export class MDNSServer {
       "DNS cannot exceed the size of 9000 bytes even with IP Fragmentation!");
   }
 
-  private maintainSentPacketsInterface(name: InterfaceName, packet: Buffer): void {
-    const hash = MDNSServer.hashPacket(packet);
-    let packets = this.sentPackets.get(name);
-    if (!packets) {
-      packets = new Map<string, number[]>();
-      this.sentPackets.set(name, packets);
-    }
-
-    const timestamps = packets.get(hash);
-    if (timestamps) {
-      timestamps.push(Date.now());
-    } else {
-      packets.set(hash, [Date.now()]);
-    }
-
+  private rememberSentPacket(packet: Buffer): void {
+    this.sentPackets.set(MDNSServer.hashPacket(packet), Date.now() + MDNSServer.SENT_PACKETS_TTL);
     this.scheduleSentPacketsCleanup();
   }
 
-  private checkIfPacketWasPreviouslySentFromUs(name: InterfaceName, packet: Buffer): boolean {
-    const packets = this.sentPackets.get(name);
-    if (!packets) {
+  private isOwnPacket(packet: Buffer): boolean {
+    // This runs for every packet on the network, and a server that has sent nothing lately has nothing to compare one with, so it hashes none.
+    if (this.sentPackets.size === 0) {
       return false;
     }
 
-    const hash = MDNSServer.hashPacket(packet);
-    const timestamps = packets.get(hash);
-    if (timestamps && timestamps.length > 0) {
-      timestamps.shift(); // remove exactly one entry, preserving duplicate-packet semantics
-      if (timestamps.length === 0) {
-        packets.delete(hash);
-      }
-      return true;
-    }
+    const lapsesAt = this.sentPackets.get(MDNSServer.hashPacket(packet));
 
-    return false;
+    return lapsesAt !== undefined && lapsesAt > Date.now();
   }
 
   /**
-   * Schedules a one-shot cleanup pass that prunes {@link sentPackets} entries older than
-   * {@link SENT_PACKETS_TTL}. Reschedules itself while entries remain. Does nothing if a
+   * Schedules a one-shot cleanup pass that drops the {@link sentPackets} entries that have lapsed. Reschedules itself while entries remain. Does nothing if a
    * pass is already scheduled or the server is closed.
    *
-   * Opportunistic pruning on receive would not suffice: on setups where some packets
-   * never loop back (RFC 6762 doesn't guarantee loopback delivery over UDP), the map
+   * Dropping an entry when its packet comes back would not suffice: some packets never do (RFC 6762 doesn't guarantee loopback delivery over UDP), and the map
    * would otherwise grow without bound on quiet or outbound-heavy interfaces.
    */
   private scheduleSentPacketsCleanup(): void {
@@ -574,23 +604,15 @@ export class MDNSServer {
     this.sentPacketsCleanupTimer = setTimeout(() => {
       this.sentPacketsCleanupTimer = undefined;
 
-      const cutoff = Date.now() - MDNSServer.SENT_PACKETS_TTL;
-      let remaining = 0;
+      const now = Date.now();
 
-      for (const packets of this.sentPackets.values()) {
-        for (const [hash, timestamps] of packets) {
-          while (timestamps.length > 0 && timestamps[0] <= cutoff) {
-            timestamps.shift();
-          }
-          if (timestamps.length === 0) {
-            packets.delete(hash);
-          } else {
-            remaining += timestamps.length;
-          }
+      for (const [ hash, lapsesAt ] of this.sentPackets) {
+        if (lapsesAt <= now) {
+          this.sentPackets.delete(hash);
         }
       }
 
-      if (remaining > 0) {
+      if (this.sentPackets.size > 0) {
         this.scheduleSentPacketsCleanup();
       }
     }, MDNSServer.SENT_PACKETS_TTL);
@@ -606,137 +628,7 @@ export class MDNSServer {
     return createHash("md5").update(packet).digest("base64");
   }
 
-  private createDgramSocket(name: InterfaceName, reuseAddr = false, type: "udp4" | "udp6" = "udp4"): Socket {
-    const socket = dgram.createSocket({
-      type: type,
-      reuseAddr: reuseAddr,
-    });
-
-    socket.on("message", (data: Buffer, rinfo: AddressInfo) => this.handleMessage(name, data, rinfo, type === "udp6" ? IPFamily.IPv6 : IPFamily.IPv4));
-    socket.on("error", error => {
-      if (!MDNSServer.isSilencedSocketError(error)) {
-        MDNSServer.logSocketError(name, error);
-      }
-    });
-
-    return socket;
-  }
-
-  private bindSocket(socket: Socket, networkInterface: NetworkInterface, family: IPFamily): Promise<void> {
-    return new Promise((resolve, reject) => {
-      // A socket whose bind fails is never registered, so neither closeSocket nor shutdown would ever close it, and the failure closes it here before rejecting.
-      const errorHandler = (error: Error): void => {
-        try {
-          socket.close();
-        } catch (error) {
-          // Ignore
-        }
-        reject(new Error("Failed to bind on interface " + networkInterface.name + ": " + error.message));
-      };
-      const isIPv6 = family === IPFamily.IPv6;
-      const socketName = isIPv6 ? networkInterface.name + "/6" : networkInterface.name;
-
-      socket.once("error", errorHandler);
-
-      // By the time a socket's close arrives its name may belong to another socket: the one already registered when this socket was refused at bind
-      // completion, or one registered after this socket was closed. So a close forgets the name only while the name still maps to this socket.
-      socket.on("close", () => {
-        if (this.sockets.get(socketName) === socket) {
-          this.sockets.delete(socketName);
-        }
-      });
-
-      socket.bind(MDNSServer.MDNS_PORT, () => {
-        socket.removeListener("error", errorHandler);
-
-        if (this.closed) {
-          // shutdown() ran while this socket was binding, and it isn't in this.sockets yet,
-          // so nothing else would ever close it (#27)
-          try {
-            socket.close();
-          } catch (error) {
-            // Ignore
-          }
-          resolve();
-          return;
-        }
-
-        const interfaceAddress = isIPv6 ? networkInterface.ipv6 : networkInterface.ipv4;
-
-        /* This is the one place a socket is registered, so the rule that a family's socket exists only while its interface holds that family's address is
-         * held here. A network change can arrive while the socket binds and remove the interface, or take or change the address the bind started for. That
-         * change finds no socket to close or move, so where an address remains it binds a fresh socket of its own. The socket is therefore registered only
-         * when the interface's current record holds the very address it is about to join and no socket holds its name yet, and is closed otherwise. A bind
-         * started without an address of its family is closed whatever the current record holds: here when the record has gained one, and by the branch below
-         * when it has not.
-         */
-        const currentInterface = this.networkManager.getInterface(networkInterface.name);
-        const currentAddress = isIPv6 ? currentInterface?.ipv6 : currentInterface?.ipv4;
-
-        if (currentAddress !== interfaceAddress || this.sockets.has(socketName)) {
-          debug("Closing the %s socket that finished binding on %s, as the interface's current address differs from the one the socket was bound for or its " +
-            "name is taken: %o", family, networkInterface.name, { boundAddress: interfaceAddress, currentAddress: currentAddress });
-          try {
-            socket.close();
-          } catch (error) {
-            // Ignore
-          }
-          resolve();
-          return;
-        }
-
-        // A host can refuse a receive buffer this large. The buffer only keeps a burst of packets from being dropped, so the socket goes on with the size it has.
-        try {
-          socket.setRecvBufferSize(800*1024); // setting max recv buffer size to 800KiB (Pi will max out at 352KiB)
-        } catch (error) {
-          debug("Failed to set the receive buffer size of the %s socket on %s: %s", family, networkInterface.name, errorMessage(error));
-        }
-
-        const multicastAddress = isIPv6 ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4;
-
-        if (!interfaceAddress) {
-          // There isn't necessarily an IPv4 and IPv6 address assigned to every interface even on dual-stack systems.
-          // Because that is normal rather than a fault, it goes to debug: this fires once per interface per family
-          // at bind time, and again on every network change, so on a dual-stack host with several adapters it would
-          // otherwise print on a perfectly healthy default start - which is exactly what a quiet-console consumer
-          // cannot have (#72).
-          debug("Warning: no " + (isIPv6 ? "IPv6" : "IPv4") + " address available on " + networkInterface.name);
-          try {
-            socket.close();
-          } catch (error) {
-            // Ignore
-          }
-          resolve();
-          return;
-        }
-
-        try {
-          // an IPv6 membership is joined on the interface the zone names; the link-local address alone
-          // carries no scope, so the kernel would pick the default multicast interface, or refuse (EADDRNOTAVAIL)
-          socket.addMembership(multicastAddress, isIPv6 ? interfaceAddress + "%" + networkInterface.name : interfaceAddress!);
-
-          socket.setMulticastInterface(isIPv6 ? interfaceAddress + "%" + networkInterface.name : interfaceAddress!);
-
-          socket.setMulticastTTL(MDNSServer.MDNS_TTL); // outgoing multicast datagrams
-          socket.setTTL(MDNSServer.MDNS_TTL); // outgoing unicast datagrams
-
-          socket.setMulticastLoopback(true); // We can't disable multicast loopback, as otherwise queriers on the same host won't receive our packets
-
-          this.sockets.set(socketName, socket);
-          resolve();
-        } catch (error) {
-          try {
-            socket.close();
-          } catch (closeError) {
-            debug("Error while closing socket which failed to bind. Error may be expected: " + errorMessage(closeError));
-          }
-          reject(new Error("Error binding socket on " + networkInterface.name + ": " + errorStack(error)));
-        }
-      });
-    });
-  }
-
-  private handleMessage(name: InterfaceName, buffer: Buffer, rinfo: AddressInfo, family: IPFamily): void {
+  private handleMessage(name: InterfaceName, buffer: Buffer, rinfo: AddressInfo, family: IPFamily, direct: boolean): void {
     if (!this.bound) {
       return;
     }
@@ -747,60 +639,23 @@ export class MDNSServer {
       return;
     }
 
-    const networkInterface = this.networkManager.getInterface(name);
-    if (!networkInterface) {
+    if (!this.networkManager.getInterface(name)) {
       debug("Received packet on non existing network interface: %s!", name);
       return;
     }
-    // a sent packet is kept under the name of the socket it went out on, "<name>/6" for an IPv6 one
-    const socketName = family === IPFamily.IPv6 ? networkInterface.name + "/6" : networkInterface.name;
-    if (this.checkIfPacketWasPreviouslySentFromUs(socketName, buffer)) {
+
+    // Linux hands a multicast packet to the sockets of every interface, whichever it arrived on. Only the interface it belongs to answers it, with addresses that
+    // are valid there, so over IPv4 neither does the loopback's address leave this host nor another's reach the loopback. This stays ahead of the hash and the
+    // decode, as the copies dropped here are most of what a host with several interfaces hears.
+    if (!this.networkManager.acceptsSource(name, rinfo.address)) {
+      return;
+    }
+
+    if (this.isOwnPacket(buffer)) {
       // multicastLoopback is enabled for every interface, meaning we would receive our own response
       // packets here. Thus, we silence them. We can't disable multicast loopback, as otherwise
       // queriers on the same host won't receive our packets
       return;
-    }
-
-    // We have the following problem on linux based platforms:
-    // When setting up a socket like above (binding on 0.0.0.0:5353) and then adding membership for 224.0.0.251 for
-    // A CERTAIN! interface, we will nonetheless receive packets from ALL other interfaces even the loopback interfaces.
-    // This is not the case on platforms like e.g. macOS. There stuff is properly filtered, and we only receive packets
-    // for the given interface we specified in our membership.
-    // This has the problem, that when receiving packets from other interfaces, that we leak addresses which don't
-    // exist on the given interface. We can't do much about it, as in typically multiple subnet networks, it is valid
-    // that we receive a packet from an ip address which doesn't belong into the subnet of our given interface.
-    // What we can do at least, is the following two things:
-    // * if we are listening on the loopback interface, we filter out any traffic which doesn't belong to the loopback interface
-    // * if we receive a packet from the loopback interface, we filter those out as well.
-    // With that we at least ensure that the loopback address is never sent out to the network.
-    // This is what we do below:
-
-    const isIPv6 = family === IPFamily.IPv6;
-
-    if (isIPv6) {
-      if (networkInterface.loopback !== rinfo.address.includes("%lo")) {
-        debug(
-          "Received packet on a %s interface (%s) which is coming from a %s interface (%s)",
-          networkInterface.loopback ? "loopback" : "non-loopback",
-          name,
-          rinfo.address.includes("%lo") ? "loopback" : "non-loopback",
-          rinfo.address,
-        );
-        // return;
-      }
-    } else {
-      // bindSocket registers an IPv4 socket only when its interface holds the address it joins, and a change that takes the address closes it, so the netmask
-      // is present.
-      const ip4Netaddress = getNetAddress(rinfo.address, networkInterface.ip4Netmask!);
-      if (networkInterface.loopback) {
-        if (ip4Netaddress !== networkInterface.ipv4Netaddress) {
-          return;
-        }
-      } else if (this.networkManager.isLoopbackNetaddressV4(ip4Netaddress)) {
-        debug("Received packet on interface '%s' which is not coming from the same subnet: %o", name,
-          {address: rinfo.address, netaddress: ip4Netaddress, interface: networkInterface.ipv4});
-        return;
-      }
     }
 
     let packet: DNSPacket;
@@ -826,7 +681,7 @@ export class MDNSServer {
     const endpoint: EndpointInfo = {
       address: rinfo.address,
       port: rinfo.port,
-      interface: name + (isIPv6 ? "/6" : ""),
+      interface: socketNameOf(name, family),
     };
 
     if (packet.type === PacketType.QUERY) {
@@ -842,6 +697,14 @@ export class MDNSServer {
         return;
       }
 
+      // RFC 6762 11. A response sent to the group is taken whatever its source, as it cannot have come from off the link, and one sent directly to us only from the
+      // local link. A receiver alone knows that a packet was sent directly, so a direct response that any other socket hears goes unchecked. The section judges by
+      // the networks of the interface the packet arrived on, which Node does not tell, so any network this host is on will do. Over IPv6 a receiver is bound to a
+      // link-local address, which is out of reach from off the link, so there is nothing to check, and the networks we know are IPv4 ones.
+      if (direct && family === IPFamily.IPv4 && this.networkManager.interfacesHolding(rinfo.address).length === 0) {
+        return;
+      }
+
       try {
         this.handler.handleResponse(packet, endpoint);
       } catch (error) {
@@ -850,16 +713,19 @@ export class MDNSServer {
     }
   }
 
-  private static isSilencedSocketError(error: Error): boolean {
+  /** Whether an error of a socket stays off the console. A send that met one failed all the same (see {@link isFaultToReport}). */
+  public static isSilencedSocketError(error: Error): boolean {
     // silence those errors
-    // they happen when the host is not reachable (EADDRNOTAVAIL for 224.0.0.251 or EHOSTDOWN for any unicast traffic)
+    // they happen when the host is not reachable (EADDRNOTAVAIL for 224.0.0.251, EHOSTDOWN for any unicast traffic, or ENETDOWN on an interface that is down)
     // caused by yet undetected network changes.
-    // as we listen to 0.0.0.0 and the socket stays valid, this is not a problem
-    const silenced = error.message.includes("EADDRNOTAVAIL") || error.message.includes("EHOSTDOWN")
-      || error.message.includes("ENETUNREACH") || error.message.includes("EHOSTUNREACH")
+    // A socket stays valid through them once it is bound, so they are no problem there. One that is refused with such an error never hears anything, a receiver
+    // whose address is not there yet above all, so a refusal is never silenced and openSocket reports it.
+    // Of a socket that is not open the console has heard from there, and one that closed under a packet was closed for a network change or for the shutdown.
+    const silenced = error.name === ERR_INTERFACE_NOT_FOUND || error.message.includes("EADDRNOTAVAIL") || error.message.includes("EHOSTDOWN")
+      || error.message.includes("ENETUNREACH") || error.message.includes("EHOSTUNREACH") || error.message.includes("ENETDOWN")
       || error.message.includes("EPERM") || error.message.includes("EINVAL");
     if (silenced) {
-      debug ("Silenced and ignored error (This is/should not be a problem, this message is only for informational purposes): " + error.message);
+      debug("Kept a socket error off the console, as it says no more than that the network is away: %s", error.message);
     }
     return silenced;
   }
@@ -869,112 +735,384 @@ export class MDNSServer {
     return;
   }
 
-  private handleUpdatedNetworkInterfaces(networkUpdate: NetworkUpdate): void {
-    if (networkUpdate.removed) {
-      for (const networkInterface of networkUpdate.removed) {
-        this.closeSocket(networkInterface.name);
-        this.closeSocket(networkInterface.name + "/6");
+  private handleUpdatedNetworkInterfaces({ changes = [] }: NetworkUpdate): void {
+    // What was joined on an interface may have ended with it, and a socket tells nothing of that. Its sockets are closed here, and opened as for one that is new.
+    for (const { madeAgain, name } of changes) {
+      if (madeAgain) {
+        this.advertiseFamilies.forEach(family => this.closeSocket(socketNameOf(name, family)));
       }
     }
 
-    if (networkUpdate.changes) {
-      for (const change of networkUpdate.changes) {
-        this.handleAddressChange(change.name, IPFamily.IPv4, change.outdatedIpv4, change.updatedIpv4);
-        this.handleAddressChange(change.name, IPFamily.IPv6, change.outdatedIpv6, change.updatedIpv6);
+    // The change may be what a failed socket was waiting for, and a socket that fails from here on waits out no delay that others brought about.
+    this.startRetriesOver();
+    void this.followInterfaces(changes);
+  }
+
+  /**
+   * Opens, moves and closes sockets until those that are open are the ones the interfaces call for. It runs at the start, at a network change and after a failure, and
+   * no socket is opened or moved but here, so one that is opened late stands as it would have at the start.
+   *
+   * The returned promise never rejects. It settles once every socket that was still to open stands or is closed. One that could not be opened is reported, and
+   * opened again after a delay (see {@link noteFailure}). The handler is told last, so it hears of nothing while a socket binds, on whichever interface.
+   *
+   * @param changes - What changed on the interfaces the host had already, for a run that follows a change of the network.
+   */
+  private async followInterfaces(changes?: InterfaceChange[]): Promise<void> {
+    // The receivers come second, as one is opened only beside a socket that stands. What is called for is read again for them, because a network change or a
+    // shutdown can land while the sockets bind.
+    for (const receivers of [ false, true ]) {
+      const wanted = this.wantedSockets();
+
+      for (const name of this.openSockets.keys()) {
+        if (!wanted.has(name)) {
+          this.closeSocket(name);
+        }
       }
+      for (const name of this.failedSockets.keys()) {
+        if (!wanted.has(name)) {
+          this.endFailure(name, "is no longer needed. Its interface or its address is gone.");
+        }
+      }
+
+      await Promise.all(Array.from(wanted, ([ name, socket ]) => (socket.beside !== undefined) === receivers ? this.provideSocket(name, socket) : undefined));
     }
 
-    if (networkUpdate.added) {
-      for (const networkInterface of networkUpdate.added) {
-        for (const family of this.advertiseFamilies) {
-          void this.bindInterface(networkInterface.name, family);
+    this.tellHandler(changes);
+  }
+
+  /* Tells the handler what the sockets that stand now bring with them. A change of the network is always told, as the handler's records follow the interfaces, and a
+   * run that follows none is told when a socket was opened. An address that came to an interface without a socket is left out: the socket that is opened there in the
+   * end has the interface told as one that appeared.
+   */
+  private tellHandler(changes?: InterfaceChange[]): void {
+    const untold = Array.from(this.sockets.values()).filter(({ handlerTold }) => !handlerTold);
+
+    if (this.closed || (!changes && untold.length === 0)) {
+      return;
+    }
+
+    for (const open of untold) {
+      open.handlerTold = true;
+    }
+
+    const standing = new Set(Array.from(this.sockets.values(), ({ interfaceName }) => interfaceName));
+    const change: NetworkChange = { appeared: Array.from(new Set(untold.map(({ interfaceName }) => interfaceName))), gained: [], lost: [] };
+
+    for (const { name: interfaceName, ...addresses } of (changes ?? []).filter(({ name }) => standing.has(name))) {
+      const at = (...held: (IPAddress | undefined)[]): InterfaceAddress[] =>
+        held.filter(address => address !== undefined).map(address => ({ address, interfaceName }));
+
+      change.gained.push(...at(addresses.updatedIpv4, addresses.updatedIpv6, addresses.updatedGloballyRoutableIpv6, addresses.updatedUniqueLocalIpv6));
+      change.lost.push(...at(addresses.outdatedIpv4, addresses.outdatedIpv6, addresses.outdatedGloballyRoutableIpv6, addresses.outdatedUniqueLocalIpv6));
+    }
+
+    // Nothing awaits this run, so a throw of the handler would go unhandled, which ends the host process.
+    try {
+      this.handler.handleNetworkChange(change);
+    } catch (error) {
+      console.warn("Error occurred handling a change of the network: " + errorStack(error));
+    }
+  }
+
+  /**
+   * The sockets the interfaces call for, by the names they are held under and in the order they are bound. For each address family that is advertised, an
+   * interface that holds an address of the family has a socket that joins the group on it, and on Linux a receiver at that address and at each further IPv4 one.
+   */
+  private wantedSockets(): Map<string, WantedSocket> {
+    const wanted = new Map<string, WantedSocket>();
+
+    // Nothing would close a socket that is opened after the shutdown, and it would hold the process open (#27).
+    if (this.closed) {
+      return wanted;
+    }
+
+    const interfaces = Array.from(this.networkManager.getInterfaceMap().values());
+
+    // The loopback goes first on Linux. This host can hold addresses we do not know, on an interface that is not ours to use or since the interfaces were last read,
+    // and a direct packet for one of those goes to the socket bound last. The loopback's would drop it, as it keeps nothing from off the host. Elsewhere the
+    // interfaces stay in the order they were given: on macOS it is the socket bound first that hears every direct packet.
+    if (socketsHearOtherInterfaces()) {
+      interfaces.sort((a, b) => Number(b.loopback) - Number(a.loopback));
+    }
+
+    for (const networkInterface of interfaces) {
+      for (const family of this.advertiseFamilies) {
+        const address = addressOf(networkInterface, family);
+
+        if (address === undefined) {
+          continue;
+        }
+
+        const { name: interfaceName, otherIpv4 = [] } = networkInterface;
+        const name = socketNameOf(interfaceName, family);
+        const zone = zoneNaming(networkInterface);
+
+        wanted.set(name, { address, family, interfaceName, zone });
+
+        if (socketsHearOtherInterfaces()) {
+          for (const at of [ address, ...(family === IPFamily.IPv4 ? otherIpv4.map(({ ipv4 }) => ipv4) : []) ]) {
+            wanted.set(name + " " + at, { address: at, beside: name, family, interfaceName, zone });
+          }
         }
       }
     }
+
+    return wanted;
+  }
+
+  /* Sees to it that one socket that is called for is open and stands on its address. One that still binds takes the address its interface holds once it has bound,
+   * and is only waited for. A receiver whose socket does not stand is left to the run that opens the socket.
+   */
+  private async provideSocket(name: string, wanted: WantedSocket): Promise<void> {
+    if (wanted.beside !== undefined && !this.sockets.has(wanted.beside)) {
+      return;
+    }
+
+    const open = this.openSockets.get(name);
+
+    if (open && (open.address === undefined || open.address === wanted.address || this.moveSocket(open, wanted))) {
+      return open.settled;
+    }
+
+    this.closeSocket(name);
+    return this.openSocket(name, wanted);
   }
 
   /**
-   * Keeps one address family's socket in step with an interface change, by the rule that a family's socket exists only while its interface holds an address
-   * of that family, and an advertised family binds one when it gains an address. A family whose address went has its socket closed, a family that holds an
-   * address and has no socket binds one, and a kept socket moves its membership and multicast interface to the new address. A change record carries a
-   * family's addresses only when they changed, so a family with neither is left alone.
+   * Opens a socket and holds it under its name. The returned promise never rejects: it settles once the socket stands, or is closed, whether by its own refusal or by
+   * whatever closed it meanwhile.
    */
-  private handleAddressChange(name: InterfaceName, family: IPFamily, outdatedAddress?: IPAddress, updatedAddress?: IPAddress): void {
-    if (!outdatedAddress && !updatedAddress) {
-      return;
-    }
-
+  private openSocket(name: string, wanted: WantedSocket): Promise<void> {
+    const { address, beside, family, interfaceName } = wanted;
     const isIPv6 = family === IPFamily.IPv6;
-    const socketName = isIPv6 ? name + "/6" : name;
+    const { promise: settled, resolve } = Promise.withResolvers<void>();
+    const socket = dgram.createSocket({
+      type: isIPv6 ? "udp6" : "udp4",
+      reuseAddr: true,
+      // An IPv6 socket takes IPv6 alone. One that took both would hand on an IPv4 packet with its source written as an IPv6 address, which names no interface.
+      ipv6Only: isIPv6,
+    });
+    const open: OpenSocket = { beside, handlerTold: false, interfaceName, sends: new Set(), settled, socket };
+    let bound = false;
 
-    if (!updatedAddress) {
-      debug("Interface %s has lost its %s address %s. Closing that family's socket, if one is open.", name, family, outdatedAddress);
-      this.closeSocket(socketName);
-      return;
-    }
-
-    const socket = this.sockets.get(socketName);
-    if (!socket) {
-      debug("Interface %s holds the %s address %s and no socket for that family. Binding one, if the family is advertised.", name, family, updatedAddress);
-      void this.bindInterface(name, family);
-      return;
-    }
-
-    // As in bindSocket, an IPv6 membership and multicast interface name the interface by its zone, and an IPv4 one by the address alone.
-    const membershipAddress = (address: IPAddress): string => isIPv6 ? address + "%" + name : address;
-    const multicastAddress = isIPv6 ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4;
-
-    const attemptStep = (step: string, run: () => void): void => {
-      try {
-        run();
-      } catch (error) {
-        debug("Error %s for the %s socket on %s: %s", step, family, name, errorMessage(error));
+    const refuse = (error: unknown): void => {
+      // The refusal ends this socket alone: one that was closed meanwhile no longer holds the name.
+      if (this.openSockets.get(name) === open) {
+        this.closeSocket(name);
+        this.noteFailure(name, wanted, error);
       }
     };
 
-    /* Each step of the move is attempted on its own, so a step that fails leaves the rest to run. The membership governs what the socket receives and the
-     * multicast interface governs where it sends: they are independent kernel settings, so a failed join must not keep outgoing traffic on the outdated
-     * address. A socket exists only while its family holds an address, so a kept socket always has an outdated address to leave.
-     */
-    attemptStep("dropping the outdated membership", () => socket.dropMembership(multicastAddress, membershipAddress(outdatedAddress!)));
-    attemptStep("adding the updated membership", () => socket.addMembership(multicastAddress, membershipAddress(updatedAddress)));
-    attemptStep("setting the multicast interface", () => socket.setMulticastInterface(membershipAddress(updatedAddress)));
+    this.openSockets.set(name, open);
+
+    socket.on("message", (data: Buffer, rinfo: AddressInfo) => {
+      const direct = beside !== undefined;
+      const receivedOn = direct ? this.interfaceOfDirectPacket(interfaceName, family, rinfo.address) : interfaceName;
+
+      this.handleMessage(receivedOn, data, rinfo, family, direct);
+    });
+    socket.on("error", error => {
+      if (!bound) {
+        refuse(error);
+      } else if (!MDNSServer.isSilencedSocketError(error)) {
+        MDNSServer.logSocketError(name, error);
+      }
+    });
+    socket.once("close", () => {
+      // The server forgets a socket as it closes it, so one that still has its name here was closed by something else, as Node closes those of a cluster worker that
+      // disconnects. It is forgotten as well, and left to the next run: opening it here would hold a worker that is on its way out.
+      if (this.openSockets.get(name) === open) {
+        this.closeSocket(name);
+      }
+      resolve();
+    });
+
+    // A receiver is bound to its address, which for IPv6 is one only with its zone, and every other socket to every address.
+    socket.bind(MDNSServer.MDNS_PORT, beside === undefined ? undefined : MDNSServer.onInterface(address, wanted), () => {
+      bound = true;
+
+      try {
+        open.address = beside === undefined ? this.joinGroup(name, open, wanted) : address;
+      } catch (error) {
+        refuse(error);
+        return;
+      }
+
+      debug("Opened the socket %s on %s.", name, open.address);
+      this.endFailure(name, "is open now.");
+      resolve();
+    });
+
+    return settled;
   }
 
   /**
-   * Closes the socket held under a socket name, the interface's name for IPv4 and that name with "/6" appended for IPv6, and forgets the name in the
-   * socket map and the sent-packet record. A name with no socket is only forgotten.
+   * Readies a socket that has bound for the group on its interface, and registers it as one to send on. Throws when the group cannot be joined.
+   *
+   * The address is the one the interface holds now, as a network change can move it while the socket binds. A change that takes it closes the socket, so there is one.
+   *
+   * @returns The address the socket joined the group on and sends from.
    */
-  private closeSocket(socketName: InterfaceName): void {
-    const socket = this.sockets.get(socketName);
-    this.sockets.delete(socketName);
-    this.sentPackets.delete(socketName);
-    if (socket) {
-      socket.close();
-    }
-  }
+  private joinGroup(name: InterfaceName, open: OpenSocket, wanted: WantedSocket): IPAddress {
+    const { socket } = open;
+    const address = addressOf(this.networkManager.getInterface(wanted.interfaceName)!, wanted.family)!;
 
-  /**
-   * Opens and binds the socket for one address family of an interface the server is not yet bound on.
-   * Does nothing when that family is not advertised, or the interface is no longer known.
-   * The returned promise never rejects: it resolves once the bind has completed or failed, and a failed bind is logged here.
-   */
-  private async bindInterface(name: InterfaceName, family: IPFamily): Promise<void> {
-    if (this.closed || !this.advertiseFamilies.includes(family)) {
-      return;
-    }
-    const networkInterface = this.networkManager.getInterface(name);
-    if (!networkInterface) {
-      return;
-    }
-
-    const socket = this.createDgramSocket(networkInterface.name, true, family === IPFamily.IPv6 ? "udp6" : "udp4");
+    // A host can refuse a receive buffer this large. The buffer only keeps a burst of packets from being dropped, so the socket goes on with the size it has.
     try {
-      await this.bindSocket(socket, networkInterface, family);
-    } catch (reason) {
-      // A failed bind is not retried on its own; the family binds again when its address next changes and an address of that family remains.
-      console.log("Could not bind detected network interface: " + errorStack(reason));
+      socket.setRecvBufferSize(800*1024); // setting max recv buffer size to 800KiB (Pi will max out at 352KiB)
+    } catch (error) {
+      debug("Failed to set the receive buffer size of the %s socket on %s: %s", wanted.family, wanted.interfaceName, errorMessage(error));
     }
+
+    MDNSServer.useInterface(socket, address, wanted);
+
+    socket.setMulticastTTL(MDNSServer.MDNS_TTL); // outgoing multicast datagrams
+    socket.setTTL(MDNSServer.MDNS_TTL); // outgoing unicast datagrams
+
+    socket.setMulticastLoopback(true); // We can't disable multicast loopback, as otherwise queriers on the same host won't receive our packets
+
+    this.sockets.set(name, open);
+    return address;
+  }
+
+  /**
+   * Moves a socket that stands on one address of its interface to another, and says whether it did. A membership can end with the address it was joined by, so a
+   * leave that fails changes nothing. A join that fails leaves a socket that hears nothing, which the caller opens anew.
+   */
+  private moveSocket(open: OpenSocket, wanted: WantedSocket): boolean {
+    const { address, family, interfaceName } = wanted;
+
+    try {
+      open.socket.dropMembership(MDNSServer.groupOf(family), MDNSServer.onInterface(open.address!, wanted));
+    } catch (error) {
+      debug("Failed to leave the group on %s for the %s socket on %s: %s", open.address, family, interfaceName, errorMessage(error));
+    }
+
+    try {
+      MDNSServer.useInterface(open.socket, address, wanted);
+    } catch (error) {
+      debug("Failed to move the %s socket on %s to %s, so it is opened anew: %s", family, interfaceName, address, errorMessage(error));
+      return false;
+    }
+
+    open.address = address;
+    return true;
+  }
+
+  // Joins the group on an interface and has the socket's multicast packets leave there. Both throw when the interface cannot be used by that address.
+  private static useInterface(socket: Socket, address: IPAddress, wanted: WantedSocket): void {
+    socket.addMembership(MDNSServer.groupOf(wanted.family), MDNSServer.onInterface(address, wanted));
+    socket.setMulticastInterface(MDNSServer.onInterface(address, wanted));
+  }
+
+  private static groupOf(family: IPFamily): IPAddress {
+    return family === IPFamily.IPv6 ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4;
+  }
+
+  // An address as Node takes it to name the interface it is on. A link-local IPv6 address says nothing of its interface without a zone: the kernel would pick the
+  // default interface for it, or refuse it (EADDRNOTAVAIL).
+  private static onInterface(address: IPAddress, { family, zone }: WantedSocket): string {
+    return family === IPFamily.IPv6 ? address + "%" + zone : address;
+  }
+
+  /**
+   * Closes the socket held under a name and forgets it, and the receivers that stand beside it with it. What is still being sent on it settles as failed. What
+   * the socket sent stays known, as a copy can still reach the sockets of other interfaces. A name that holds no socket changes nothing.
+   */
+  private closeSocket(name: string): void {
+    const open = this.openSockets.get(name);
+
+    if (!open) {
+      return;
+    }
+
+    this.openSockets.delete(name);
+    this.sockets.delete(name);
+    for (const fail of open.sends) {
+      fail();
+    }
+
+    try {
+      open.socket.close();
+      debug("Closed the socket %s.", name);
+    } catch (error) {
+      // Closing a socket twice throws. Something else can have closed several before the first of them says so, this one among them.
+      debug("The socket %s was closed already: %s", name, errorMessage(error));
+    }
+
+    for (const [ receiver, { beside } ] of this.openSockets) {
+      if (beside === name) {
+        this.closeSocket(receiver);
+      }
+    }
+  }
+
+  /* Notes a socket that could not be opened and arms the timer that has it opened again, which never holds the process open. The console is told once, at the second
+   * failure in a row, whatever the error: the errors that are silenced for a send leave a socket that is refused with nothing to hear. The first goes to debug, because
+   * a host refuses a new IPv6 address for the second or two in which it checks that no other host has it, and the socket is open at the next try.
+   */
+  private noteFailure(name: string, wanted: WantedSocket, error: unknown): void {
+    const before = this.failedSockets.get(name);
+    const description = MDNSServer.describe(wanted);
+
+    this.failedSockets.set(name, { description, reported: before !== undefined });
+
+    if (before && !before.reported) {
+      console.warn(`CIAO: ${description} could not be opened. It is tried again until it is open. Reason: ${errorMessage(error)}`);
+    } else {
+      debug("%s could not be opened: %s", description, errorMessage(error));
+    }
+
+    if (this.retryTimer === undefined) {
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = undefined;
+        this.retryDelay = Math.min(this.retryDelay * 2, MDNSServer.LONGEST_RETRY_DELAY);
+        void this.followInterfaces();
+      }, this.retryDelay);
+      this.retryTimer.unref();
+    }
+  }
+
+  // Forgets that a socket had failed, if it had, and says how that ended where the failure was told. The timer ends with the last failure.
+  private endFailure(name: string, ending: string): void {
+    const failed = this.failedSockets.get(name);
+
+    if (!failed) {
+      return;
+    }
+
+    this.failedSockets.delete(name);
+    if (this.failedSockets.size === 0) {
+      this.startRetriesOver();
+    }
+
+    if (failed.reported) {
+      console.log(`CIAO: ${failed.description} ${ending}`);
+    } else {
+      debug("%s %s", failed.description, ending);
+    }
+  }
+
+  private startRetriesOver(): void {
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    this.retryDelay = MDNSServer.RETRY_DELAY;
+  }
+
+  private static describe({ address, beside, family, interfaceName }: WantedSocket): string {
+    return beside === undefined ? `The ${family} socket on ${interfaceName}` : `The socket for packets sent directly to ${address} on ${interfaceName}`;
+  }
+
+  /**
+   * The interface that a direct packet belongs to, for a packet heard by a receiver of the interface given. Every address of this host can be reached from each of
+   * its links, as when a container asks the host at its address on the local network, so the packet belongs to an interface its source is on, which answers with
+   * the address the host holds there: the receiver's own when it is one of them, and otherwise the first that the server has a socket to answer from. When there is
+   * none, the packet stays with the receiver's own interface. {@link NetworkManager.acceptsSource} then judges it as it judges any other packet.
+   */
+  private interfaceOfDirectPacket(name: InterfaceName, family: IPFamily, source: IPAddress): InterfaceName {
+    const holding = this.networkManager.interfacesHolding(source);
+
+    return holding.includes(name) ? name : holding.find(holder => this.sockets.has(socketNameOf(holder, family))) ?? name;
   }
 
 }

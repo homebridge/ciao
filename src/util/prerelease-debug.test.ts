@@ -16,11 +16,7 @@ describe("prereleaseDebugNamespaces", () => {
       assert.equal(prereleaseDebugNamespaces("1.3.11-beta.2", undefined, false), "ciao:*");
     });
 
-    // Regression (homebridge/ciao#72): the old guard was `if (!debug)`, and an empty
-    // string is falsy, so `DEBUG=` was indistinguishable from DEBUG being unset. A
-    // consumer pinning a beta had no way to decline the output - and since the enable
-    // covers the namespaces the probe/announce retries log to, they could not get a
-    // quiet console, nor verify they would get one on the stable release.
+    // An empty string is falsy, as undefined is, so the two have to be told apart by comparison: a DEBUG that is not set turns the output on.
     it("treats an explicitly empty DEBUG as an opt-out", () => {
       assert.equal(prereleaseDebugNamespaces("1.3.11-beta.2", "", false), null);
     });
@@ -32,6 +28,12 @@ describe("prereleaseDebugNamespaces", () => {
     it("leaves DEBUG alone when it already asks for ciao", () => {
       assert.equal(prereleaseDebugNamespaces("1.3.11-beta.2", "ciao:Responder", false), null);
     });
+
+    for (const debugEnv of [ "-ciao:*", "express:*,-ciao:*" ]) {
+      it("leaves DEBUG alone when it declines the output with " + debugEnv, () => {
+        assert.equal(prereleaseDebugNamespaces("1.3.11-beta.2", debugEnv, false), null);
+      });
+    }
   });
 
   describe("under bonjour conformance testing", () => {
@@ -39,8 +41,14 @@ describe("prereleaseDebugNamespaces", () => {
       assert.equal(prereleaseDebugNamespaces("1.3.11", undefined, true), "ciao:*");
     });
 
-    it("still honours an explicit opt-out", () => {
+    it("still honors an explicit opt-out", () => {
       assert.equal(prereleaseDebugNamespaces("1.3.11", "", true), null);
     });
+
+    for (const debugEnv of [ "-ciao:*", "express:*,-ciao:*" ]) {
+      it("leaves DEBUG alone on any version when it declines the output with " + debugEnv, () => {
+        assert.deepEqual([ "1.3.11", "1.3.11-beta.2" ].map(version => prereleaseDebugNamespaces(version, debugEnv, true)), [ null, null ]);
+      });
+    }
   });
 });

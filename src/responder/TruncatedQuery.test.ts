@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it, mock } from "node:test";
-import { DNSPacket, QType } from "../coder/DNSPacket.ts";
+import { DNSPacket, PacketType, QType } from "../coder/DNSPacket.ts";
 import { Question } from "../coder/Question.ts";
 import { ARecord } from "../coder/records/ARecord.ts";
 import { TruncatedQuery, TruncatedQueryEvent, TruncatedQueryResult } from "./TruncatedQuery.ts";
@@ -36,7 +36,8 @@ describe("TruncatedQuery", () => {
 
   it("should timeout truncated query without a followup query", () => {
     const clock = new FakeClock();
-    const packet = DNSPacket.createDNSQueryPacket({
+    const packet = new DNSPacket({
+      type: PacketType.QUERY,
       questions: [new Question("test.local", QType.A)],
       answers: [
         answerA1(),
@@ -61,36 +62,55 @@ describe("TruncatedQuery", () => {
   });
 
   describe("timer lifecycle", () => {
-    // The Responder deletes a truncated query by its endpoint on TIMEOUT, so a timeout firing after ABORT deleted the query that endpoint had started since.
-    it("fires no timeout after the query was aborted", () => {
-      const clock = new FakeClock();
-      const truncatedPacket = (): DNSPacket => {
-        const packet = DNSPacket.createDNSQueryPacket({ questions: [new Question("test.local", QType.A)], answers: [answerA1()] });
+    // Has a query arrive in the number of packets given, each marked as truncated, with a known answer of its own and 300 ms behind the one ahead of it.
+    function arrive(clock: FakeClock, count: number): { results: TruncatedQueryResult[]; timeout: ReturnType<typeof mock.fn>; truncatedQuery: TruncatedQuery } {
+      const truncatedPacket = (index: number): DNSPacket => {
+        const answers = [new ARecord("test.local", "192.0.2." + index)];
 
-        packet.flags.truncation = true;
-        return packet;
+        return new DNSPacket({ answers, flags: { truncation: true }, questions: [new Question("test.local", QType.A)], type: PacketType.QUERY });
       };
-      const truncatedQuery = new TruncatedQuery(truncatedPacket());
+      const truncatedQuery = new TruncatedQuery(truncatedPacket(1));
       const timeout = mock.fn();
-      let result: TruncatedQueryResult = TruncatedQueryResult.AGAIN_TRUNCATED;
+      const results: TruncatedQueryResult[] = [];
 
       truncatedQuery.on(TruncatedQueryEvent.TIMEOUT, timeout);
 
-      // A truncated packet every 300 ms keeps the query waiting, until the first packet is more than 5 seconds old.
-      for (let i = 0; i < 20 && result === TruncatedQueryResult.AGAIN_TRUNCATED; i++) {
+      for (let index = 2; index <= count; index++) {
         clock.advance(300);
-        result = truncatedQuery.appendDNSPacket(truncatedPacket());
+        results.push(truncatedQuery.appendDNSPacket(truncatedPacket(index)));
       }
 
-      assert.equal(result, TruncatedQueryResult.ABORT);
+      return { results, timeout, truncatedQuery };
+    }
+
+    // The Responder forgets a truncated query by its endpoint on TIMEOUT, so a query that is over fires none, as that endpoint can have started another one by then.
+    it("ends with the packet that fills it, though that is marked as truncated, and fires no timeout after it", () => {
+      const clock = new FakeClock();
+      const { results, timeout, truncatedQuery } = arrive(clock, 8);
+
+      assert.deepEqual(results, [ ...Array(6).fill(TruncatedQueryResult.AGAIN_TRUNCATED), TruncatedQueryResult.FINISHED ]);
+      assert.equal(truncatedQuery.getArrivedPacketCount(), 8);
+      assert.equal(truncatedQuery.getPacket().answers.size, 8);
 
       clock.advance(1000);
       assert.equal(timeout.mock.callCount(), 0);
       assert.equal(clock.timerCount, 0);
     });
 
-    it("does not pin the event loop on the finalisation timer", () => {
-      const packet = DNSPacket.createDNSQueryPacket({
+    it("goes on waiting with one packet fewer than it takes", () => {
+      const clock = new FakeClock();
+      const { results, timeout } = arrive(clock, 7);
+
+      assert.deepEqual(results, Array(6).fill(TruncatedQueryResult.AGAIN_TRUNCATED));
+      assert.equal(timeout.mock.callCount(), 0);
+
+      clock.advance(500);
+      assert.equal(timeout.mock.callCount(), 1);
+    });
+
+    it("keeps no process alive with the timer of a query that waits", () => {
+      const packet = new DNSPacket({
+        type: PacketType.QUERY,
         questions: [new Question("test.local", QType.A)],
         answers: [answerA1()],
       });
@@ -98,8 +118,7 @@ describe("TruncatedQuery", () => {
 
       const truncatedQuery = new TruncatedQuery(packet);
 
-      // The 400-500ms finalisation timer is created with setTimeout — it must be
-      // unref'd so an idle process is allowed to exit while the handshake stalls.
+      // The timer that ends the wait after 400 to 500 ms is unreferenced, so an idle process can exit while the rest of the query is out.
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const timer = (truncatedQuery as any).timer as NodeJS.Timeout;
       assert.equal(timer.hasRef(), false);
@@ -108,13 +127,15 @@ describe("TruncatedQuery", () => {
     });
 
     it("re-unrefs the timer after a follow-up truncated packet", () => {
-      const packet0 = DNSPacket.createDNSQueryPacket({
+      const packet0 = new DNSPacket({
+        type: PacketType.QUERY,
         questions: [new Question("test.local", QType.A)],
         answers: [answerA1()],
       });
       packet0.flags.truncation = true;
 
-      const packet1 = DNSPacket.createDNSQueryPacket({
+      const packet1 = new DNSPacket({
+        type: PacketType.QUERY,
         questions: [],
         answers: [answerA2()],
       });
@@ -135,7 +156,8 @@ describe("TruncatedQuery", () => {
   });
 
   it("should assemble truncated queries", async () => {
-    const packet0 = DNSPacket.createDNSQueryPacket({
+    const packet0 = new DNSPacket({
+      type: PacketType.QUERY,
       questions: [new Question("test.local", QType.A)],
       answers: [
         answerA1(),
@@ -144,7 +166,8 @@ describe("TruncatedQuery", () => {
     });
     packet0.flags.truncation = true;
 
-    const packet1 = DNSPacket.createDNSQueryPacket({
+    const packet1 = new DNSPacket({
+      type: PacketType.QUERY,
       questions: [],
       answers: [
         answerA2(),
@@ -153,7 +176,8 @@ describe("TruncatedQuery", () => {
     });
     packet1.flags.truncation = true;
 
-    const packet2 = DNSPacket.createDNSQueryPacket({
+    const packet2 = new DNSPacket({
+      type: PacketType.QUERY,
       questions: [],
       answers: [
         answerA4(),

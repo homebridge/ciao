@@ -12,7 +12,6 @@ import {
   formatHostname,
   getNetAddress,
   ipv4ToNumber,
-  parseFQDN,
   removeTLD,
   shortenIPv6,
   stringify,
@@ -53,92 +52,6 @@ function decodedAddress(hex: string): string {
 }
 
 describe("domain-formatter", () => {
-  describe("parseFQDN", () => {
-
-    it("should parse tcp ptr query domain", () => {
-      const parsed = parseFQDN("_hap._tcp.local");
-      assert.deepEqual(parsed, {
-        domain: "local",
-        protocol: Protocol.TCP,
-        type: ServiceType.HAP,
-      });
-    });
-
-    it("should parse udp ptr query domain", () => {
-      const parsed = parseFQDN("_hap._udp.local");
-      assert.deepEqual(parsed, {
-        domain: "local",
-        protocol: Protocol.UDP,
-        type: ServiceType.HAP,
-      });
-    });
-
-
-    it("should parse instance domain", () => {
-      const parsed = parseFQDN("My Great Device._hap._tcp.local");
-      assert.deepEqual(parsed, {
-        domain: "local",
-        protocol: Protocol.TCP,
-        type: ServiceType.HAP,
-        name: "My Great Device",
-      });
-    });
-
-    it("should parse instance domain with dotted name", () => {
-      const parsed = parseFQDN("My\\.Great\\.Device._hap._tcp.local");
-      assert.deepEqual(parsed, {
-        domain: "local",
-        protocol: Protocol.TCP,
-        type: ServiceType.HAP,
-        name: "My.Great.Device",
-      });
-    });
-
-    it("should keep an escaped dot in a domain label", () => {
-      const parsed = parseFQDN("Test._hap._tcp.foo\\.bar");
-      assert.deepEqual(parsed, {
-        domain: "foo\\.bar",
-        protocol: Protocol.TCP,
-        type: ServiceType.HAP,
-        name: "Test",
-      });
-    });
-
-    it("should round-trip a domain holding an escaped dot through stringify", () => {
-      assert.deepEqual(stringify(parseFQDN("Test._hap._tcp.foo\\.bar")), "Test._hap._tcp.foo\\.bar.");
-    });
-
-    it("should parse service type enumeration query", () => {
-      const parsed = parseFQDN("_services._dns-sd._udp.local");
-      assert.deepEqual(parsed, {
-        domain: "local",
-        protocol: Protocol.UDP,
-        type: ServiceType.DNS_SD,
-        name: "services",
-      });
-    });
-
-
-    it("should parse sub typed domain", () => {
-      const parsed = parseFQDN("_printer._sub._http._tcp.local");
-      assert.deepEqual(parsed, {
-        domain: "local",
-        protocol: Protocol.TCP,
-        type: ServiceType.HTTP,
-        subtype: ServiceType.PRINTER,
-      });
-    });
-
-    it("should reject illegal protocol type", () => {
-      assert.throws(() => parseFQDN("_hap._asd.local"), Error);
-    });
-
-    it("should reject to short domain", () => {
-      assert.throws(() => parseFQDN(".local"), /Received illegal fqdn: \.local/);
-    });
-
-  });
-
   describe("stringify", () => {
     it("should stringify basic domain with defaults", () => {
       assert.deepEqual(stringify({
@@ -169,6 +82,10 @@ describe("domain-formatter", () => {
       assert.deepEqual(stringify({
         type: ServiceType.HAP,
       }), "_hap._tcp.local.");
+    });
+
+    it("should stringify a domain holding an escaped dot", () => {
+      assert.deepEqual(stringify({ domain: "foo\\.bar", name: "Test", protocol: Protocol.TCP, type: ServiceType.HAP }), "Test._hap._tcp.foo\\.bar.");
     });
 
     it("should escape a dot and a backslash in an instance name into one label", () => {

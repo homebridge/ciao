@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { Mock } from "node:test";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import os from "os";
+import createDebug from "debug";
 import dgram from "dgram";
 import type { MDNSServerOptions, NetworkChange, SendRejectedResult, TimedSendResult } from "./MDNSServer.ts";
 import { broadcastFailure, isFaultToReport, MDNSServer, withSendTimeout } from "./MDNSServer.ts";
@@ -9,11 +10,13 @@ import type { CiaoService } from "./CiaoService.ts";
 import type { NetworkInterface } from "./NetworkManager.ts";
 import { NetworkManager } from "./NetworkManager.ts";
 import { Question } from "./coder/Question.ts";
+import { PacketType } from "./coder/dns-constants.ts";
 import type { DNSProbeQueryDefinition } from "./coder/DNSPacket.ts";
 import { DNSPacket, QType } from "./coder/DNSPacket.ts";
 import { AAAARecord } from "./coder/records/AAAARecord.ts";
 import { ARecord } from "./coder/records/ARecord.ts";
 import { SRVRecord } from "./coder/records/SRVRecord.ts";
+import { TXTRecord } from "./coder/records/TXTRecord.ts";
 import { FakeClock, settle } from "./fake-clock.helpers.ts";
 import { EVERY_ADDRESS, FakeKernel, FakeSocket } from "./fake-sockets.helpers.ts";
 import { InterfaceNotFoundError } from "./util/errors.ts";
@@ -51,6 +54,19 @@ const isOwn = (s: MDNSServer, buf: Buffer): boolean => (s as any).isOwnPacket(bu
 const hashPacket = (buf: Buffer): string => (MDNSServer as any).hashPacket(buf);
 const sentPacketsMap = (s: MDNSServer): Map<string, number> => (s as any).sentPackets;
 /* eslint-enable @typescript-eslint/no-explicit-any */
+
+// A query of one question, as another host sends it.
+const queryFor = (question: Question): DNSPacket => new DNSPacket({ questions: [question], type: PacketType.QUERY });
+
+// A response of as many octets as given, one TXT record whose strings hold what the header, the name and the fields of the record leave of them.
+function responseOf(octets: number): DNSPacket {
+  const strings: Buffer[] = [];
+
+  for (let left = octets - 34; left > 0; left -= 256) {
+    strings.push(Buffer.alloc(Math.min(left, 256) - 1, "a"));
+  }
+  return DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new TXTRecord("host.local.", strings)] })[0];
+}
 
 describe("MDNSServer", () => {
   /* The sockets of a server built by its constructor over stand-in sockets, on a host whose interfaces a row changes. An address family's socket exists only while
@@ -473,6 +489,63 @@ describe("MDNSServer", () => {
       assert.deepEqual(lines, []);
     });
 
+    it("send to the group of their own address family, with a broadcast as with a packet given to one of them by its name", async () => {
+      const service = { advertisesOnInterface: (name: string) => name.startsWith("eth0") } as CiaoService;
+
+      await start("darwin", [ lo, eth0 ]);
+      const [ , ...onEth0 ] = openSockets();
+      // Where each socket of eth0, the IPv4 one first, sent to since this was last asked.
+      const destinations = (): [string, number][][] => onEth0.map(({ send }) => {
+        const sent = send.mock.calls.map(({ arguments: [ , port, address ] }): [string, number] => [ address, port ]);
+
+        send.mock.resetCalls();
+        return sent;
+      });
+      const groups = [ [[ "224.0.0.251", 5353 ]], [[ "FF02::FB", 5353 ]] ];
+
+      await server.sendQueryBroadcast({ questions: [new Question("_hap._tcp.local.", QType.PTR)] }, service);
+      assert.deepEqual(destinations(), groups);
+
+      await Promise.all([ "eth0", "eth0/6" ].map(name => server.send(responseOf(100), name)));
+      assert.deepEqual(destinations(), groups);
+    });
+
+    // RFC 6762 15.1. Another responder can share the port, and a unicast answer would then reach that one alone.
+    it("ask for no unicast answer in any question of a broadcast", async () => {
+      const service = { advertisesOnInterface: () => true } as unknown as CiaoService;
+
+      await start("darwin", [ lo, eth0 ]);
+      await server.sendQueryBroadcast({ questions: [ "a.local.", "b.local." ].map(name => new Question(name, QType.ANY, true)) }, service);
+
+      const [ message ] = openSockets()[0].send.mock.calls[0].arguments;
+      const { questions } = DNSPacket.decode({ address: "192.0.2.5", family: "IPv4", port: 5353 }, message);
+
+      assert.deepEqual(Array.from(questions.values(), ({ unicastResponseFlag }) => unicastResponseFlag), [ false, false ]);
+    });
+
+    // RFC 6762 17. A packet takes 9000 octets at the most, 28 of them for the headers over IPv4 and 48 over IPv6.
+    for (const [ name, largest ] of [ [ "eth0", 8972 ], [ "eth0/6", 8952 ] ] as const) {
+      it("send a message of " + largest + " octets on " + name + ", and none that is longer", async () => {
+        await start("darwin", [ lo, eth0 ]);
+        assert.deepEqual(await server.send(responseOf(largest), name), { interface: name, status: "fulfilled" });
+        assert.throws(() => server.send(responseOf(largest + 1), name), /DNS cannot exceed the size of 9000 bytes even with IP Fragmentation!/);
+      });
+    }
+
+    it("are gone once the server is closed: a send is rejected, a broadcast has no result, an answer is dropped with no line, and none is bound again", async () => {
+      await start("darwin", [ lo, eth0 ]);
+      server.shutdown();
+
+      for (const [ to, name ] of [ [ "eth0", "eth0" ], [ { address: "fe80::9%eth0", interface: "eth0/6", port: 5353 }, "eth0/6" ] ] as const) {
+        assert.deepEqual(await server.send(responseOf(100), to), { interface: name, reason: new Error("Server is closed"), status: "rejected" });
+      }
+      assert.deepEqual(await server.sendQueryBroadcast({ questions: [] }, { advertisesOnInterface: () => true } as unknown as CiaoService), []);
+      server.sendResponse(responseOf(100), "eth0");
+      await settle();
+      assert.deepEqual(lines, []);
+      await assert.rejects(server.bind(), { message: "Cannot rebind closed server!" });
+    });
+
     // Node's documentation of setMulticastInterface gives a zone as the interface's name on most platforms and as its number on Windows.
     for (const [ platform, zone ] of [ [ "linux", "eth0" ], [ "darwin", "eth0" ], [ "win32", "2" ] ] as const) {
       it("name the interface of an IPv6 address by its " + (platform === "win32" ? "number" : "name") + " as they join, send and move (" + platform + ")", async () => {
@@ -499,7 +572,7 @@ describe("MDNSServer", () => {
     });
 
     it("hand a direct packet on under the interface its source is on, when that has a socket of the family, and under the receiver's own otherwise", async () => {
-      const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("_hap._tcp.local.", QType.PTR)] }).encode();
+      const query = queryFor(new Question("_hap._tcp.local.", QType.PTR)).encode();
 
       await start("linux", [ lo, eth0, eth1, networkInterface("wlan0", { ipv4: "203.0.113.5" }) ]);
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -514,7 +587,7 @@ describe("MDNSServer", () => {
     });
 
     it("hand on a response that was sent directly to the host only from a network the host is on, and one to the group, or a question, from anywhere", async () => {
-      const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("_hap._tcp.local.", QType.PTR)] }).encode();
+      const query = queryFor(new Question("_hap._tcp.local.", QType.PTR)).encode();
       const response = DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [new AAAARecord("host.local.", "2001:db8::1")] })[0].encode();
 
       await start("linux", [
@@ -830,10 +903,8 @@ describe("MDNSServer", () => {
   });
 
   describe("sendQueryBroadcast aggregation", () => {
-    const hostname = "Kitchen.local.";
-
     // A probe for two names whose records take a packet each, and the addresses of the second so many that it takes up to the most octets a message may.
-    const probe = (addresses: number): DNSProbeQueryDefinition => ({
+    const probe = (addresses: number, hostname = "Kitchen.local."): DNSProbeQueryDefinition => ({
       authorities: [
         new SRVRecord("Kitchen._hap._tcp.local.", hostname, 4711),
         ...Array.from({ length: addresses }, (_, index) => new ARecord(hostname, "10." + [ index >> 8, index & 0xff, 5 ].join("."))),
@@ -864,15 +935,19 @@ describe("MDNSServer", () => {
       assert.deepEqual(sent, { eth0: 2, eth1: 2, eth2: 2, eth3: 2 });
     });
 
-    // RFC 6762 17: 9000 octets with the headers, 48 of them over IPv6. The packet for the hostname takes 31 octets and 16 for each address.
-    for (const [ addresses, octets, leaves ] of [ [ 557, 8943, true ], [ 558, 8959, false ] ] satisfies [number, number, boolean][]) {
+    // RFC 6762 17: 9000 octets with the headers, 48 of them over IPv6. The packet for the hostname takes 31 octets, with one more for each letter that "Kitchen.local."
+    // does not have, and 16 for each address.
+    for (const [ addresses, octets, leaves, hostname ] of [
+      [ 557, 8943, true, "Kitchen.local." ], [ 557, 8952, true, "Kitchen-upstairs.local." ], [ 557, 8953, false, "Kitchen-in-winter.local." ],
+      [ 558, 8959, false, "Kitchen.local." ],
+    ] satisfies [number, number, boolean, string][]) {
       it((leaves ? "sends each packet of a probe whose larger one takes " : "sends no packet of a probe one of which would take ") + octets + " octets", async () => {
         const sent: number[] = [];
         const server = serverSending([ "eth0", "eth0/6" ], async (name, message) => {
           sent.push(message.length);
           return { interface: name, status: "fulfilled" };
         });
-        const send = (): Promise<TimedSendResult[]> => server.sendQueryBroadcast(probe(addresses), {} as CiaoService);
+        const send = (): Promise<TimedSendResult[]> => server.sendQueryBroadcast(probe(addresses, hostname), {} as CiaoService);
 
         if (leaves) {
           assert.equal((await send()).length, 2);
@@ -1014,7 +1089,7 @@ describe("MDNSServer", () => {
     it("reaches no handler, while the same bytes from a port that can be answered do", () => {
       const server = makeBareServer();
       const handler = { handleNetworkChange: mock.fn(), handleQuery: mock.fn(), handleResponse: mock.fn() };
-      const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("_hap._tcp.local.", QType.PTR)] }).encode();
+      const query = queryFor(new Question("_hap._tcp.local.", QType.PTR)).encode();
       /* eslint-disable @typescript-eslint/no-explicit-any */
       (server as any).handler = handler;
       (server as any).networkManager = {
@@ -1040,7 +1115,7 @@ describe("MDNSServer", () => {
     it("reaches no handler and costs neither a hash nor a decode, while one of the interface's own costs both", () => {
       const server = makeBareServer();
       const handler = { handleNetworkChange: mock.fn(), handleQuery: mock.fn(), handleResponse: mock.fn() };
-      const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("_hap._tcp.local.", QType.PTR)] }).encode();
+      const query = queryFor(new Question("_hap._tcp.local.", QType.PTR)).encode();
       const decoded = mock.method(DNSPacket, "decode");
       /* eslint-disable @typescript-eslint/no-explicit-any */
       const hashed = mock.method(MDNSServer as any, "hashPacket");
@@ -1062,48 +1137,124 @@ describe("MDNSServer", () => {
     });
   });
 
+  describe("a datagram that a socket hands the server", () => {
+    let decoded: Mock<typeof DNSPacket.decode>;
+    let handler: Record<"handleNetworkChange" | "handleQuery" | "handleResponse", Mock<() => void>>;
+    let hashed: Mock<(packet: Buffer) => string>;
+    let server: MDNSServer;
+    let warn: Mock<typeof console.warn>;
+
+    beforeEach(() => {
+      clock = new FakeClock();
+      handler = { handleNetworkChange: mock.fn(), handleQuery: mock.fn(), handleResponse: mock.fn() };
+      server = Object.assign(makeBareServer(), {
+        handler, networkManager: { acceptsSource: () => true, getInterface: (name: string) => name === "eth0" ? {} : undefined },
+      });
+      // The server hashes what it hears only once it has a packet of its own to compare with.
+      remember(server, Buffer.from([1]));
+      decoded = mock.method(DNSPacket, "decode");
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      hashed = mock.method(MDNSServer as any, "hashPacket") as typeof hashed;
+      warn = mock.method(console, "warn", () => { /* capture */ });
+    });
+
+    afterEach(() => {
+      mock.reset();
+    });
+
+    /* Hands the server a datagram, as the listener of a socket does, and gives what came of it: how often it was hashed, decoded, and handed on as a query and as a
+     * response.
+     */
+    function heard(message: Buffer, { name = "eth0", port = 5353 } = {}): number[] {
+      const spies = [ hashed, decoded, handler.handleQuery, handler.handleResponse ];
+
+      spies.forEach(spy => spy.mock.resetCalls());
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      (server as any).handleMessage(name, message, { address: "192.0.2.9", family: "IPv4", port, size: message.length }, "IPv4", false);
+      return spies.map(spy => spy.mock.callCount());
+    }
+
+    // A response that reaches the handler as it is, with bits of its flags set.
+    const withFlags = (flags: number): Buffer => {
+      const message = responseOf(100).encode();
+
+      message.writeUInt16BE(message.readUInt16BE(2) | flags, 2);
+      return message;
+    };
+
+    for (const [ what, ...messages ] of [
+      [ "of 9001 octets", responseOf(9001).encode() ],
+      [ "of 11 octets, one short of a header", Buffer.alloc(11) ],
+      [ "of 3 octets, which ends within the flags", Buffer.alloc(3) ],
+      [ "with an opcode, whichever of its bits is set", ...[ 1, 2, 4, 8 ].map(opcode => withFlags(opcode << 11)) ],
+      [ "with a response code, whichever of its bits is set", ...[ 1, 2, 4, 8 ].map(withFlags) ],
+    ] satisfies [string, ...Buffer[]][]) {
+      it(what + " reaches no handler and costs neither a hash nor a decode", () => {
+        assert.deepEqual(messages.map(message => heard(message)), messages.map(() => [ 0, 0, 0, 0 ]));
+      });
+    }
+
+    // RFC 6762 18.6 to 18.10 have a receiver ignore the RD, RA, Z, AD and CD bits. The AA and TC bits, set here as well, keep no packet from being read either.
+    it("with every bit of its flags set but those of the opcode and of the response code is handed on", () => {
+      assert.deepEqual(heard(withFlags(0x07f0)), [ 1, 1, 0, 1 ]);
+    });
+
+    it("of 9000 octets is handed on, and so is a header alone", () => {
+      const largest = responseOf(9000).encode();
+
+      assert.equal(largest.length, 9000);
+      assert.deepEqual([ heard(largest), heard(Buffer.alloc(12)) ], [ [ 1, 1, 0, 1 ], [ 1, 1, 1, 0 ] ]);
+    });
+
+    it("that cannot be decoded ends there with nothing thrown, and is written out for its debug line only while that is read", () => {
+      const cutShort = queryFor(new Question("_hap._tcp.local.", QType.PTR)).encode().subarray(0, -1);
+      const lines = mock.method(createDebug, "log", () => undefined);
+      const written = mock.method(cutShort, "toString");
+      const namespaces = createDebug.disable();
+      // What the datagram came to, how often it was written out, and the lines there were.
+      const outcome = (): unknown[] => [ heard(cutShort), written.mock.calls.filter(call => call.arguments[0] === "base64").length, lines.mock.callCount() ];
+
+      try {
+        assert.deepEqual(outcome(), [ [ 1, 1, 0, 0 ], 0, 0 ]);
+        createDebug.enable("ciao:MDNSServer");
+        assert.deepEqual(outcome(), [ [ 1, 1, 0, 0 ], 1, 1 ]);
+      } finally {
+        createDebug.enable(namespaces);
+      }
+    });
+
+    // RFC 6762 6. A response comes from the port of Multicast DNS, and a question from any.
+    it("is handed on as a response only when it comes from port 5353", () => {
+      assert.deepEqual([ 49152, 5353 ].map(port => heard(responseOf(100).encode(), { port })), [ [ 1, 1, 0, 0 ], [ 1, 1, 0, 1 ] ]);
+    });
+
+    it("ahead of the end of the bind reaches no handler and costs nothing", () => {
+      Object.assign(server, { bound: false });
+      assert.deepEqual(heard(responseOf(100).encode()), [ 0, 0, 0, 0 ]);
+    });
+
+    it("for an interface that is gone reaches no handler and costs nothing", () => {
+      assert.deepEqual(heard(responseOf(100).encode(), { name: "eth1" }), [ 0, 0, 0, 0 ]);
+    });
+
+    it("on which the handler throws leaves one line on the console and the server hearing", () => {
+      for (const [ kind, handle, message ] of [
+        [ "query", handler.handleQuery, queryFor(new Question("_hap._tcp.local.", QType.PTR)).encode() ],
+        [ "response", handler.handleResponse, responseOf(100).encode() ],
+      ] as const) {
+        handle.mock.mockImplementationOnce(() => {
+          throw new Error("The handler failed.");
+        });
+        warn.mock.resetCalls();
+        assert.deepEqual([ heard(message), heard(message) ], Array(2).fill([ 1, 1, Number(kind === "query"), Number(kind === "response") ]));
+        assert.deepEqual(warn.mock.calls.map(call => String(call.arguments[0]).split("\n")[0]),
+          ["Error occurred handling incoming (on eth0) dns " + kind + " packet: Error: The handler failed."]);
+      }
+    });
+  });
+
   describe("sendResponse error reporting", () => {
-    // Regression: the constructed Error used result.reason.name (always the
-    // string "Error") instead of result.interface, so callers couldn't tell
-    // which socket actually failed.
-    it("identifies the failing interface in the callback error", (_, done) => {
-      const server = makeBareServer();
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).send = mock.fn(async () => ({
-        status: "rejected",
-        interface: "eth7",
-        reason: new Error("EHOSTUNREACH"),
-      }));
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).sendResponse({}, "eth7", (err?: Error) => {
-        assert.notEqual(err, undefined);
-        assert.ok(err!.message.includes("on eth7"));
-        assert.ok(err!.message.includes("EHOSTUNREACH"));
-        // Old form started with "Encountered socket error on Error:" because
-        // result.reason.name evaluates to "Error" — guard against regression.
-        assert.doesNotMatch(err!.message, /on Error:/);
-        done();
-      });
-    });
-
-    it("preserves the underlying reason message verbatim", (_, done) => {
-      const server = makeBareServer();
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).send = mock.fn(async () => ({
-        status: "rejected",
-        interface: "lo0",
-        reason: new Error("send EBADF"),
-      }));
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).sendResponse({}, "lo0", (err?: Error) => {
-        assert.equal(err!.message, "Encountered socket error on lo0: send EBADF");
-        done();
-      });
-    });
-
-    it("tells the console once of a fault that an answer met, which is sent with no callback", async () => {
+    it("tells the console once of a fault that an answer met", async () => {
       const warn = mock.method(console, "warn", () => { /* capture */ });
       const server = makeBareServer();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1167,6 +1318,13 @@ describe("MDNSServer", () => {
       assert.equal(failure.cause, results);
       assert.equal(broadcastFailure("The probe", []).message,
         "The probe reached no network: there is no interface to send on yet, or none with an address that the service is restricted to.");
+    });
+
+    it("is told by its failure with a line on each send that timed out", () => {
+      const results = [ sent("lo"), ...[ "eth0", "eth1/6" ].map((name): TimedSendResult => ({ interface: name, status: "timeout" })) ];
+
+      assert.equal(broadcastFailure("The probe", results).message,
+        "The probe reached no network (2/3):\n- Sending packet on interface eth0 timed out!\n- Sending packet on interface eth1/6 timed out!");
     });
 
     it("is a fault to report when a send timed out or met an error the network being away does not explain", () => {
@@ -1359,7 +1517,7 @@ describe("MDNSServer", () => {
         mock.method(os, "platform", () => "linux");
         await server.bind();
         assert.deepEqual(new Set(server.getBoundInterfaceNames()), new Set(interfaces.keys()));
-        const query = DNSPacket.createDNSQueryPacket({ questions: [new Question("test._hap._tcp.local", QType.SRV, true)] });
+        const query = queryFor(new Question("test._hap._tcp.local", QType.SRV, true));
         for (const [destination, source] of [[lan.ipv4, "192.0.2.2"], [local.ipv4, local.ipv4]]) {
           kernel.direct(query.encode(), { address: source }, destination);
         }
@@ -1380,6 +1538,53 @@ describe("MDNSServer", () => {
       await server.bind();
       assert.deepEqual(new Set(kernel.sockets.map(({ ipv6Only, type }) => type + ", IPv6 alone: " + ipv6Only)),
         new Set([ "udp4, IPv6 alone: false", "udp6, IPv6 alone: true" ]));
+      server.shutdown();
+    });
+
+    const reported = (address: string, internal = false): os.NetworkInterfaceInfo[] => [
+      { address, cidr: address + "/24", family: "IPv4", internal, mac: "00:00:5e:00:53:01", netmask: "255.255.255.0" },
+    ];
+    const reportedIpv6 = (address: string, scopeid: number): os.NetworkInterfaceInfo[] => [
+      { address, cidr: address + "/64", family: "IPv6", internal: false, mac: "00:00:5e:00:53:01", netmask: "ffff:ffff:ffff:ffff::", scopeid },
+    ];
+
+    for (const [ options, joinedOn ] of [
+      [ {}, [ "192.0.2.5", "fe80::5%en0", "fe80::6%en1", "127.0.0.1" ] ],
+      [ { disableIpv6: true }, [ "192.0.2.5", "127.0.0.1" ] ],
+      [ { excludeIpv6Only: true }, [ "192.0.2.5", "fe80::5%en0", "127.0.0.1" ] ],
+    ] satisfies [MDNSServerOptions, string[]][]) {
+      it("opens the sockets that " + JSON.stringify(options) + " leaves of an interface with both kinds of address and one with IPv6 alone", async () => {
+        mock.method(os, "networkInterfaces", () => ({
+          en0: [ ...reported("192.0.2.5"), ...reportedIpv6("fe80::5", 4) ], en1: reportedIpv6("fe80::6", 5), lo0: reported("127.0.0.1", true),
+        }));
+        mock.method(os, "platform", () => "darwin");
+        const kernel = new FakeKernel();
+        const server = new MDNSServer({ handleNetworkChange: mock.fn(), handleQuery: mock.fn(), handleResponse: mock.fn() },
+          { advertiseIpv6: true, interface: [ "en0", "en1" ], ...options });
+
+        await server.bind();
+        assert.deepEqual(kernel.sockets.flatMap(socket => [...socket.joinedOn]), joinedOn);
+        server.shutdown();
+      });
+    }
+
+    it("opens the loopback's sockets alone while no interface holds the address it is given, and those of the interface as well once one does", async () => {
+      const present = { en0: reported("192.0.2.5"), lo0: reported("127.0.0.1", true) };
+      const networkInterfaces = mock.method(os, "networkInterfaces", () => present);
+      const kernel = new FakeKernel();
+      const joinedOn = (): string[] => kernel.sockets.flatMap(socket => [...socket.joinedOn]);
+
+      clock = new FakeClock(0);
+      mock.method(console, "log", () => { /* swallow */ });
+      mock.method(os, "platform", () => "darwin");
+      const server = new MDNSServer({ handleNetworkChange: mock.fn(), handleQuery: mock.fn(), handleResponse: mock.fn() }, { interface: "203.0.113.9" });
+
+      await server.bind();
+      assert.deepEqual(joinedOn(), ["127.0.0.1"]);
+
+      networkInterfaces.mock.mockImplementation(() => ({ ...present, en1: reported("203.0.113.9") }));
+      await clock.advanceWithJobs(15000);
+      assert.deepEqual(joinedOn(), [ "127.0.0.1", "203.0.113.9" ]);
       server.shutdown();
     });
   });
@@ -1483,6 +1688,17 @@ describe("withSendTimeout", () => {
 
     assert.equal(timers.started().length, 1);
     assert.ok(timers.stopped().includes(timers.started()[0]));
+  });
+
+  it("settles with the timeout 200 milliseconds after the send began, and no sooner", async () => {
+    const clock = new FakeClock();
+    let settled = false;
+
+    void withSendTimeout(new Promise<TimedSendResult>(() => { /* never settles */ }), "en0").then(() => settled = true);
+    await clock.advanceWithJobs(199);
+    assert.equal(settled, false);
+    await clock.advanceWithJobs(1);
+    assert.equal(settled, true);
   });
 
   it("does not hold the event loop open while the send is pending", () => {

@@ -8,8 +8,6 @@ import { ResourceRecord } from "../ResourceRecord.ts";
 
 export class SRVRecord extends ResourceRecord {
 
-  public static readonly DEFAULT_TTL = 120;
-
   readonly hostname: string;
   private lowerCasedHostname?: string;
   readonly port: number;

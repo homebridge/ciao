@@ -135,7 +135,6 @@ describe("CiaoService", () => {
         ip4Netmask: "255.255.255.0",
         ipv4Netaddress: "192.0.2.0",
         ipv6: "fe80::1",
-        ipv6Netmask: "ffff:ffff:ffff:ffff::",
       };
       const networkManager = {
         getInterfaceMap: () => new Map([[networkInterface.name, networkInterface]]),

@@ -1,19 +1,10 @@
 /**
- * The value of `DEBUG` as it stood before the `debug` package was loaded.
+ * The value of `DEBUG` as it stood before ciao loaded the `debug` package.
  *
- * ⚠️ This module must be imported before `debug` anywhere it is used, and
- * `src/index.ts` does exactly that - see the import-order test in
- * `captured-debug-env.test.ts`, which exists because nothing else would catch a
- * reorder.
+ * As it loads, `debug` deletes an empty `DEBUG` from the environment, and from then on nothing in the process tells it from one that was never set. An empty value
+ * declines the debug output of a beta version (see `prerelease-debug.ts`), so it has to be read ahead of that. `src/index.ts` therefore imports this module before
+ * `debug`, and the import-order test in `captured-debug-env.test.ts` holds the order, as nothing else would show that it changed.
  *
- * `debug` initialises itself with `enable(load())`, and its node implementation of
- * `save()` does `delete process.env.DEBUG` for any falsy value. So an explicitly
- * empty `DEBUG` is *erased* the moment `debug` loads, and from then on it is
- * indistinguishable from `DEBUG` never having been set. That is what made the
- * opt-out added for homebridge/ciao#72 silently do nothing: the helper was correct,
- * but by the time it ran the value it needed was already gone.
- *
- * Capturing it here is the only way to tell the two apart, because after `debug`
- * has loaded the information no longer exists anywhere in the process.
+ * Where another module loaded `debug` before ciao, an empty value is gone already and reads as undefined here.
  */
 export const capturedDebugEnv: string | undefined = process.env.DEBUG;

@@ -1,6 +1,5 @@
-// ⚠️ MUST stay above the `debug` import: loading `debug` deletes an empty DEBUG from
-// the environment, so the value has to be read before that happens. Pinned by the
-// import-order test in util/captured-debug-env.test.ts (homebridge/ciao#72).
+// This import stays ahead of the one of `debug`: loading `debug` deletes an empty DEBUG from the environment, so the value has to be read before that happens. The
+// import-order test in util/captured-debug-env.test.ts holds it.
 import { capturedDebugEnv } from "./util/captured-debug-env.ts";
 import createDebug from "debug";
 import { prereleaseDebugNamespaces } from "./util/prerelease-debug.ts";
@@ -9,8 +8,7 @@ import { prereleaseDebugNamespaces } from "./util/prerelease-debug.ts";
 // Under `node -e` and in the REPL, Node defines a global `require` that reads the path from the working directory, so importing the source from the root fails there.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const version: string = typeof require === "undefined" ? "" : require("../package.json").version;
-// enable debug output if beta version or running bonjour conformance testing,
-// unless DEBUG is explicitly set to empty to decline it
+// A beta version prints its debug output, and any version does in a run of the Bonjour Conformance Test, unless DEBUG declines it.
 const prereleaseNamespaces = prereleaseDebugNamespaces(version, capturedDebugEnv, !!process.env.BCT);
 if (prereleaseNamespaces) {
   createDebug.enable(prereleaseNamespaces);

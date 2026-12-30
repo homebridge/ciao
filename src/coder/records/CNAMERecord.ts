@@ -8,8 +8,6 @@ import { ResourceRecord } from "../ResourceRecord.ts";
 
 export class CNAMERecord extends ResourceRecord {
 
-  public static readonly DEFAULT_TTL = ResourceRecord.RR_DEFAULT_TTL;
-
   readonly cname: string;
   private lowerCasedCName?: string;
 

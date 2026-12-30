@@ -186,6 +186,9 @@ export class Responder implements PacketHandler {
    */
   readonly conflictRate = new ConflictRate();
 
+  // How many queries wait for the rest of their known answers at once. Each holds its packets for as long as it waits, so the number bounds what they hold together. A
+  // query that comes past it is answered at once, which can give its querier what a later packet would have listed as known and leaves no answer out.
+  private static readonly MAX_TRUNCATED_QUERIES = 8;
   private readonly truncatedQueries: Map<string, TruncatedQuery> = new Map(); // indexed by <ip>:<port>:<interface>
   private readonly delayedMulticastResponses: QueuedResponse[] = [];
   /**
@@ -1127,11 +1130,6 @@ export class Responder implements PacketHandler {
       const truncatedQueryResult = previousQuery.appendDNSPacket(packet);
 
       switch (truncatedQueryResult) {
-        case TruncatedQueryResult.ABORT: // returned when we detect, that continuously TC queries are sent
-          this.truncatedQueries.delete(endpointId);
-          debug("[%s] Aborting to wait for more truncated queries. Waited a total of %d ms receiving %d queries",
-            endpointId, previousQuery.getTotalWaitTime(), previousQuery.getArrivedPacketCount());
-          return;
         case TruncatedQueryResult.AGAIN_TRUNCATED:
           debug("[%s] Received a query marked as truncated, waiting for more to arrive", endpointId);
           return; // wait for the next packet
@@ -1139,12 +1137,14 @@ export class Responder implements PacketHandler {
           this.truncatedQueries.delete(endpointId);
           packet = previousQuery.getPacket(); // replace packet with the complete deal
 
-          debug("[%s] Last part of the truncated query arrived. Received %d packets taking a total of %d ms",
+          debug("[%s] No more of the truncated query is waited for. Received %d packets taking a total of %d ms",
             endpointId, previousQuery.getArrivedPacketCount(), previousQuery.getTotalWaitTime());
           break;
       }
-    } else if (packet.flags.truncation) {
-      // RFC 6763 18.5 truncate flag indicates that additional known-answer records follow shortly
+    } else if (packet.flags.truncation && endpoint.port === MDNSServer.MDNS_PORT && this.truncatedQueries.size < Responder.MAX_TRUNCATED_QUERIES) {
+      // RFC 6762 18.5 truncate flag indicates that additional known-answer records follow shortly. Only a Multicast DNS querier sends those, from port 5353. A
+      // querier on any other port is a simple resolver, owed the answer a conventional DNS server gives (RFC 6762 6.7), and such a server waits for nothing, so its
+      // query is answered at once whatever the flag says.
       debug("Received truncated query from " + JSON.stringify(endpoint) + " waiting for more to come!");
 
       const truncatedQuery = new TruncatedQuery(packet);
@@ -1195,6 +1195,11 @@ export class Responder implements PacketHandler {
     }
   }
 
+  // The answers of a response, each told by its name without regard to letter case (RFC 6762 16), its type, its class and its data.
+  private static answersOf(response: QueryResponse): string[] {
+    return Array.from(response.asPacket().answers.values(), record => [ record.getLowerCasedName(), record.type, record.class, record.dataAsString() ].join(" "));
+  }
+
   // Answers a query that has arrived whole: a single packet, or every packet of a truncated query joined into one.
   private answerQuery(packet: DNSPacket, endpoint: EndpointInfo, start: number): void {
     const isUnicastQuerier = endpoint.port !== MDNSServer.MDNS_PORT; // explained below
@@ -1217,16 +1222,33 @@ export class Responder implements PacketHandler {
     const multicastResponses: QueryResponse[] = [];
     const unicastResponses: QueryResponse[] = [];
 
-    // gather answers for all the questions
-    packet.questions.forEach(question => {
-      const responses = this.answerQuestion(question, endpoint.interface, packet.answers);
+    /* What the questions of this query were given so far, by either kind of answer. A response goes out where it brings an answer that no question ahead of its own was
+     * given, and with its additional records it is left out otherwise. One that brings a new answer goes out whole, those given before among it, as the records of a
+     * unique set are sent together or not at all (RFC 6762 10.2). The two kinds are kept apart, as a unicast answer reaches the querier alone and a multicast one is for
+     * every host on the network.
+     */
+    const givenByMulticast = new Set<string>();
+    const givenByUnicast = new Set<string>();
 
-      if (isUnicastQuerier || question.unicastResponseFlag && !this.ignoreUnicastResponseFlag) {
-        unicastResponses.push(...responses);
-      } else {
-        multicastResponses.push(...responses);
+    for (const question of packet.questions.values()) {
+      const byUnicast = isUnicastQuerier || question.unicastResponseFlag && !this.ignoreUnicastResponseFlag;
+      const responses = byUnicast ? unicastResponses : multicastResponses;
+      const given = byUnicast ? givenByUnicast : givenByMulticast;
+      const brought: string[] = [];
+
+      for (const response of this.answerQuestion(question, endpoint.interface, packet.answers)) {
+        const answers = Responder.answersOf(response);
+
+        if (answers.some(answer => !given.has(answer))) {
+          responses.push(response);
+          brought.push(...answers);
+        }
       }
-    });
+
+      for (const answer of brought) {
+        given.add(answer);
+      }
+    }
 
     if (isUnicastQuerier) {
       // we are dealing with a legacy unicast dns query (RFC 6762 6.7.)

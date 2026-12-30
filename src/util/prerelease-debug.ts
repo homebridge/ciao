@@ -1,20 +1,17 @@
 /**
- * Works out which debug namespaces a prerelease build should switch on for itself.
+ * Works out which debug namespaces a beta version turns on for itself.
  *
- * A beta enables ciao's own debug output so that a bug report arrives with a useful
- * log already attached, without asking the reporter to set anything. That is worth
- * keeping, but it has to be declinable: the enable covers `ciao:*`, which includes
- * the namespaces the probe and announce retries log to, so a consumer pinning a beta
- * could not get a quiet console at all - and could not test that they would get one
- * on the stable release either (homebridge/ciao#72).
+ * A beta turns ciao's own debug output on, so a bug report comes with the log it needs and nobody has to ask for one. A `DEBUG` of `-ciao:*` is the way to decline
+ * it, by itself or after the names of others, and it works whatever loaded the `debug` package first: it holds the word "ciao", so it is left alone here, and
+ * `debug` turns off a name that a `-` stands ahead of.
  *
- * The old check was `if (!debug)`, and an empty string is falsy, so `DEBUG=` read
- * identically to DEBUG being unset. An explicitly empty DEBUG now means "no thanks".
+ * An empty value declines the output as well, but only where ciao is the first to load `debug`, which deletes an empty `DEBUG` from the environment as it loads.
+ * From then on the value reads as one that was never set.
  *
- * @param version - the running package version
- * @param debugEnv - the raw `DEBUG` environment variable, undefined when unset
- * @param conformanceTesting - whether `BCT` is set (bonjour conformance testing)
- * @returns the namespaces to pass to debug's `enable`, or null to leave it alone
+ * @param version - The version of the running package.
+ * @param debugEnv - The raw `DEBUG` environment variable, undefined when unset.
+ * @param conformanceTesting - Whether `BCT` is set (Bonjour Conformance Test), which has any version act as a beta does.
+ * @returns The namespaces to pass to `debug`'s `enable`, or null to leave it alone.
  */
 export function prereleaseDebugNamespaces(
   version: string,
@@ -25,15 +22,18 @@ export function prereleaseDebugNamespaces(
     return null;
   }
 
-  if (debugEnv === undefined) { // nothing configured, so turn ours on
+  // Nothing is configured, so ours is turned on.
+  if (debugEnv === undefined) {
     return "ciao:*";
   }
 
-  if (debugEnv === "") { // set but empty: an explicit opt-out
+  // The variable is set and holds nothing, which declines the output.
+  if (debugEnv === "") {
     return null;
   }
 
-  if (debugEnv.includes("ciao")) { // already asked for ours, leave their setting alone
+  // The setting says of ours whether it is on or off, so it is left alone.
+  if (debugEnv.includes("ciao")) {
     return null;
   }
 

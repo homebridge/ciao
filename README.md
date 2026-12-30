@@ -25,7 +25,7 @@ aiming to be more robust, more maintainable and RFC compliant (read [Notice](htt
 It will eventually gain browsing functionality in the future to also discover services on the local network
 (There is currently no schedule when discover functionality will arrive. 
 A possible querier implementation is limited as explained in [RFC 6762 15.1.](https://tools.ietf.org/html/rfc6762#section-15.1)
-as it can't receive unicast responses).
+as it can't count on receiving unicast responses).
 
 `ciao` [passes](BCT-Results-CIAO-PI-en0.txt) the [Bonjour Conformance Test](https://developer.apple.com/bonjour/)
 as defined and required by Apple.
@@ -132,6 +132,13 @@ and the UDP Header. So the amount of bytes we are able to fit into a single UDP 
 If you know, that the MTU differs on your machine, you can set the true **UDP Payload Size** in bytes
 using the `CIAO_UPS` environment variable. 
 
+### Debug output
+
+A beta version of `ciao` prints its own debug output, which gives a bug report the log it needs. To turn it off, set the
+`DEBUG` environment variable to `-ciao:*` before you start your program. If you already set `DEBUG` for something else,
+add `,-ciao:*` to it. This works whatever else your program loads, and in any process it starts with the same environment.
+A stable version prints debug output only when you ask for it, for example with `DEBUG=ciao:*`.
+
 ### Notice on native mDNS responders
 
 As described in [RFC 6762 15.](https://tools.ietf.org/html/rfc6762#section-15):
@@ -142,7 +149,7 @@ The RFC lists three possible issues:
  * [15.1.](https://tools.ietf.org/html/rfc6762#section-15.1) **Receiving Unicast Responses:**  
     As multiple sockets (from multiple responders) are bound to the port 5353, only one can receive unicast responses.
     Unicast responses is a way to reduce traffic on the multicast address, as answers to a particular question can be
-    sent directly to the querier. As ciao does not hold the primary socket on port 5353, it can't receive unicast responses
+    sent directly to the querier. As ciao does not hold the primary socket on port 5353, it can't count on receiving unicast responses
     and thus must send any queries without setting the QU (unicast response) flag. Any responses to our questions are 
     sent on multicast and thus increase the load on the network.  
     This currently isn't really a problem, as the only time we send queries is in the probing step before we 

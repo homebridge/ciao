@@ -5,10 +5,9 @@ import { DNSPacket } from "./DNSPacket.ts";
 import { Question } from "./Question.ts";
 import { ResourceRecord } from "./ResourceRecord.ts";
 
-// Adjusted decodeContext to use the utility function for the address
 const decodeContext: AddressInfo = {
   address: "0.0.0.0",
-  family: "ipv4",
+  family: "IPv4",
   port: 5353,
 };
 

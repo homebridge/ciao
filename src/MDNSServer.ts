@@ -40,7 +40,7 @@ export interface EndpointInfo {
   direct?: boolean;
 }
 
-export interface SendFulfilledResult {
+interface SendFulfilledResult {
   status: "fulfilled",
   interface: InterfaceName,
 }
@@ -51,15 +51,13 @@ export interface SendRejectedResult {
   reason: Error,
 }
 
-export interface SendTimeoutResult {
+interface SendTimeoutResult {
   status: "timeout",
   interface: InterfaceName,
 }
 
 export type SendResult = SendFulfilledResult | SendRejectedResult;
 export type TimedSendResult = SendFulfilledResult | SendRejectedResult | SendTimeoutResult;
-
-export type SendCallback = (error?: Error | null) => void;
 
 /**
  * Whether the console is to hear of a send that failed. The errors that a network which is away gives are no fault to report, and the server itself tells of a
@@ -69,7 +67,7 @@ export function isFaultToReport(result: TimedSendResult): boolean {
   return result.status === "timeout" || (result.status === "rejected" && !MDNSServer.isSilencedSocketError(result.reason));
 }
 
-export function SendResultFormatError(results: SendResult[] | TimedSendResult[], prefix?: string, includeStack = false): string {
+export function SendResultFormatError(results: SendResult[] | TimedSendResult[], prefix: string): string {
   let failedCount = 0;
   for (const result of results) {
     if (result.status !== "fulfilled") {
@@ -77,45 +75,17 @@ export function SendResultFormatError(results: SendResult[] | TimedSendResult[],
     }
   }
 
-  if (!prefix) {
-    prefix = "Failed to send packets";
-  }
+  let string = prefix + (failedCount < results.length ? ` (${failedCount}/${results.length}):` : ":");
 
-  if (failedCount < results.length) {
-    prefix += ` (${failedCount}/${results.length}):`;
-  } else {
-    prefix += ":";
-  }
-
-  if (includeStack) {
-    let string = "=============================\n" + prefix;
-
-    for (const result of results) {
-      if (result.status === "rejected") {
-        string += "\n--------------------\n" +
-          "Failed to send packet on interface " + result.interface + ": " + result.reason.stack;
-      } else if (result.status === "timeout") {
-        string += "\n--------------------\n" +
-          "Sending packet on interface " + result.interface + " timed out!";
-      }
+  for (const result of results) {
+    if (result.status === "rejected") {
+      string += "\n- Failed to send packet on interface " + result.interface + ": " + result.reason.message;
+    } else if (result.status === "timeout") {
+      string += "\n- Sending packet on interface " + result.interface + " timed out!";
     }
-
-    string += "\n=============================";
-
-    return string;
-  } else {
-    let string = prefix;
-
-    for (const result of results) {
-      if (result.status === "rejected") {
-        string += "\n- Failed to send packet on interface " + result.interface + ": " + result.reason.message;
-      } else if (result.status === "timeout") {
-        string += "\n- Sending packet on interface " + result.interface + " timed out!";
-      }
-    }
-
-    return string;
   }
+
+  return string;
 }
 
 /**
@@ -153,16 +123,19 @@ export function withSendTimeout(send: Promise<TimedSendResult>, name: InterfaceN
  */
 export interface MDNSServerOptions {
   /**
-   * If specified, the mdns server will only listen on the specified interfaces (allowlist).
-   * It can be supplied as a string (representing a single interface) or as an array of strings
-   * to define multiple interfaces.
-   * The interface can be defined by specifying the interface name (like 'en0') or
-   * by specifying an ip address.
+   * The network interfaces the mdns server uses, one as a string or several as an array of strings. The loopback interface is used beside whatever is given.
+   *
+   * An entry is the name of an interface (like 'en0') or an ip address, which stands for the interface that is found to hold it first, wherever the address
+   * goes later. Either may be one the host does not have yet. It is then looked for while the server runs, and nothing is advertised there until it is found.
+   *
+   * Where none is named, ciao uses on Linux every interface that holds an address it can use, and elsewhere every such interface on which the host knows an IPv4
+   * neighbor. Where the host tells of none, it uses every interface that holds an IPv4 address or an IPv6 one beyond the link. An empty array is read the same way, and
+   * so is an unspecified address ('0.0.0.0' or '::') with no other entry beside it.
    */
   interface?: string | string[];
   /**
-   * If specified, the mdns server will not include any IPv6 (AAAA) address records.
-   * This option does not affect advertising on IPv6. Defaults to false.
+   * If set to true, no IPv6 address of the host is used: no AAAA record is advertised and no IPv6 socket is opened, whatever {@link advertiseIpv6} says.
+   * Defaults to false.
    */
   disableIpv6?: boolean;
   /**
@@ -176,7 +149,7 @@ export interface MDNSServerOptions {
   advertiseIpv4?: boolean;
   /**
    * If set to true, the mDNS server will advertise on IPv6.
-   * Defaults to false — IPv6 advertising is opt-in.
+   * Defaults to false, as IPv6 advertising is opt-in.
    */
   advertiseIpv6?: boolean;
 }
@@ -246,9 +219,17 @@ interface OpenSocket {
   socket: Socket;
 }
 
+// What the name of an interface's IPv6 socket has after the name of the interface. An IPv4 socket goes by the interface's name alone.
+const IPV6_SOCKET_SUFFIX = "/6";
+
 // The name of an interface's socket for one address family, which the handler is given with a packet and gives back to send one.
 function socketNameOf(name: InterfaceName, family: IPFamily): InterfaceName {
-  return family === IPFamily.IPv6 ? name + "/6" : name;
+  return family === IPFamily.IPv6 ? name + IPV6_SOCKET_SUFFIX : name;
+}
+
+// The address family of the socket that goes by a name.
+function familyOf(socketName: InterfaceName): IPFamily {
+  return socketName.endsWith(IPV6_SOCKET_SUFFIX) ? IPFamily.IPv6 : IPFamily.IPv4;
 }
 
 // The address a socket of the family joins the group on. An interface often has none of one family, on a healthy dual-stack host too, so nothing is said of it (#72).
@@ -268,6 +249,12 @@ export class MDNSServer {
   public static readonly DEFAULT_IP4_HEADER = 20;
   public static readonly DEFAULT_IP6_HEADER = 40;
   public static readonly UDP_HEADER = 8;
+  public static readonly DNS_HEADER = 12;
+  /* The most octets a packet may take, "including IP and UDP headers" (RFC 6762 17). What the server sends is held to it with the headers, those of the address family it
+   * goes out on. What the server hears is held to it without them. The section binds the sender, and one number for both families drops nothing that a sender which keeps
+   * to it can make, while a datagram of the 65507 octets that UDP allows would cost its whole decode.
+   */
+  public static readonly LARGEST_PACKET = 9000;
 
   public static readonly MDNS_PORT = 5353;
   public static readonly MDNS_TTL = 255;
@@ -309,11 +296,6 @@ export class MDNSServer {
   private readonly sentPackets: Map<string, number> = new Map();
   private sentPacketsCleanupTimer: NodeJS.Timeout | undefined;
 
-  // RFC 6762 15.1. If we are not the first responder bound to 5353 we can't receive unicast responses
-  // thus the QU flag must not be used in queries. Responders are only affected when sending probe queries.
-  // Probe queries should be sent with QU set, though can't be sent with QU when we can't receive unicast responses.
-  private suppressUnicastResponseFlag = false;
-
   private bound = false;
   private closed = false;
 
@@ -354,8 +336,7 @@ export class MDNSServer {
    * for the service sees that an interface was left out.
    */
   public socketNamesFor(service: CiaoService): InterfaceName[] {
-    // I don't like the fact that we put the check inside the MDNSServer, as it should be independent of the above layer.
-    // Though I think this is currently the easiest approach.
+    // The server asks the service, which alone knows the interfaces and the addresses it is restricted to. A receiver is no socket to send on.
     return Array.from(this.wantedSockets()).filter(([ name, { beside } ]) => beside === undefined && service.advertisesOnInterface(name)).map(([name]) => name);
   }
 
@@ -377,11 +358,6 @@ export class MDNSServer {
     if (this.closed) {
       throw new Error("Cannot rebind closed server!");
     }
-
-    // RFC 6762 15.1. suggest that we probe if we are not the only socket.
-    // though as ciao will probably always be installed besides an existing mdns responder, we just assume that without probing
-    // As it only affects probe queries, impact isn't that big.
-    this.suppressUnicastResponseFlag = true;
 
     // wait for the first network interfaces to be discovered
     await this.networkManager.waitForInit();
@@ -422,26 +398,15 @@ export class MDNSServer {
     return this.sendOnAllNetworksForService(packets, service);
   }
 
-  public sendResponse(response: DNSPacket, endpoint: EndpointInfo, callback?: SendCallback): void;
-  public sendResponse(response: DNSPacket, interfaceName: InterfaceName, callback?: SendCallback): void;
-  public sendResponse(response: DNSPacket, endpointOrInterface: EndpointInfo | InterfaceName, callback?: SendCallback): void {
+  public sendResponse(response: DNSPacket, endpointOrInterface: EndpointInfo | InterfaceName): void {
+    // An answer that is still to go out during the shutdown is dropped, and nothing says so.
     if (this.closed) {
-      // silently drop responses during shutdown
-      if (callback) {
-        callback();
-      }
       return;
     }
 
-    this.send(response, endpointOrInterface).then(result => {
-      if (result.status === "rejected") {
-        if (callback) {
-          callback(new Error("Encountered socket error on " + result.interface + ": " + result.reason.message));
-        } else if (isFaultToReport(result)) {
-          MDNSServer.logSocketError(result.interface, result.reason);
-        }
-      } else if (callback) {
-        callback();
+    void this.send(response, endpointOrInterface).then(result => {
+      if (result.status === "rejected" && isFaultToReport(result)) {
+        MDNSServer.logSocketError(result.interface, result.reason);
       }
     });
   }
@@ -457,7 +422,11 @@ export class MDNSServer {
     // Every packet is encoded and checked before the first one leaves, so no part of a broadcast goes out that cannot go out whole. One message serves both families, so
     // it is held to the size that the larger header, the one of IPv6, leaves it.
     const messages = packets.map(packet => {
-      this.checkUnicastResponseFlag(packet);
+      // RFC 6762 15.1. No question asks for a unicast answer (QU), one of a probe among them, as this host cannot be sure to receive it: another responder can hold the
+      // port as well and be handed the answer in our place, and only on Linux do the receivers hear what is sent directly to an address.
+      for (const question of packet.questions.values()) {
+        question.unicastResponseFlag = false;
+      }
 
       const message = packet.encode();
 
@@ -466,7 +435,7 @@ export class MDNSServer {
     });
 
     return Promise.all(this.socketNamesFor(service).map(async name => {
-      const group = name.endsWith("/6") ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4;
+      const group = MDNSServer.groupOf(familyOf(name));
       const results = await Promise.all(messages.map(message => withSendTimeout(this.sendOnSocket(name, message, MDNSServer.MDNS_PORT, group), name)));
 
       return results.find(({ status }) => status !== "fulfilled") ?? results[0];
@@ -474,38 +443,23 @@ export class MDNSServer {
   }
 
   public send(packet: DNSPacket, endpointOrInterface: EndpointInfo | InterfaceName): Promise<SendResult> {
+    const name = typeof endpointOrInterface === "string" ? endpointOrInterface : endpointOrInterface.interface;
+
     if (this.closed) {
-      const name = typeof endpointOrInterface === "string" ? endpointOrInterface : endpointOrInterface.interface;
       return Promise.resolve({ status: "rejected", interface: name, reason: new Error("Server is closed") });
     }
 
-    this.checkUnicastResponseFlag(packet);
-
+    const family = familyOf(name);
     const message = packet.encode();
 
-    let address: string;
-    let port: number;
-    let name: string;
-
-    let isIPv6;
-
-    if (typeof endpointOrInterface === "string") { // its a network interface name
-      isIPv6 = endpointOrInterface.endsWith("/6");
-      address = isIPv6 ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4;
-      port = MDNSServer.MDNS_PORT;
-      name = endpointOrInterface;
-    } else {
-      isIPv6 = endpointOrInterface.interface.endsWith("/6");
-      address = endpointOrInterface.address;
-      port = endpointOrInterface.port;
-      name = endpointOrInterface.interface;
-    }
-
-    this.assertBeforeSend(message, isIPv6 ? IPFamily.IPv6 : IPFamily.IPv4);
+    this.assertBeforeSend(message, family);
 
     if (!this.sockets.has(name)) {
       throw new InterfaceNotFoundError(`Could not find socket for given network interface '${name}'`);
     }
+
+    // The name of a socket alone stands for the group that the socket has joined.
+    const { address, port } = typeof endpointOrInterface === "string" ? { address: MDNSServer.groupOf(family), port: MDNSServer.MDNS_PORT } : endpointOrInterface;
 
     return this.sendOnSocket(name, message, port, address);
   }
@@ -553,19 +507,12 @@ export class MDNSServer {
     return promise;
   }
 
-  private checkUnicastResponseFlag(packet: DNSPacket): void {
-    if (this.suppressUnicastResponseFlag && packet.type === PacketType.QUERY) {
-      packet.questions.forEach(record => record.unicastResponseFlag = false);
-    }
-  }
-
   private assertBeforeSend(message: Buffer, family: IPFamily): void {
     assert(this.bound, "Cannot send packets before server is not bound!");
 
     const ipHeaderSize = family === IPFamily.IPv4? MDNSServer.DEFAULT_IP4_HEADER: MDNSServer.DEFAULT_IP6_HEADER;
 
-    // RFC 6762 17.
-    assert(ipHeaderSize + MDNSServer.UDP_HEADER + message.length <= 9000,
+    assert(ipHeaderSize + MDNSServer.UDP_HEADER + message.length <= MDNSServer.LARGEST_PACKET,
       "DNS cannot exceed the size of 9000 bytes even with IP Fragmentation!");
   }
 
@@ -618,9 +565,8 @@ export class MDNSServer {
   }
 
   private static hashPacket(packet: Buffer): string {
-    // md5 over raw bytes: non-cryptographic use (loopback dedup only), operates on the
-    // buffer directly (no lossy UTF-8 conversion), and ~2-3x faster than sha256 for the
-    // small DNS packets we handle in this hot path.
+    // MD5 serves here, as the hash tells our own packets from those of other hosts and guards nothing. It is taken over the octets as they are, since text made of them
+    // would have one character stand for every octet that is no valid UTF-8, and two packets could then read alike.
     return createHash("md5").update(packet).digest("base64");
   }
 
@@ -647,6 +593,26 @@ export class MDNSServer {
       return;
     }
 
+    // A datagram past either size is no packet of Multicast DNS, so it ends here, ahead of the hash and the decode, whose cost grows with its length. The length comes
+    // first: the codes are read from the header, and reading them from a datagram that is shorter would throw out of the socket's listener, which ends the process.
+    if (buffer.length > MDNSServer.LARGEST_PACKET || buffer.length < MDNSServer.DNS_HEADER) {
+      debug("Dropped a datagram of %d octets from %s on interface %s.", buffer.length, rinfo.address, name);
+      return;
+    }
+
+    // The header says by itself whether the rest is to be read. No packet of our own has either code set or is past either size, so each of them comes to the hash below.
+    const flags = buffer.readUInt16BE(2);
+
+    // RFC 6762 18.3. A message with an opcode other than zero (QUERY) "MUST be silently ignored".
+    if (((flags >> 11) & 0xf) !== OpCode.QUERY) {
+      return;
+    }
+
+    // RFC 6762 18.11. The same holds for a message with a response code other than zero (NoError).
+    if ((flags & 0xf) !== RCode.NoError) {
+      return;
+    }
+
     if (this.isOwnPacket(buffer)) {
       // multicastLoopback is enabled for every interface, meaning we would receive our own response
       // packets here. Thus, we silence them. We can't disable multicast loopback, as otherwise
@@ -658,19 +624,12 @@ export class MDNSServer {
     try {
       packet = DNSPacket.decode(rinfo, buffer);
     } catch (error) {
-      debug("Received a malformed packet from %o on interface %s. This might or might not be a problem. " +
-        "Here is the received packet for debugging purposes '%s'. " +
-        "Packet decoding failed with %s", rinfo, name, buffer.toString("base64"), errorStack(error));
-      return;
-    }
-
-    if (packet.opcode !== OpCode.QUERY) {
-      // RFC 6762 18.3 we MUST ignore messages with opcodes other than zero (QUERY)
-      return;
-    }
-
-    if (packet.rcode !== RCode.NoError) {
-      // RFC 6762 18.3 we MUST ignore messages with response code other than zero (NoError)
+      // The line holds the whole packet, which is written out only where somebody reads it.
+      if (debug.enabled) {
+        debug("Received a malformed packet from %o on interface %s. This might or might not be a problem. " +
+          "Here is the received packet for debugging purposes '%s'. " +
+          "Packet decoding failed with %s", rinfo, name, buffer.toString("base64"), errorStack(error));
+      }
       return;
     }
 
@@ -729,7 +688,6 @@ export class MDNSServer {
 
   private static logSocketError(name: InterfaceName, error: Error): void {
     console.warn(`Encountered MDNS socket error on socket '${name}' : ${error.stack}`);
-    return;
   }
 
   private handleUpdatedNetworkInterfaces({ changes = [] }: NetworkUpdate): void {

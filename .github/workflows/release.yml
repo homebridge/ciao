@@ -19,10 +19,6 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   determine-release-type:
     name: Determine Release Type
@@ -93,6 +89,10 @@ jobs:
   build_and_test_beta:
     needs: determine-release-type
     name: Build and Test (Beta)
+    # A newer push to the same branch cancels an older build, so only the newest commit is published.
+    concurrency:
+      group: ${{ github.workflow }}-build-${{ github.ref }}
+      cancel-in-progress: true
     if: needs.determine-release-type.outputs.release_type == 'beta'
     uses: homebridge/.github/.github/workflows/nodejs-build-and-test.yml@latest
     with:
@@ -100,17 +100,35 @@ jobs:
     secrets:
       token: ${{ secrets.GITHUB_TOKEN }}
 
+  build_and_test_alpha:
+    needs: determine-release-type
+    name: Build and Test (Alpha)
+    # A newer push to the same branch cancels an older build, so only the newest commit is published.
+    concurrency:
+      group: ${{ github.workflow }}-build-alpha-${{ github.ref }}
+      cancel-in-progress: true
+    if: needs.determine-release-type.outputs.release_type == 'alpha'
+    uses: homebridge/.github/.github/workflows/nodejs-build-and-test.yml@latest
+    with:
+      enable_coverage: false
+    secrets:
+      token: ${{ secrets.GITHUB_TOKEN }}
+
   publish:
-    needs: [determine-release-type, build_and_test_latest, build_and_test_beta]
+    needs: [determine-release-type, build_and_test_latest, build_and_test_beta, build_and_test_alpha]
+    # A run publishes only when it was not cancelled, its release type was read and the tests of that type passed. `!cancelled()` reads a skipped or
+    # failed job here as `always()` does, and holds a run that was cancelled, even one cancelled after its tests passed.
     if: |
-      always() &&
-      needs.determine-release-type.outputs.release_type != 'none' &&
-      (needs.determine-release-type.outputs.release_type == 'alpha' ||
-       needs.build_and_test_latest.result == 'success' ||
-       needs.build_and_test_latest.result == 'skipped') &&
-      (needs.build_and_test_beta.result == 'success' ||
-       needs.build_and_test_beta.result == 'skipped')
+      !cancelled() &&
+      needs.determine-release-type.result == 'success' &&
+      ((needs.determine-release-type.outputs.release_type == 'latest' && needs.build_and_test_latest.result == 'success') ||
+       (needs.determine-release-type.outputs.release_type == 'beta' && needs.build_and_test_beta.result == 'success') ||
+       (needs.determine-release-type.outputs.release_type == 'alpha' && needs.build_and_test_alpha.result == 'success'))
     name: Publish to npm (${{ needs.determine-release-type.outputs.npm_tag }})
+    # Never cancel a publish that has started; a newer run waits for it.
+    concurrency:
+      group: ${{ github.workflow }}-publish-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       id-token: write

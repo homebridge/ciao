@@ -13,6 +13,14 @@ jobs:
       enable_coverage: true
     secrets:
       token: ${{ secrets.GITHUB_TOKEN }}
+  test_macos:
+    uses: homebridge/.github/.github/workflows/nodejs-build-and-test.yml@latest
+    with:
+      runs_on: macos-latest
+  test_windows:
+    uses: homebridge/.github/.github/workflows/nodejs-build-and-test.yml@latest
+    with:
+      runs_on: windows-latest
   lint:
     needs: build_and_test
     uses: homebridge/.github/.github/workflows/eslint.yml@latest

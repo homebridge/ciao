@@ -2,44 +2,12 @@ import assert from "assert";
 import net from "net";
 import type { ServiceType } from "../CiaoService.ts";
 import { Protocol } from "../Protocol.ts";
-import { escapeLabel, splitLabels, splitRelativeName } from "./dns-labels.ts";
+import { escapeLabel, splitRelativeName } from "./dns-labels.ts";
 
 /**
  * The most characters a service type may hold (RFC 6763 7.2), the limit every check of a type's length reads.
  */
 export const MAX_SERVICE_TYPE_LENGTH = 15;
-
-function isProtocol(part: string): boolean {
-  return part === "_" + Protocol.TCP || part === "_" + Protocol.UDP;
-}
-
-function isSub(part: string): boolean {
-  return part === "_sub";
-}
-
-function removePrefixedUnderscore(part: string): string {
-  return part.startsWith("_")? part.slice(1): part;
-}
-
-export interface PTRQueryDomain { // like _http._tcp.local
-  domain: string; // most of the time it is just local
-  protocol: Protocol;
-  type: ServiceType | string;
-}
-
-export interface InstanceNameDomain { // like "My Great Device._hap._tcp.local"; _services._dns-sd._udp.local is a special case of this type
-  domain: string; // most of the time it is just "local"
-  protocol: Protocol;
-  type: ServiceType | string;
-  name: string;
-}
-
-export interface SubTypedNameDomain { // like _printer._sub._http._tcp.local
-  domain: string; // most of the time it is just local
-  protocol: Protocol;
-  type: ServiceType | string;
-  subtype: ServiceType | string;
-}
 
 export interface FQDNParts {
   name?: string; // exclude if you want to build a PTR domain name
@@ -57,58 +25,6 @@ export interface SubTypePTRParts { // like '_printer._sub._http._tcp.local'
 
 function isSubTypePTRParts(parts: FQDNParts | SubTypePTRParts): parts is SubTypePTRParts {
   return "subtype" in parts;
-}
-
-export function parseFQDN(fqdn: string): PTRQueryDomain | InstanceNameDomain | SubTypedNameDomain {
-  const parts = splitLabels(fqdn);
-
-  assert(parts.length >= 3, "Received illegal fqdn: " + fqdn);
-
-  let i = parts.length - 1;
-
-  // The domain is rebuilt in presentation form, the form stringify writes it in, so each of its labels is escaped, while the name, the type and the subtype
-  // are single labels and are returned raw.
-  let domain = "";
-  while (!isProtocol(parts[i])) {
-    domain = escapeLabel(removePrefixedUnderscore(parts[i])) + (domain? "." + domain: "");
-    i--;
-  }
-
-  assert(i >= 1, "Failed to parse illegal fqdn: " + fqdn);
-
-  const protocol = removePrefixedUnderscore(parts[i--]) as Protocol;
-  const type = removePrefixedUnderscore(parts[i--]);
-
-  if (i < 0) {
-    return {
-      domain: domain,
-      protocol: protocol,
-      type: type,
-    };
-  } else if (isSub(parts[i])) {
-    i--; // skip "_sub";
-    assert(i === 0, "Received illegal formatted sub type fqdn: " + fqdn);
-
-    const subtype = removePrefixedUnderscore(parts[i]);
-
-    return {
-      domain: domain,
-      protocol: protocol,
-      type: type,
-      subtype: subtype,
-    };
-  } else {
-    assert(i === 0, "Received illegal formatted instance fqdn: " + fqdn);
-
-    const name = removePrefixedUnderscore(parts[i]);
-
-    return {
-      domain: domain,
-      protocol: protocol,
-      type: type,
-      name: name,
-    };
-  }
 }
 
 export function stringify(parts: FQDNParts | SubTypePTRParts): string {

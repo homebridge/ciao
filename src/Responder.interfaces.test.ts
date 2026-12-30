@@ -110,7 +110,7 @@ describe("Responder, on a host with more than one interface", () => {
   // The answers to a question for the service's SRV record, which goes out at once with the addresses of the service.
   async function answersTo(hand: (question: Buffer) => void, unicast = false): Promise<Answer[]> {
     answers = [];
-    hand(DNSPacket.createDNSQueryPacket({ questions: [new Question("Kitchen._hap._tcp.local.", QType.SRV, unicast)] }).encode());
+    hand(new DNSPacket({ questions: [new Question("Kitchen._hap._tcp.local.", QType.SRV, unicast)], type: PacketType.QUERY }).encode());
     await clock.advanceWithJobs(1000);
     return answers;
   }

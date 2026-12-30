@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, mock } from "node:test";
 import { AAAARecord } from "../coder/records/AAAARecord.ts";
 import { ARecord } from "../coder/records/ARecord.ts";
 import { OPTRecord } from "../coder/records/OPTRecord.ts";
@@ -85,6 +85,24 @@ describe("tiebreaking", () => {
     it("should decide on record type when the first unequal records differ in type", () => {
       assert.equal(runTiebreaking([printerHost, printerOpponent], [printerHost, shortData]), TiebreakingResult.OPPONENT);
       assert.equal(runTiebreaking([printerHost, shortData], [printerHost, printerOpponent]), TiebreakingResult.HOST);
+    });
+
+    it("should write the data of each record once at most", () => {
+      // The two sides hold the same data in records of their own, so the comparison goes on to the last record of each.
+      const [ host, opponent ] = [ 0, 1 ].map(() => Array.from({ length: 12 }, (_, index) => new ARecord("MyPrinter.local", "192.0.2." + (index * 5 % 12))));
+      const writes = [ ...host, ...opponent ].map(record => mock.method(record, "getRawData"));
+
+      assert.equal(runTiebreaking(host, opponent), TiebreakingResult.TIE);
+      assert.deepEqual(writes.map(write => write.mock.callCount()), Array(24).fill(1));
+    });
+
+    it("should decide without a record that cannot be written, where no comparison comes to its data", () => {
+      // A string of a TXT record holds 255 octets at most, and there is no other record of its type.
+      const unwritable = new TXTRecord("MyPrinter.local", [Buffer.alloc(256)]);
+
+      assert.throws(() => unwritable.getRawData(), /can only have a length of 255 chars/);
+      assert.equal(runTiebreaking([ unwritable, printerHost ], [printerOpponent]), TiebreakingResult.OPPONENT);
+      assert.equal(runTiebreaking([printerOpponent], [ unwritable, printerHost ]), TiebreakingResult.HOST);
     });
 
   });

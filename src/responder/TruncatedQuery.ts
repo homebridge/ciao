@@ -5,9 +5,8 @@ import type { DNSPacket } from "../coder/DNSPacket.ts";
 type Timeout = NodeJS.Timeout;
 
 export const TruncatedQueryResult = {
-  ABORT: 1,
-  AGAIN_TRUNCATED: 2,
-  FINISHED: 3,
+  AGAIN_TRUNCATED: 1,
+  FINISHED: 2,
 } as const;
 
 export type TruncatedQueryResult = typeof TruncatedQueryResult[keyof typeof TruncatedQueryResult];
@@ -28,9 +27,14 @@ export declare interface TruncatedQuery {
 
 export class TruncatedQuery extends EventEmitter {
 
+  // How many packets one query takes. The questions and the known answers of each are held until the query is answered, and every answer is then looked up among those
+  // known answers, so the number bounds what a query holds, what answering it costs and how long it waits.
+  private static readonly MAX_PACKETS = 8;
+
   private readonly timeOfArrival: number;
   private readonly packet: DNSPacket;
-  private arrivedPackets = 1; // just for the stats
+  // The packets the query holds, the one it began with among them.
+  private arrivedPackets = 1;
 
   private timer: Timeout;
 
@@ -54,29 +58,28 @@ export class TruncatedQuery extends EventEmitter {
     return Date.now() - this.timeOfArrival;
   }
 
+  /**
+   * Joins the next packet of the query to those that came before it. A packet marked as truncated says that more known answers follow, and the wait for them starts anew
+   * with it (RFC 6762 7.2). One without the mark completes the query, and so does the one that fills it, whether or not it is marked.
+   *
+   * @param packet - The packet that arrived.
+   * @returns Whether the query waits for more, or is finished and is to be answered with what it holds.
+   */
   public appendDNSPacket(packet: DNSPacket): TruncatedQueryResult {
     this.packet.combineWith(packet);
 
     this.arrivedPackets++;
 
-    if (packet.flags.truncation) { // if the appended packet is again truncated, restart the timeout
-      const time = Date.now();
-
-      if (time - this.timeOfArrival > 5 * 1000) { // if the first packet, is more than 5 seconds old, we abort
-        // The query is over, so its timer must not fire anymore: the Responder forgets this query by its endpoint, and the timeout would forget whatever
-        // query the same endpoint has started by then.
-        this.cancel();
-
-        return TruncatedQueryResult.ABORT;
-      }
-
+    if (packet.flags.truncation && this.arrivedPackets < TruncatedQuery.MAX_PACKETS) {
       this.resetTimer();
       return TruncatedQueryResult.AGAIN_TRUNCATED;
-    } else {
-      this.cancel();
-
-      return TruncatedQueryResult.FINISHED;
     }
+
+    // The query is over, so its timer must not fire anymore: the Responder forgets this query by its endpoint, and the timeout would forget whatever query the same
+    // endpoint has started by then.
+    this.cancel();
+
+    return TruncatedQueryResult.FINISHED;
   }
 
   /**

@@ -1,18 +1,14 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { DNSLabelCoder } from "../DNSLabelCoder.ts";
-import { RType } from "../DNSPacket.ts";
+import { DNSPacket, RType } from "../DNSPacket.ts";
 import { ResourceRecord } from "../ResourceRecord.ts";
 import { runRecordEncodingTest } from "../round-trip.helpers.ts";
 import { NSECRecord } from "./NSECRecord.ts";
 
 describe("NSECRecord", () => {
   describe("rrtype bitmap sizing", () => {
-    // Regression: ceil((type & 0xFF) / 8) underflowed by one whenever the
-    // rrtype was an exact multiple of 8 — for example TXT (16) computed
-    // bitMapSize = 2, but the bit for 16 lives in byte index 2, so encoding
-    // wrote past the end of the bitmap buffer. The corrected formula is
-    // (lowByte >> 3) + 1.
+    // The bit of type 16 is the first of the octet with index 2, so the bitmap takes three octets.
     it("sizes bitmap to fit a byte-aligned rrtype like TXT (16)", () => {
       const record = new NSECRecord("test.local.", "test.local.", [RType.TXT], 120);
       assert.equal(record.rrTypeWindows.length, 1);
@@ -26,12 +22,18 @@ describe("NSECRecord", () => {
     });
 
     it("survives full encode/decode roundtrip for byte-aligned rrtypes", () => {
-      // Without the fix, encode would throw RangeError when writing to
-      // byteNum=2 of a 2-byte allocated bitmap.
+      // The octet that holds the bit is the last of the bitmap, so one of a smaller size has no place to write it to.
       runRecordEncodingTest(
         new NSECRecord("test.local.", "test.local.", [RType.TXT], 120),
       );
     });
+  });
+
+  // The high octet of a type is the number of its window and the low one its bit there (RFC 4034 4.1.2).
+  it("writes the types of two windows with the number of each ahead of them", () => {
+    const record = new NSECRecord("a.", "a.", [ RType.A, 0x0102 as RType ]);
+
+    assert.equal(record.getRawData().toString("hex"), "016100" + "000140" + "010120");
   });
 
   // RFC 6762 6.1 has the field hold the record's own name, whatever else it holds ignored, and the rest of the record read as usual.
@@ -59,6 +61,45 @@ describe("NSECRecord", () => {
         assert.deepEqual([ data, readBytes ], [ new NSECRecord("Kitchen.local.", "Kitchen.local.", [RType.A], 120, true), buffer.length ]);
       });
     }
+  });
+
+  // RFC 6762 6.1 has every host read a single window with the number 0 and a bitmap of 1 to 32 octets, and lets it ignore a record of any other form.
+  describe("the types of a received record", () => {
+    // The answers of a response that holds an NSEC record with the windows given, behind a next name that is its own, and then an A record of the same name.
+    function answersWith(windows: number[]): string[] {
+      const nsec = [ 1, 0x61, 0, 0, RType.NSEC, 0x80, 1, 0, 0, 0, 120, 0, 2 + windows.length, 0xc0, 12, ...windows ];
+      const address = [ 0xc0, 12, 0, RType.A, 0x80, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 5 ];
+      const packet = DNSPacket.decode({ address: "192.0.2.9", family: "IPv4", port: 5353 }, Buffer.from([ 0, 0, 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 0, ...nsec, ...address ]));
+
+      return [...packet.answers.values()].map(record => record.type + " " + record.dataAsString());
+    }
+
+    // A bitmap whose first octet lists the type A and whose others list none.
+    const bitmapOf = (octets: number): number[] => [ 0x40, ...Array(octets - 1).fill(0) ];
+
+    for (const [ label, windows ] of [
+      ["another number than 0", [ 1, 1, ...bitmapOf(1) ]],
+      ["a bitmap of no octet", [ 0, 0 ]],
+      ["a bitmap of 33 octets", [ 0, 33, ...bitmapOf(33) ]],
+      ["fewer octets than it states", [ 0, 2, ...bitmapOf(1) ]],
+      ["another window behind it", [ 0, 1, ...bitmapOf(1), 1, 1, ...bitmapOf(1) ]],
+    ] satisfies [string, number[]][]) {
+      it(`passes over a record whose window has ${label}, and reads the one after it`, () => {
+        assert.deepEqual(answersWith(windows), ["1 192.0.2.5"]);
+      });
+    }
+
+    it("passes over a record that holds no window, and reads the one after it", () => {
+      assert.deepEqual(answersWith([]), ["1 192.0.2.5"]);
+    });
+
+    it("reads a record whose window holds a bitmap of 32 octets", () => {
+      assert.deepEqual(answersWith([ 0, 32, ...bitmapOf(32) ]), [ "47 a. [1]", "1 192.0.2.5" ]);
+    });
+
+    it("reads a type from the last bit of a bitmap of 32 octets", () => {
+      assert.deepEqual(answersWith([ 0, 32, ...Array(31).fill(0), 1 ]), [ "47 a. [255]", "1 192.0.2.5" ]);
+    });
   });
 
   describe("dataEquals", () => {

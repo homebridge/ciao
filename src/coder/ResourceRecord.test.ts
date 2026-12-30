@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { afterEach, describe, it, mock } from "node:test";
+import { format } from "node:util";
+import createDebug from "debug";
 import type { AddressInfo } from "net";
 import { DNSLabelCoder } from "./DNSLabelCoder.ts";
 import type { OptionalDecodedData, RClass } from "./DNSPacket.ts";
@@ -97,6 +99,14 @@ describe("ResourceRecord", () => {
     assert.equal(record.aboutEqual(new ARecord("HOST.local.", "192.0.2.5", true)), true);
     assert.equal(record.aboutEqual(new ARecord("other.local.", "192.0.2.5", true)), false);
     assert.equal(record.aboutEqual(new ARecord({ ...record, class: chaos as RClass }, "192.0.2.5")), false);
+  });
+
+  it("should build its key once, however often it is asked for", () => {
+    const record = new ARecord("Kitchen.local.", "192.0.2.5");
+    const data = mock.method(record, "dataAsString");
+
+    assert.deepEqual([ record.asString(), record.asString() ], Array(2).fill("RR Kitchen.local. 1 1 192.0.2.5"));
+    assert.equal(data.mock.callCount(), 1);
   });
 
   describe("the equality of OPT records", () => {
@@ -198,7 +208,7 @@ describe("ResourceRecord", () => {
   const builtByName: [string, (ttl?: number) => ResourceRecord, number][] = [
     ["A", ttl => new ARecord("host.local.", "192.0.2.1", true, ttl), ARecord.DEFAULT_TTL],
     ["AAAA", ttl => new AAAARecord("host.local.", "fe80::1", true, ttl), AAAARecord.DEFAULT_TTL],
-    ["SRV", ttl => new SRVRecord("Test._hap._tcp.local.", "host.local.", 4711, true, ttl), SRVRecord.DEFAULT_TTL],
+    ["SRV", ttl => new SRVRecord("Test._hap._tcp.local.", "host.local.", 4711, true, ttl), SRVRecord.RR_DEFAULT_TTL_SHORT],
     ["NSEC", ttl => new NSECRecord("host.local.", "host.local.", [RType.A], ttl, true), NSECRecord.RR_DEFAULT_TTL_SHORT],
   ];
 
@@ -245,6 +255,80 @@ describe("ResourceRecord", () => {
         assert.equal((decoded.second.data as ARecord).ipAddress, "192.0.2.2");
       });
     }
+
+    // Each states a longer data than the packet holds. The one string of the TXT record and the one option of the OPT record state a length that goes with it.
+    for (const [ where, ...records ] of [
+      [ "past",
+        [ ...fields(RType.A, 40), 192, 0, 2, 1 ],
+        [ ...fields(RType.TXT, 100), 99, ...Buffer.from("a=1") ],
+        [ ...fields(RType.OPT, 54), 0, 1, 0, 50, 1, 2 ],
+        [ ...fields(99 as RType, 30), 1, 2 ] ],
+      [ "one octet past",
+        [ ...fields(RType.A, 5), 192, 0, 2, 1 ],
+        [ ...fields(RType.TXT, 5), 4, ...Buffer.from("a=1") ],
+        [ ...fields(RType.OPT, 7), 0, 1, 0, 3, 1, 2 ],
+        [ ...fields(99 as RType, 3), 1, 2 ] ],
+    ] satisfies [string, ...number[][]][]) {
+      it("should be refused, whatever its type, where its RDLENGTH leads " + where + " the end of the packet", () => {
+        for (const record of records) {
+          const buffer = Buffer.from([ ...hostLocal, ...record ]);
+          const coder = new DNSLabelCoder();
+
+          coder.initBuf(buffer);
+          assert.throws(() => ResourceRecord.decode(context, coder, buffer, 0), { name: "ERR_MALFORMED_PACKET" });
+        }
+      });
+    }
+
+    describe("in the debug output of the decoder", () => {
+      // A type of the range RFC 6895 3.1 leaves for private use, whose decoder refuses every record of it.
+      const refusedType = 0xff00 as RType;
+      const stack = mock.fn(() => "the stack of the refusal");
+
+      // Decodes a record of that type with the debug output on or off, and hands back the lines it leaves there.
+      function linesOf(enabled: boolean): string[] {
+        const lines: string[] = [];
+        const namespaces = createDebug.disable();
+
+        mock.method(createDebug, "log", (...line: unknown[]) => lines.push(format(...line)));
+        createDebug.enable(enabled ? "ciao:decoder" : "");
+        ResourceRecord.typeToRecordDecoder.set(refusedType, () => {
+          throw Object.defineProperty(new Error("refused"), "stack", { get: stack });
+        });
+
+        try {
+          const record = Buffer.from([ ...hostLocal, 0xff, 0, 0, 1, 0, 0, 0, 120, 0, 2, 0xca, 0xfe ]);
+          const coder = new DNSLabelCoder();
+
+          coder.initBuf(record);
+          assert.deepEqual(ResourceRecord.decode(context, coder, record, 0), { readBytes: record.length });
+        } finally {
+          ResourceRecord.typeToRecordDecoder.delete(refusedType);
+          createDebug.enable(namespaces);
+        }
+
+        return lines;
+      }
+
+      afterEach(() => {
+        mock.reset();
+        stack.mock.resetCalls();
+      });
+
+      it("is described by its sender, its data and the stack of the error where that output is on", () => {
+        const lines = linesOf(true);
+
+        assert.equal(lines.length, 1);
+        for (const part of [ "host.local. 120 from 192.0.2.9:5353", "'cafe'", "the stack of the refusal" ]) {
+          assert.ok(lines[0].includes(part));
+        }
+      });
+
+      it("has no stack of an error read where that output is off", () => {
+        assert.deepEqual(linesOf(false), []);
+        assert.equal(stack.mock.callCount(), 0);
+      });
+    });
   });
 
 });

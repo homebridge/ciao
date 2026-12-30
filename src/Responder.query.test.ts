@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import type { PublishCallback, ServiceOptions, UnpublishCallback } from "./CiaoService.ts";
 import { CiaoService, InternalServiceEvent, ServiceState } from "./CiaoService.ts";
-import type { QClass } from "./coder/DNSPacket.ts";
-import { DNSPacket, PacketType, QType, RType } from "./coder/DNSPacket.ts";
+import { DNSPacket, PacketType, QClass, QType, RType } from "./coder/DNSPacket.ts";
 import { Question } from "./coder/Question.ts";
 import { OPTRecord } from "./coder/records/OPTRecord.ts";
 import type { ResourceRecord } from "./coder/ResourceRecord.ts";
@@ -204,6 +203,176 @@ describe("Responder.handleQuery", () => {
     // A unicast response to a multicast querier keeps the id zero, the cache-flush bits and the full ttl.
     assert.equal(sent[0][0].id, 0);
     assert.equal([...sent[0][0].answers.values()][0].ttl, 4500);
+  });
+
+  it("answers a question by multicast as soon as one asking of it wants that", () => {
+    for (const unicastFirst of [ true, false ]) {
+      const { responder, sent, service } = makeQueryResponder();
+      const questions = [ new Question(service.getTypePTR(), QType.PTR, unicastFirst), new Question("_HAP._tcp.local.", QType.PTR, !unicastFirst) ];
+
+      responder.handleQuery(query(questions), multicastQuerier);
+      clock.advance(200);
+
+      assert.deepEqual(sent.map(([ packet, destination ]) => [ typesOf(packet.answers), destination ]), [[ [RType.PTR], "en0" ]]);
+    }
+  });
+
+  it("answers a question for a record it alone holds at once, whatever the letter case of its name", () => {
+    const { responder, sent, service } = makeQueryResponder();
+
+    responder.handleQuery(query([ new Question(service.getFQDN(), QType.SRV), new Question(service.getLowerCasedFQDN(), QType.SRV) ]), multicastQuerier);
+
+    assert.deepEqual(sent.map(([ packet, destination ]) => [ typesOf(packet.answers), destination ]), [[ [RType.SRV], "en0" ]]);
+  });
+
+  it("gives a legacy querier its question back as it was first asked", () => {
+    const { responder, sent, service } = makeQueryResponder();
+
+    responder.handleQuery(query([ new Question("KITCHEN._hap._tcp.local.", QType.SRV), new Question(service.getFQDN(), QType.SRV) ]), legacyQuerier);
+
+    assert.equal(sent.length, 1);
+    assert.deepEqual([...sent[0][0].questions.values()].map(question => question.name), ["KITCHEN._hap._tcp.local."]);
+  });
+
+  describe("a query whose questions share an answer", () => {
+    // A TXT set large enough for a row to count its responses one by one.
+    const txt = Object.fromEntries([ "a", "b", "c", "d" ].map(key => [ key, "x".repeat(240) ]));
+    // A question of each type and class that the pointers under a name answer.
+    const everyForm = (name: string, unicastResponse = false): Question[] =>
+      [ QType.PTR, QType.ANY ].flatMap(type => [ QClass.IN, QClass.ANY ].map(qClass => new Question(name, type, unicastResponse, qClass)));
+    // Each packet by where it went and the types of its answers.
+    const layout = (sent: SentResponse[]): [ destination: EndpointInfo | string, answers: RType[] ][] =>
+      sent.map(([ packet, destination ]) => [ destination, typesOf(packet.answers) ]);
+
+    it("gives each answer of a query once by multicast", () => {
+      const { responder, sent, service } = makeQueryResponder({ txt });
+
+      responder.handleQuery(query(everyForm(service.getTypePTR())), multicastQuerier);
+      clock.advance(200);
+
+      assert.deepEqual(layout(sent), [[ "en0", [RType.PTR] ]]);
+    });
+
+    it("gives each answer of a query once by unicast", () => {
+      for (const querier of [ multicastQuerier, legacyQuerier ]) {
+        const { responder, sent, service } = makeQueryResponder({ txt });
+        const questions = everyForm(service.getTypePTR(), true);
+
+        responder.handleQuery(query(questions), querier);
+
+        assert.deepEqual(layout(sent), [[ querier, [RType.PTR] ]]);
+        // Nothing was left out for want of room, and a legacy answer gives every question back (RFC 6762 6.7).
+        assert.ok(!sent[0][0].flags.truncation);
+        assert.equal(sent[0][0].questions.size, querier === legacyQuerier ? questions.length : 0);
+      }
+    });
+
+    it("gives a legacy querier each answer once, whichever of its questions has the unicast bit", () => {
+      for (const unicastFirst of [ true, false ]) {
+        const { responder, sent, service } = makeQueryResponder({ txt });
+        const questions = [ new Question(service.getTypePTR(), QType.PTR, unicastFirst), new Question(service.getTypePTR(), QType.ANY, !unicastFirst) ];
+
+        responder.handleQuery(query(questions), legacyQuerier);
+
+        assert.deepEqual(layout(sent), [[ legacyQuerier, [RType.PTR] ]]);
+        // The same answer given again would find no room in the packet, and the TC bit alone would tell of it.
+        assert.ok(!sent[0][0].flags.truncation);
+      }
+    });
+
+    it("gives each answer to a probe once", () => {
+      const { responder, sent, service } = makeQueryResponder({ txt });
+      const probe = new DNSPacket({ authorities: [service.srvRecord()], questions: everyForm(service.getTypePTR()), type: PacketType.QUERY });
+
+      responder.handleQuery(probe, multicastQuerier);
+
+      assert.deepEqual(layout(sent), [[ "en0", [RType.PTR] ]]);
+    });
+
+    it("gives an answer once by multicast and once by unicast where a query wants both", () => {
+      const { responder, sent, service } = makeQueryResponder({ txt });
+
+      responder.handleQuery(query([ new Question(service.getTypePTR(), QType.PTR), new Question(service.getTypePTR(), QType.ANY, true) ]), multicastQuerier);
+      clock.advance(200);
+
+      assert.deepEqual(layout(sent), [ [ multicastQuerier, [RType.PTR] ], [ "en0", [RType.PTR] ] ]);
+    });
+
+    it("answers a question whole where one of its answers is new", () => {
+      const { responder, sent, service } = makeQueryResponder({ txt });
+
+      responder.handleQuery(query([ new Question(service.getFQDN(), QType.TXT, true), new Question(service.getFQDN(), QType.ANY, true) ]), multicastQuerier);
+
+      assert.deepEqual(layout(sent), [ [ multicastQuerier, [RType.TXT] ], [ multicastQuerier, [ RType.TXT, RType.SRV ] ] ]);
+    });
+
+    it("names each service type once in its answer to the service type enumeration", () => {
+      const { announce, responder, sent } = makeQueryResponder();
+      const names = [ "_services._dns-sd._udp.local.", "_SERVICES._dns-sd._udp.local.", "_services._DNS-SD._udp.local.", "_services._dns-sd._UDP.local." ];
+
+      announce({ name: "Pantry", port: 4712, type: "http" });
+      responder.handleQuery(query(names.map((name, index) => everyForm(name)[index])), multicastQuerier);
+      clock.advance(200);
+
+      const answers = sent.flatMap(([packet]) => [...packet.answers.values()]);
+
+      assert.deepEqual(answers.map(record => record.dataAsString()), [ "_hap._tcp.local.", "_http._tcp.local." ]);
+    });
+
+    it("answers for the address of each hostname a query asks for, though two hostnames have the same one", () => {
+      const { announce, responder, sent, service } = makeQueryResponder();
+      const other = announce({ name: "Pantry", port: 4712, type: "hap" });
+
+      responder.handleQuery(query([ service, other ].map(asked => new Question(asked.getHostname(), QType.A))), multicastQuerier);
+      clock.advance(200);
+
+      const answers = sent.flatMap(([packet]) => [...packet.answers.values()]);
+
+      assert.deepEqual(answers.map(record => record.name), [ service.getHostname(), other.getHostname() ]);
+    });
+
+    it("answers a question for a record that an answer ahead of it told as an additional one", () => {
+      const { responder, sent, service } = makeQueryResponder();
+
+      responder.handleQuery(query([ new Question(service.getFQDN(), QType.SRV), new Question(service.getHostname(), QType.A) ]), multicastQuerier);
+      clock.advance(200);
+
+      assert.deepEqual(sent.flatMap(([packet]) => typesOf(packet.answers)), [ RType.SRV, RType.A ]);
+    });
+
+    it("gives the pointer of each service of a type once", () => {
+      const { announce, responder, sent, service } = makeQueryResponder({ txt });
+      const other = announce({ name: "Pantry", port: 4712, txt, type: "hap" });
+
+      responder.handleQuery(query(everyForm(service.getTypePTR())), multicastQuerier);
+      clock.advance(200);
+
+      const answers = sent.flatMap(([packet]) => [...packet.answers.values()]);
+
+      assert.deepEqual(answers.map(record => record.dataAsString()), [ service.getFQDN(), other.getFQDN() ]);
+    });
+
+    it("gives an answer once, whichever of the questions ahead was given it", () => {
+      const { announce, responder, sent, service } = makeQueryResponder({ txt });
+      const other = announce({ name: "Pantry", port: 4712, txt, type: "http" });
+      const questions = [ QType.PTR, QType.ANY ].flatMap(type => [ service, other ].map(asked => new Question(asked.getTypePTR(), type)));
+
+      responder.handleQuery(query(questions), multicastQuerier);
+      clock.advance(200);
+
+      const answers = sent.flatMap(([packet]) => [...packet.answers.values()]);
+
+      assert.deepEqual(answers.map(record => record.dataAsString()), [ service.getFQDN(), other.getFQDN() ]);
+    });
+
+    it("answers a query whatever the one before it was given", () => {
+      const { responder, sent, service } = makeQueryResponder();
+
+      for (const count of [ 1, 2 ]) {
+        responder.handleQuery(query([new Question(service.getFQDN(), QType.SRV)]), multicastQuerier);
+        assert.deepEqual(layout(sent), Array(count).fill([ "en0", [RType.SRV] ]));
+      }
+    });
   });
 
   it("answers a legacy unicast query (RFC 6762 6.7) to its source port, with the id and question repeated, a ttl of 10 and no cache-flush bit", () => {
@@ -576,6 +745,63 @@ describe("Responder.handleQuery", () => {
       clock.advance(1000);
 
       assert.equal(sent.length, 0);
+    });
+
+    // RFC 6762 6.7 has a querier on another port than 5353 answered as a conventional DNS server answers, and such a resolver sends no known answers behind its query.
+    it("answers a legacy query at once though it is marked as truncated, and takes a packet that follows for a query of its own", () => {
+      const { responder, sent, service } = makeQueryResponder();
+
+      responder.handleQuery(query([new Question(service.getFQDN(), QType.SRV)], [], true), legacyQuerier);
+      assert.deepEqual(sent.map(([ packet, endpoint ]) => [ endpoint, typesOf(packet.answers) ]), [[ legacyQuerier, [RType.SRV] ]]);
+      assert.equal(clock.timerCount, 0);
+
+      // The packet behind it asks nothing, so it draws nothing.
+      responder.handleQuery(query([], [service.ptrRecord()]), legacyQuerier);
+      assert.equal(sent.length, 1);
+    });
+
+    it("answers a query as soon as it holds the packets it takes, by the known answers of each, and nothing that follows them", () => {
+      const { announce, responder, sent, service } = makeQueryResponder();
+      const others = Array.from({ length: 8 }, (_, index) => announce({ name: "Pantry " + index, port: 4712 + index, type: "hap" }));
+
+      // Each packet says that more follow, and between them they list the pointers of every service but Kitchen as known.
+      for (const [ index, other ] of others.entries()) {
+        assert.equal(sent.length, 0);
+        responder.handleQuery(query(index === 0 ? [new Question(service.getTypePTR(), QType.PTR)] : [], [other.ptrRecord()], true), multicastQuerier);
+      }
+      clock.advance(20);
+
+      assert.deepEqual(sent.map(([packet]) => [...packet.answers.keys()]), [[service.ptrRecord().asString()]]);
+
+      // What the querier still sends is a query of its own, which holds no question.
+      for (const truncated of [ true, false ]) {
+        responder.handleQuery(query([], [service.ptrRecord()], truncated), multicastQuerier);
+      }
+      clock.advance(1000);
+      assert.equal(sent.length, 1);
+      assert.equal(clock.timerCount, 0);
+    });
+
+    it("joins a packet to its query while as many queries wait as may, and answers a further one at once", () => {
+      const { responder, sent, service } = makeQueryResponder();
+      const queriers: EndpointInfo[] = Array.from({ length: 10 }, (_, index) => ({ ...multicastQuerier, address: "192.0.2." + (10 + index) }));
+      // Each asks for a unicast answer, so what is sent tells whose query it answers.
+      const ask = (querier: EndpointInfo): void => responder.handleQuery(query([new Question(service.getTypePTR(), QType.PTR, true)], [], true), querier);
+      const answered = (): (EndpointInfo | string)[] => sent.map(([ , destination ]) => destination);
+
+      queriers.slice(0, 8).forEach(ask);
+      // The last packet of the first query lists our record as known. With that query over there is room for one more to wait, and none for another.
+      responder.handleQuery(query([], [service.ptrRecord()]), queriers[0]);
+      ask(queriers[8]);
+      assert.deepEqual(answered(), []);
+
+      ask(queriers[9]);
+      assert.deepEqual(answered(), [queriers[9]]);
+
+      // Those that waited are answered once their time is up, all but the one whose querier knows the answer.
+      clock.advance(1000);
+      assert.deepEqual(answered(), [ queriers[9], ...queriers.slice(1, 9) ]);
+      assert.equal(clock.timerCount, 0);
     });
 
     it("forgets a truncated query that is still waiting when the Responder shuts down", async () => {

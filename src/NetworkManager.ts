@@ -16,7 +16,7 @@ type Timeout = NodeJS.Timeout;
 const debug = createDebug("ciao:NetworkManager");
 
 export type InterfaceName = string;
-export type MacAddress = string;
+type MacAddress = string;
 
 export type IPv4Address = string;
 export type IPv6Address = string;
@@ -30,7 +30,7 @@ export const IPFamily = {
 export type IPFamily = typeof IPFamily[keyof typeof IPFamily];
 
 /** An IPv4 address of an interface, with the network it is on. */
-export interface IPv4Assignment {
+interface IPv4Assignment {
   ipv4: IPv4Address;
   ip4Netmask: IPv4Address;
   ipv4Netaddress: IPv4Address;
@@ -53,13 +53,16 @@ export interface NetworkInterface {
   // each and their networks place a source (see acceptsSource).
   otherIpv4?: IPv4Assignment[];
   ipv6?: IPv6Address; // link-local ipv6 fe80::/10
-  ipv6Netmask?: IPv6Address;
-
   globallyRoutableIpv6?: IPv6Address; // first routable ipv6 address
-  globallyRoutableIpv6Netmask?: IPv6Address;
-
   uniqueLocalIpv6?: IPv6Address; // fc00::/7 (those are the fd ula addresses; fc prefix isn't really used, used for globally assigned ula)
-  uniqueLocalIpv6Netmask?: IPv6Address;
+}
+
+/* What of an interface is compared to tell whether it changed: everything but its number and the count of its link's returns. A check has judged by those already whether
+ * the interface was made again, and one that is read for the first time is no change. The record itself keeps both, as the next check judges by them. They are set to
+ * undefined and not left out, since isDeepStrictEqual tells a record without a number from one whose number is undefined.
+ */
+function comparable(networkInterface: NetworkInterface): NetworkInterface {
+  return { ...networkInterface, index: undefined, linkReturns: undefined };
 }
 
 /** An IPv4 network an interface is on, in the numbers a packet's source is compared by. */
@@ -77,6 +80,11 @@ function isOnNetwork(address: number, { netaddress, netmask }: IPv4Network): boo
 /** The interface a link-local IPv6 source names as its zone (RFC 4007 section 11), which on Linux is by the interface's name. Any other address has none. */
 function zoneOf(source: IPv6Address): InterfaceName | undefined {
   return source.split("%")[1];
+}
+
+/** Whether an entry of the interface option is the unspecified address, which no interface holds. Its canonical text tells, whatever its spelling and its zone. */
+function isUnspecified(entry: InterfaceName | IPAddress): boolean {
+  return [ "0.0.0.0", "::" ].includes(net.isIPv6(entry) ? canonicalizeIPv6(entry) : entry);
 }
 
 export interface NetworkUpdate {
@@ -145,15 +153,15 @@ export function zoneNaming({ index, name }: NetworkInterface): string {
 }
 
 /**
- * The NetworkManager maintains a representation of the network interfaces define on the host system.
+ * The NetworkManager maintains a representation of the network interfaces of the host system.
  * It periodically checks for updated network information.
  *
- * The NetworkManager makes the following decision when checking for interfaces:
- * * First of all it gathers the default network interface of the system (by checking the routing table of the os)
- * * The following interfaces are going to be tracked:
- *   * The loopback interface
- *   * All interfaces which match the subnet of the default interface
- *   * All interfaces which contain a globally unique (aka globally routable) ipv6 address
+ * Which interfaces are tracked is decided at each check:
+ * * On Linux every interface that `ip` lists, and elsewhere every interface that the table of neighbors names, which `arp` prints. Where the command fails, or
+ *   none is known for the platform, they are assumed from the addresses the host reports.
+ * * The loopback interface beside them.
+ * * Where the interface option names interfaces, those take the place of that list, and the loopback stands beside them as well.
+ * * An interface without an address ciao can use is left out, however it came to be listed.
  */
 export class NetworkManager extends EventEmitter {
 
@@ -162,8 +170,14 @@ export class NetworkManager extends EventEmitter {
 
   private static readonly POLLING_TIME = 15 * 1000; // 15 seconds
 
-  private readonly restrictedInterfaces?: InterfaceName[];
-  private readonly excludeIpv6: boolean; // if defined, we only pick ipv4 address records from an available network interface
+  /* What the interface option restricts the manager to, in the order it was given: names, and each address for as long as no interface was found to hold it. It is a list
+   * of the manager's own, as the names found are written into it and the consumer goes on using its array. Without a restriction there is no list.
+   */
+  private readonly restrictedInterfaces?: (InterfaceName | IPAddress)[];
+  // The addresses the console was told of as held by no interface, which it is told of each once, however many reads find none.
+  private readonly reportedAddresses: Set<IPAddress> = new Set();
+  // Whether the IPv6 addresses of an interface are left out as it is read. Its number is read from them all the same.
+  private readonly excludeIpv6: boolean;
   private readonly excludeIpv6Only: boolean;
 
   private currentInterfaces: Map<InterfaceName, NetworkInterface> = new Map();
@@ -181,7 +195,6 @@ export class NetworkManager extends EventEmitter {
 
   constructor(options?: NetworkManagerOptions) {
     super();
-    this.setMaxListeners(100); // we got one listener for every Responder, 100 should be fine for now
 
     if (options && options.interface) {
       let interfaces: (InterfaceName | IPAddress)[];
@@ -194,22 +207,16 @@ export class NetworkManager extends EventEmitter {
         throw new Error("Found invalid type for 'interfaces' NetworkManager option!");
       }
 
-      const restrictedInterfaces: InterfaceName[] = [];
-
-      for (const iface of interfaces) {
-        if (net.isIP(iface)) {
-          // A consumer's address is resolved in the spelling it gives, since resolveInterface reads its zone and compares canonical text, so any spelling
-          // selects its interface.
-          const interfaceName = NetworkManager.resolveInterface(iface);
-          if (interfaceName) {
-            restrictedInterfaces.push(interfaceName);
-          } else {
-            console.log("CIAO: Interface was specified as ip (%s), though couldn't find a matching interface for the given address.", options.interface);
-          }
-        } else {
-          restrictedInterfaces.push(iface);
+      // The unspecified address asks for every interface where nothing else is given, as an empty array does. Beside any other entry it is passed over, so a consumer
+      // that names an interface is not served on every network for having named the unspecified address as well.
+      const restrictedInterfaces = interfaces.filter(entry => {
+        if (!isUnspecified(entry)) {
+          return true;
         }
-      }
+
+        console.log("CIAO: Interface was specified as ip (%s), though couldn't find a matching interface for the given address.", options.interface);
+        return false;
+      });
 
       if (restrictedInterfaces.length === 0) {
         console.log("CIAO: 'restrictedInterfaces' array was empty. Going to fallback to bind on all available interfaces.");
@@ -218,7 +225,7 @@ export class NetworkManager extends EventEmitter {
       }
     }
     this.excludeIpv6 = !!(options && options.excludeIpv6);
-    this.excludeIpv6Only = this.excludeIpv6 || !!(options && options.excludeIpv6Only);
+    this.excludeIpv6Only = !!(options && options.excludeIpv6Only);
 
     if (options) {
       debug("Created NetworkManager with options: %s", JSON.stringify(options));
@@ -423,8 +430,11 @@ export class NetworkManager extends EventEmitter {
           // second after its link went, and a probe sent there in that second would be dropped and read as sent.
           || (currentInterface.linkReturns !== undefined && currentInterface.linkReturns !== networkInterface.linkReturns);
 
-        if (madeAgain || !isDeepStrictEqual(currentInterface, networkInterface)) {
-          // indeed the interface changed
+        // The record is kept whether or not an update goes out, or the next check would have no number and no count to judge by.
+        this.currentInterfaces.set(name, networkInterface);
+
+        if (madeAgain || !isDeepStrictEqual(comparable(currentInterface), comparable(networkInterface))) {
+          // A change of the other IPv4 addresses or of the IPv4 netmask has no field in the update, which then names the interface alone. Both are followed all the same.
           const change: InterfaceChange = {
             name: name,
           };
@@ -468,8 +478,6 @@ export class NetworkManager extends EventEmitter {
               change.updatedUniqueLocalIpv6 = networkInterface.uniqueLocalIpv6;
             }
           }
-
-          this.currentInterfaces.set(name, networkInterface);
 
           (changes ??= []).push(change);
         }
@@ -529,18 +537,13 @@ export class NetworkManager extends EventEmitter {
   private async getCurrentNetworkInterfaces(): Promise<Map<InterfaceName, NetworkInterface>> {
     let names: InterfaceName[];
     if (this.restrictedInterfaces) {
-      names = this.restrictedInterfaces;
-
-      const loopback = NetworkManager.getLoopbackInterface();
-      if (!names.includes(loopback)) {
-        names.push(loopback);
-      }
+      names = this.readRestrictedNames(this.restrictedInterfaces);
     } else {
       try {
         names = await NetworkManager.getNetworkInterfaceNames();
       } catch (error) {
         debug(`WARNING Detecting network interfaces for platform '${os.platform()}' failed. Trying to assume network interfaces! (${errorMessage(error)})`);
-        // fallback way of gathering network interfaces (remember, there are docker images where the arp command is not installed)
+        // The platform's command can be missing, as `ip` or `arp` is in some containers.
         names = NetworkManager.assumeNetworkInterfaceNames();
       }
     }
@@ -597,10 +600,8 @@ export class NetworkManager extends EventEmitter {
         }
       }
 
-      // An interface listed by the platform helper can legitimately have no
-      // usable IPv4/IPv6 address — for instance a down virtual interface, or
-      // one whose only address was filtered out by `excludeIpv6`. Asserting
-      // here aborted the whole enumeration; skipping is the correct response.
+      // An interface can be listed without an address ciao can use, as a virtual one that is down, or one whose only addresses `excludeIpv6` leaves out. It is no fault
+      // of the read, which goes on with the others.
       if (!ipv4Info && !ipv6Info) {
         debug("Skipping interface '%s': no usable IPv4 or IPv6 address", name);
         continue;
@@ -638,23 +639,58 @@ export class NetworkManager extends EventEmitter {
 
       if (ipv6Info) {
         networkInterface.ipv6 = ipv6Info.address;
-        networkInterface.ipv6Netmask = ipv6Info.netmask;
       }
 
       if (routableIpv6Info) {
         networkInterface.globallyRoutableIpv6 = routableIpv6Info.address;
-        networkInterface.globallyRoutableIpv6Netmask = routableIpv6Info.netmask;
       }
 
       if (uniqueLocalIpv6Info) {
         networkInterface.uniqueLocalIpv6 = uniqueLocalIpv6Info.address;
-        networkInterface.uniqueLocalIpv6Netmask = uniqueLocalIpv6Info.netmask;
       }
 
       interfaces.set(name, networkInterface);
     }
 
     return interfaces;
+  }
+
+  /* The names a restriction allows, each once: those given and those found to hold an address that was given, in the order of the option, and the loopback, which is
+   * served beside whatever is given.
+   *
+   * An address is looked up at each read until an interface holds it, in the spelling the consumer gives, as resolveInterface reads its zone and compares canonical
+   * text. The name found takes its place in the list for good, so an address that moves later does not take the server with it. While every entry is an address that no
+   * interface holds, the loopback stands alone. That is still a restriction, and never a reason to list every interface.
+   */
+  private readRestrictedNames(restricted: (InterfaceName | IPAddress)[]): InterfaceName[] {
+    // A host whose loopback cannot be told fails the read here, before anything is said of an address.
+    const loopback = NetworkManager.getLoopbackInterface();
+    const names: Set<InterfaceName> = new Set();
+
+    for (const [ index, entry ] of restricted.entries()) {
+      const name = net.isIP(entry) ? NetworkManager.resolveInterface(entry) : entry;
+
+      if (name === undefined) {
+        this.reportUnheld(entry);
+        continue;
+      }
+
+      restricted[index] = name;
+      names.add(name);
+    }
+
+    names.add(loopback);
+    return [...names];
+  }
+
+  private reportUnheld(address: IPAddress): void {
+    if (this.reportedAddresses.has(address)) {
+      return;
+    }
+
+    this.reportedAddresses.add(address);
+    console.log(`CIAO: No network interface has the address ${address} yet. Nothing is advertised there until one does, and it is looked up again every `
+      + `${NetworkManager.POLLING_TIME / 1000} seconds.`);
   }
 
   /* The addresses reported for an interface. On Linux an address can carry a label of its own, the interface's name with a colon and a word after it, and Node lists
@@ -783,28 +819,20 @@ export class NetworkManager extends EventEmitter {
     const names = await promise;
     const loopback = NetworkManager.getLoopbackInterface();
 
+    // The loopback goes ahead of the others, and no platform's command is relied on to list it.
     if (!names.includes(loopback)) {
       names.unshift(loopback);
     }
 
-    // Return the list itself. This used to return the platform helper's promise, which only included the
-    // loopback because unshift() above mutated the very array it resolved to - and the "nothing found"
-    // handling above it was dead code, as the promise rejected regardless
     return names;
   }
 
   private static assumeNetworkInterfaceNames(): InterfaceName[] {
-    // this method is a fallback trying to calculate network related interfaces in an platform independent way
-
+    // The interfaces of a host whose platform does not tell them: the loopback, and every interface with an IPv4 address or an IPv6 one beyond the link. An interface
+    // with a link-local IPv6 address alone stays out, as a host gives itself one wherever a link is up, so it says nothing of a network there.
     const names: InterfaceName[] = [];
     Object.entries(os.networkInterfaces()).forEach(([name, infos]) => {
       for (const info of infos ?? []) {
-        // we add the loopback interface or interfaces which got a unique (global or local) ipv6 address
-        // we currently don't just add all interfaces with ipv4 addresses as are often interfaces like VPNs, container/vms related
-
-        // unique global or unique local ipv6 addresses give an indication that we are truly connected to "the Internet"
-        // as something like SLAAC must be going on
-        // in the end
         if (info.internal || info.family === "IPv4" || info.family === "IPv6" && info.scopeid === 0) {
           if (!names.includes(name)) {
             names.push(name);
@@ -873,12 +901,7 @@ export class NetworkManager extends EventEmitter {
   }
 
   private static getDarwinNetworkInterfaces(): Promise<InterfaceName[]> {
-    /*
-     * Previous efforts used the routing table to get all relevant network interfaces.
-     * Particularly using "netstat -r -f inet -n".
-     * First attempt was to use the "default" interface to the 0.0.0.0 catch all route using "route get 0.0.0.0".
-     * Though this fails when the router isn't connected to the internet, thus no "internet route" exists.
-     */
+    // The interfaces are read from the table of neighbors and not from the routes: a network without a way to the internet has no default route to find its interface by.
 
     // does not return loopback interface
     return new Promise((resolve, reject) => {
@@ -923,12 +946,6 @@ export class NetworkManager extends EventEmitter {
       // The -o flag ensures one-line-per-interface output for reliable parsing.
       childProcess.exec("ip -o link show", { windowsHide: true }, (error, stdout) => {
         if (error) {
-          if (error.message.includes("ip: not found")) {
-            debug("LINUX: ip was not found on the system. Falling back to assuming network interfaces!");
-            resolve(NetworkManager.assumeNetworkInterfaceNames());
-            return;
-          }
-
           reject(error);
           return;
         }
@@ -946,7 +963,7 @@ export class NetworkManager extends EventEmitter {
             continue;
           }
 
-          // parts[1] is "<name>:" — strip the trailing colon. A VLAN, macvlan or veth interface is
+          // parts[1] is "<name>:", so the trailing colon goes. A VLAN, macvlan or veth interface is
           // listed as "<name>@<link>:" (e.g. "eth0.10@eth0:"), while os.networkInterfaces() knows
           // it only as "<name>", so the "@<link>" part has to go as well
           const interfaceName = parts[1].replace(/:$/, "").replace(/@.*$/, "");
@@ -1021,12 +1038,15 @@ export class NetworkManager extends EventEmitter {
 
         const interfaceArrayOffset = os.platform() === "sunos" ? 0 : 2;
         const lines = stdout.split(os.EOL);
+        // The interfaces the host has. A line that names none of them is no entry: the table of SunOS opens with headings, whose words stand where an entry has its
+        // interface, and taken for names they would keep a table without an entry from reading as one that lists nothing.
+        const held = os.networkInterfaces();
         const names: InterfaceName[] = [];
 
         for (let i = 1; i < lines.length - 1; i++) {
           const interfaceName = lines[i].trim().split(NetworkManager.SPACE_PATTERN)[interfaceArrayOffset];
-          if (!interfaceName) {
-            debug(`${os.platform()}: Failed to read interface name from line ${i}: '${lines[i]}'`);
+          if (!interfaceName || !held[interfaceName]) {
+            debug(`${os.platform()}: Line ${i} names no interface of the host: '${lines[i]}'`);
             continue;
           }
 

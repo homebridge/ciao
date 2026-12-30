@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import { splitLabels } from "../util/dns-labels.ts";
 import { DNSLabelCoder, NonCompressionLabelCoder } from "./DNSLabelCoder.ts";
 
@@ -22,8 +22,6 @@ describe("DNSLabelCoder", () => {
   describe("name compression", () => {
     it("should encode name compression", () => {
       const coder = new DNSLabelCoder();
-      const previous = DNSLabelCoder.DISABLE_COMPRESSION;
-      DNSLabelCoder.DISABLE_COMPRESSION = false;
 
       let length = 0;
 
@@ -55,8 +53,6 @@ describe("DNSLabelCoder", () => {
         0,
       ]);
       assert.equal(buffer.toString("hex"), expected.toString("hex"));
-
-      DNSLabelCoder.DISABLE_COMPRESSION = previous;
     });
 
     // RFC 1035 4.1.4 has a label begin with "00" and a pointer with "11", and reserves the two values between.
@@ -71,12 +67,8 @@ describe("DNSLabelCoder", () => {
       });
     }
 
-    // Regression: computeLabelSuffixLength credited a shared top-level label
-    // whenever the shorter name ran out of characters without one differing, so a
-    // name that is a mid-label suffix of an earlier one ("Bridge._hap._tcp.local."
-    // inside "My Bridge._hap._tcp.local.") was encoded as a bare pointer to it.
-    // Two child bridges named that way put out one PTR instead of two and two SRV
-    // records claiming the same name with different ports.
+    // A name can be the end of another's label, as "Bridge._hap._tcp.local." is of "My Bridge._hap._tcp.local.". The two share only the labels that are the same as a
+    // whole, so the later name is written as its own label and a pointer to those. A pointer alone would put it on the wire as the earlier name.
     for (const [ first, second ] of [
       [ "My Bridge._hap._tcp.local.", "Bridge._hap._tcp.local." ], // shares 3 labels, not 4
       [ "Ceiling Lights.local.", "Lights.local." ], // shares 1 label, not 2
@@ -134,6 +126,107 @@ describe("DNSLabelCoder", () => {
         assert.deepEqual([ decoder.decodeName(0).data, decoder.decodeName(firstLength).data ], [ first, second ]);
       });
     }
+
+    // The octets of names written one behind the other, each held to the length it was measured at.
+    function written(names: string[]): Buffer[] {
+      const coder = new DNSLabelCoder();
+      const lengths = names.map(name => coder.getNameLength(name));
+      const buffer = Buffer.alloc(lengths.reduce((total, length) => total + length));
+      let offset = 0;
+
+      coder.initBuf(buffer);
+      return names.map((name, index) => {
+        const start = offset;
+
+        offset += coder.encodeName(name, start);
+        assert.equal(offset - start, lengths[index]);
+        return buffer.subarray(start, offset);
+      });
+    }
+
+    for (const [ label, names, expected ] of [
+      ["points a third name at the first that ends alike, as the second holds a pointer in that place",
+        [ "a.x.", "b.x.", "c.x." ], [ [ 1, "a", 1, "x", 0 ], [ 1, "b", 0xC0, 2 ], [ 1, "c", 0xC0, 2 ] ]],
+      ["writes out a label that differs in letter case alone", [ "a.x.", "A.x." ], [ [ 1, "a", 1, "x", 0 ], [ 1, "A", 0xC0, 2 ] ]],
+      ["writes out a label that differs in how its accent is written alone",
+        [ "\u00e9.x.", "e\u0301.x." ], [ [ 2, 0xC3, 0xA9, 1, "x", 0 ], [ 3, "e", 0xCC, 0x81, 0xC0, 3 ] ]],
+      ["tells a dot inside a label from one between two labels",
+        [ "a\\.b.x.", "b.x.", "a.b.x." ], [ [ 3, "a", ".", "b", 1, "x", 0 ], [ 1, "b", 0xC0, 4 ], [ 1, "a", 0xC0, 7 ] ]],
+      ["takes a label written with an escape it does not need for the same label", [ "a.x.", "\\a.x." ], [ [ 1, "a", 1, "x", 0 ], [ 0xC0, 0 ] ]],
+      ["writes out names that share the root label alone", [ "a.", "b." ], [ [ 1, "a", 0 ], [ 1, "b", 0 ] ]],
+      ["shares a label that is the name of a property of every object only once a name has it",
+        [ "constructor.", "__proto__.", "constructor.", "__proto__." ], [ [ 11, ..."constructor", 0 ], [ 9, ..."__proto__", 0 ], [ 0xC0, 0 ], [ 0xC0, 13 ] ]],
+    ] satisfies [string, string[], (number | string)[][]][]) {
+      it(label, () => {
+        assert.deepEqual(written(names), expected.map(bufferFromArrayMix));
+      });
+    }
+
+    // RFC 1035 4.1.4 has a pointer lead to a prior place and gives it 14 bits to name that place with.
+    it("writes a pointer to the last place that 14 bits hold, and refuses one to a place past it or to one that is not ahead of the pointer", () => {
+      // What a name is written as at one place, once the same name was written at another.
+      const pointerAt = (offset: number, writtenAt: number): number => {
+        const coder = new DNSLabelCoder();
+        const buffer = Buffer.alloc(0x4005);
+
+        coder.initBuf(buffer);
+        coder.encodeName("a.", writtenAt);
+        coder.encodeName("a.", offset);
+        return buffer.readUInt16BE(offset);
+      };
+
+      assert.equal(pointerAt(0x4002, 0x3FFF), 0xFFFF);
+      assert.throws(() => pointerAt(0x4003, 0x4000), /maximum of 14 bits/);
+      for (const offset of [ 0, 3 ]) {
+        assert.throws(() => pointerAt(offset, 3), /only point to a prior location/);
+      }
+    });
+
+    // Every name is split into its labels first, so arrays that count what is read of them tell how many labels the coder looks at for it. Labels copied out of them
+    // are read uncounted, so the rows hold the coder only while it looks at the arrays themselves.
+    describe("the labels looked at for one more name", () => {
+      const split = String.prototype.split as (this: string, separator: string) => string[];
+      let reads: number;
+
+      beforeEach(() => {
+        mock.method(String.prototype, "split", function (this: string, separator: string): string[] {
+          return new Proxy(split.call(this, separator), {
+            get: (labels, key, receiver): unknown => {
+              if (typeof key === "string" && /^\d+$/.test(key)) {
+                reads++;
+              }
+              return Reflect.get(labels, key, receiver);
+            },
+          });
+        });
+      });
+
+      afterEach(() => {
+        mock.reset();
+      });
+
+      for (const [ pass, take ] of [
+        [ "measured", (coder, name) => coder.getNameLength(name) ],
+        [ "written", (coder, name, offset) => coder.encodeName(name, offset) ],
+      ] satisfies [string, (coder: DNSLabelCoder, name: string, offset: number) => number][]) {
+        it("are no more behind a hundred names than behind one, as it is " + pass, () => {
+          const coder = new DNSLabelCoder();
+          const counts: number[] = [];
+          let offset = 0;
+
+          coder.initBuf(Buffer.alloc(4096));
+          for (let index = 100; index <= 200; index++) {
+            reads = 0;
+            offset += take(coder, "Lamp " + index + "._hap._tcp.local.", offset);
+            counts.push(reads);
+          }
+
+          // The first name shares nothing, and each one after it shares the labels of the type.
+          assert.ok(counts[1] > 0);
+          assert.equal(counts.at(-1), counts[1]);
+        });
+      }
+    });
 
     it("should decode name compression", () => {
       const coder = new DNSLabelCoder();
@@ -317,6 +410,77 @@ describe("DNSLabelCoder", () => {
       for (const [ offset, end ] of [ [ 0, 2 ], [ 0, 1 ], [ 3, 6 ], [ 3, 5 ], [ 3, 4 ] ]) {
         assert.throws(() => coder.skipName(offset, end), new RegExp("Name at " + offset + " runs past " + end + ", where the data that holds it ends"));
       }
+    });
+
+    it("tells a name it refuses by the error of a packet that cannot be read", () => {
+      // A label of a reserved type at 0, a pointer that leads ahead at 1, and a name whose data ends ahead of its root label at 3.
+      const coder = coderFor([ 0x40, 0xC0, 3, 1, "a".charCodeAt(0), 0 ]);
+
+      for (const refused of [ () => coder.decodeName(0), () => coder.decodeName(1), () => coder.skipName(3, 5) ]) {
+        assert.throws(refused, { name: "ERR_MALFORMED_PACKET" });
+      }
+    });
+
+    describe("a name that a pointer leads to and that cannot be read", () => {
+      afterEach(() => {
+        mock.reset();
+      });
+
+      // Each name stands at the start of the packet, one octet of a label ahead of what is wrong with it but for the last, and two pointers to it follow.
+      for (const [ label, name, error ] of [
+        ["holds a reserved label type", [ 1, 0x61, 0x40 ], { name: "ERR_MALFORMED_PACKET" }],
+        ["points ahead", [ 1, 0x61, 0xC0, 0x20 ], { name: "ERR_MALFORMED_PACKET" }],
+        ["runs past the end of the packet", [ 63, 0x61 ], { name: "RangeError" }],
+      ] satisfies [string, number[], { name: string }][]) {
+        it(`is read once where it ${label}, and refused at every pointer to it`, () => {
+          const packet = Buffer.from([ ...name, 0xC0, 0, 0xC0, 0 ]);
+          const read = mock.method(packet, "readUInt8");
+          const coder = new DNSLabelCoder();
+
+          coder.initBuf(packet);
+          for (const pointer of [ name.length, name.length + 2 ]) {
+            assert.throws(() => coder.decodeName(pointer), error);
+          }
+          // The first octet of the name is asked of the packet once for each time the name is read.
+          assert.equal(read.mock.calls.filter(call => call.arguments[0] === 0).length, 1);
+        });
+      }
+
+      it("is read from another packet that holds a name in its place", () => {
+        const coder = coderFor([ 1, 0x61, 0x40, 0xC0, 0 ]);
+
+        assert.throws(() => coder.decodeName(3), /reserved label type/);
+
+        coder.initBuf(Buffer.from([ 1, 0x61, 0, 0xC0, 0 ]));
+        assert.equal(coder.decodeName(3).data, "a.");
+      });
+    });
+
+    // RFC 1035 4.1.4 has a pointer lead to a prior occurrence of a name, and a name that led to itself would have no end.
+    it("refuses a pointer to its own place, to a place ahead of it and to a label of the name it stands in", () => {
+      for (const name of [ [ 0xC0, 0 ], [ 0xC0, 2, 1, 0x61, 0 ], [ 1, 0x61, 0xC0, 0 ], [ 1, 0x61, 1, 0x62, 0xC0, 2 ] ]) {
+        assert.throws(() => coderFor(name).decodeName(0), /MUST point to a prior location/);
+      }
+    });
+
+    it("reads a name once for two pointers to it", () => {
+      const packet = Buffer.from([ 1, 0x61, 0, 0xC0, 0, 0xC0, 0 ]);
+      const read = mock.method(packet, "readUInt8");
+      const coder = new DNSLabelCoder();
+
+      coder.initBuf(packet);
+      assert.deepEqual([ 3, 5 ].map(offset => coder.decodeName(offset).data), [ "a.", "a." ]);
+      assert.equal(read.mock.calls.filter(call => call.arguments[0] === 0).length, 1);
+      read.mock.restore();
+    });
+
+    // How long a name comes to depends on the labels ahead of the pointer that leads to it, so what one way makes too long another can read.
+    it("decodes a name by a shorter way after a longer one took it past the limit", () => {
+      // A name of 193 bytes at 0, then two that point to it: 64 + 193 = 257 bytes at 193, which is too long, and 63 + 193 = 256 bytes at 259, which is not.
+      const coder = coderFor([ ...labels(63, 63, 63), 63, ...Buffer.alloc(63, "b"), 0xC0, 0, 62, ...Buffer.alloc(62, "c"), 0xC0, 0 ]);
+
+      assert.throws(() => coder.decodeName(193), /maximum length/);
+      assert.equal(coder.decodeName(259).data, "c".repeat(62) + "." + coder.decodeName(0).data);
     });
 
     it("decodes the same name pointed to from different names", () => {

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it, mock } from "node:test";
+import { format } from "node:util";
+import createDebug from "debug";
 import type { DNSProbeQueryDefinition, OpCode, PacketDefinition, PacketFlags, RCode } from "./DNSPacket.ts";
 import { DNSPacket, PacketType, QClass, QType, RType, udpPayloadSizeFromEnv } from "./DNSPacket.ts";
 import { Question } from "./Question.ts";
@@ -35,7 +37,8 @@ describe("DNSPacket", () => {
   it ("should encode queries", () => {
     const question = new Question("test.local", QType.ANY, true, QClass.ANY);
 
-    runPacketEncodingTest(DNSPacket.createDNSQueryPackets({
+    runPacketEncodingTest(new DNSPacket({
+      type: PacketType.QUERY,
       questions: [
         question,
         new Question("test._hap._tcp.local", QType.PTR, false, QClass.IN),
@@ -43,7 +46,7 @@ describe("DNSPacket", () => {
       answers: [
         new ARecord("test.local.", "192.168.178.1"),
       ],
-    })[0]);
+    }));
 
     runPacketEncodingTest(new DNSPacket({
       type: PacketType.QUERY,
@@ -56,38 +59,37 @@ describe("DNSPacket", () => {
     }));
   });
 
-  // Regression: the size checks inside the known-answer splitting loop measured the
-  // FIRST packet instead of the packet currently being filled. Once the list had been
-  // truncated once, every remaining answer failed both checks and was appended to
-  // that already-full first packet, so the split produced an oversized first packet
-  // plus one empty truncated packet per remaining answer.
-  it("splits a known-answer list across packets without overfilling the first one", () => {
-    const udpPayloadSize = 200;
+  // A querier that asks for a unicast answer takes a multicast one as well (RFC 6762 5.4), so the multicast answer serves every asking.
+  describe("a question that is asked twice", () => {
+    const asked = (unicast: boolean, name = "Kitchen._hap._tcp.local."): Question => new Question(name, QType.SRV, unicast);
+    const held = (packet: DNSPacket): [ name: string, unicast: boolean ][] =>
+      [...packet.questions.values()].map(({ name, unicastResponseFlag }) => [ name, unicastResponseFlag ]);
+    // The unicast-response bit of each of two askings, and the bit of the question they come to.
+    const askings = [ [ true, false, false ], [ false, true, false ], [ false, false, false ], [ true, true, true ] ];
 
-    // 40 PTR records with distinct names, so nothing compresses away to nothing and
-    // the list comfortably needs more than one 200 byte packet.
-    const answers = Array.from({ length: 40 }, (_, i) =>
-      new PTRRecord("_hap._tcp.local.", `instance-number-${i}._hap._tcp.local.`));
+    it("holds a question once, for a unicast answer only where every asking of it wants one", () => {
+      for (const [ first, second, unicast ] of askings) {
+        for (const again of [ "Kitchen._hap._tcp.local.", "KITCHEN._hap._tcp.local." ]) {
+          const inTwo = new DNSPacket({ type: PacketType.QUERY });
 
-    const packets = DNSPacket.createDNSQueryPackets({
-      questions: [ new Question("_hap._tcp.local.", QType.PTR, false, QClass.IN) ],
-      answers,
-    }, udpPayloadSize);
+          assert.equal(inTwo.addQuestions(asked(first)), true);
+          assert.equal(inTwo.addQuestions(asked(second, again)), false);
 
-    assert.ok(packets.length > 1);
+          for (const packet of [ inTwo, new DNSPacket({ questions: [ asked(first), asked(second, again) ], type: PacketType.QUERY }) ]) {
+            assert.deepEqual(held(packet), [[ "Kitchen._hap._tcp.local.", unicast ]]);
+          }
+        }
+      }
+    });
 
-    // no packet may exceed the payload size, and none may be left empty
-    for (const packet of packets) {
-      assert.ok(packet.encode().length <= udpPayloadSize);
-      assert.ok(packet.questions.size + packet.answers.size > 0);
-    }
+    it("holds a question of two joined packets once, for a unicast answer only where both want one", () => {
+      for (const [ first, second, unicast ] of askings) {
+        const packet = new DNSPacket({ questions: [asked(first)], type: PacketType.QUERY });
 
-    // every answer must survive the split exactly once, and every packet except the
-    // last must be marked truncated
-    const carried = packets.reduce((total, packet) => total + packet.answers.size, 0);
-    assert.equal(carried, answers.length);
-    packets.slice(0, -1).forEach(packet => assert.equal(packet.flags.truncation, true));
-    assert.ok(!packets[packets.length - 1].flags.truncation);
+        packet.combineWith(new DNSPacket({ questions: [asked(second, "KITCHEN._hap._tcp.local.")], type: PacketType.QUERY }));
+        assert.deepEqual(held(packet), [[ "Kitchen._hap._tcp.local.", unicast ]]);
+      }
+    });
   });
 
   // A tiebreak compares every record of a name (RFC 6762 8.2), so a name's question and all of its records share one packet, whatever that comes to.
@@ -216,51 +218,229 @@ describe("DNSPacket", () => {
     assert.deepEqual(typesIn(decoded.additionals), [ RType.AAAA, RType.NSEC ]);
   });
 
-  it("estimates the length of a packet that lost records by the ones it kept", () => {
-    const kept = new PTRRecord("_hap._tcp.local.", "Kitchen._hap._tcp.local.");
-    const packetOf = (...answers: PTRRecord[]) => new DNSPacket({ answers, type: PacketType.RESPONSE });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const estimatedLength = (packet: DNSPacket): number => (packet as any).getEstimatedEncodingLength();
-    const packet = packetOf(kept, new PTRRecord("_hap._tcp.local.", "Pantry._hap._tcp.local."));
-
-    // Asking for the estimate stores it in the packet.
-    assert.ok(estimatedLength(packet) > estimatedLength(packetOf(kept)));
-
-    packet.retainRecords(record => record === kept);
-    assert.equal(estimatedLength(packet), estimatedLength(packetOf(kept)));
-  });
-
-  // a name over the limits makes the whole packet invalid. Dropping just the record it is in would let
-  // every further record in the packet go through the same work again
-  it("drops the whole packet when a record holds a name over the length limit", () => {
+  // A name over the limits ends the reading of its packet. Were it to cost just the record it is in, every further record could have the same name read again.
+  it("reads a response up to a record that holds a name over the length limit, and refuses a query that holds one", () => {
     const context = { address: "192.168.1.2", family: "IPv4", port: 5353 };
     const ptrRecord = (name: number[], rData: number[]) => [ ...name, 0, RType.PTR, 0, QClass.IN, 0, 0, 0, 120, 0, rData.length, ...rData ];
 
-    // a response with two PTR records. The first one is named with a 193 byte name, which the second one
-    // points to from its rdata with a label of the given length put in front of it
-    const packet = (labelLength: number) => Buffer.from([
-      0, 0, 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 0,
+    // A packet with two PTR records. The first one is named with a 193 byte name, which the second one points to from its rdata with a label of the given length put in
+    // front of it.
+    const packet = (flags: number, labelLength: number) => Buffer.from([
+      0, 0, flags, 0, 0, 0, 0, 2, 0, 0, 0, 0,
       ...ptrRecord([ 63, ...Buffer.alloc(63, "a"), 63, ...Buffer.alloc(63, "b"), 63, ...Buffer.alloc(63, "c"), 0 ], [ 0xC0, 12 ]),
       ...ptrRecord([ 0xC0, 12 ], [ labelLength, ...Buffer.alloc(labelLength, "x"), 0xC0, 12 ]),
     ]);
 
-    assert.equal(DNSPacket.decode(context, packet(62)).answers.size, 2); // 63 + 193 = 256 bytes, the root label's among them
-    assert.throws(() => DNSPacket.decode(context, packet(63)), /maximum length/); // 257 bytes
+    // The second name comes to 63 + 193 = 256 bytes, the root label's among them, and with a longer label to 257.
+    for (const flags of [ 0x84, 0 ]) {
+      assert.equal(DNSPacket.decode(context, packet(flags, 62)).answers.size, 2);
+    }
+    assert.deepEqual([...DNSPacket.decode(context, packet(0x84, 63)).answers.values()].map(record => record.name.length), [192]);
+    assert.throws(() => DNSPacket.decode(context, packet(0, 63)), /maximum length/);
+  });
+
+  describe("a received packet with a part that cannot be read", () => {
+    const context = { address: "192.0.2.9", family: "IPv4", port: 5353 };
+    // The fields of a record behind its name, with the length of its data as it is and as the record states it.
+    const fields = (type: RType, data: number[], stated = data.length): number[] => [ 0, type, 0x80, 1, 0, 0, 0, 120, stated >> 8, stated & 0xff, ...data ];
+    // An address record under a name of one letter, by which the rows tell the records of a packet.
+    const address = (name: string): number[] => [ 1, name.charCodeAt(0), 0, ...fields(RType.A, [ 192, 0, 2, 1 ]) ];
+    const question = (name: number[]): number[] => [ ...name, 0, QType.PTR, 0, QClass.IN ];
+    // A packet of the type given, with the count of each section as it is stated.
+    const packetOf = (type: PacketType, counts: number[], octets: number[]): Buffer =>
+      Buffer.from([ 0, 0, type << 7, 0, ...counts.flatMap(count => [ 0, count ]), ...octets ]);
+    const recordsIn = ({ additionals, answers, authorities }: DNSPacket): string[][] =>
+      [ answers, authorities, additionals ].map(section => [...section.values()].map(record => record.name));
+    const pastTheLimit = [ ...Array(5).fill([ 63, ...Buffer.alloc(63, "a") ]).flat(), 0 ];
+
+    // A bad record stands in each section in turn, behind one that reads. Where it does not end the packet, one that reads follows it there and in each later section.
+    const packetsWith = (type: PacketType, bad: number[], ends: boolean): Buffer[] => [ 0, 1, 2 ].map(section => {
+      const counts = [ 0, 1, 1, 1 ].map((count, index) => index === section + 1 ? 3 : count);
+      const upTo = [ "a", "b", "c" ].slice(0, section + 1).flatMap(address);
+      const behind = [ "x", "y", "z" ].slice(section).flatMap(address);
+
+      return packetOf(type, counts, [ ...upTo, ...bad, ...(ends ? [] : behind) ]);
+    });
+    const badRecords: [ label: string, octets: number[], ends: boolean ][] = [
+      [ "an owner name of a reserved label type", [ 0x40, ...fields(RType.A, [ 192, 0, 2, 1 ]) ], false ],
+      [ "an owner name that points ahead", [ 0xff, 0xff, ...fields(RType.A, [ 192, 0, 2, 1 ]) ], false ],
+      [ "data that runs past the end of the packet", [ 0, ...fields(RType.A, [ 192, 0, 2, 1 ], 400) ], true ],
+      // Its one string states a length that goes with the length of the data, and both lead past the end.
+      [ "a string that runs past the end of the packet", [ 0, ...fields(RType.TXT, [ 99, ...Buffer.from("a=1") ], 100) ], true ],
+    ];
+
+    for (const [ label, bad, ends ] of badRecords) {
+      it(`gives the records of a response ahead of one with ${label}`, () => {
+        assert.deepEqual(packetsWith(PacketType.RESPONSE, bad, ends).map(packet => recordsIn(DNSPacket.decode(context, packet))), [
+          [ ["a."], [], [] ], [ ["a."], ["b."], [] ], [ ["a."], ["b."], ["c."] ],
+        ]);
+      });
+    }
+
+    // Each packet holds a record in each section but the last, which holds two, and states the count given for that one.
+    const addresses = [ "a", "b", "c", "d" ].flatMap(address);
+    const otherwiseLong: [ label: string, additionals: number, octets: number[], held: string[] ][] = [
+      [ "a record fewer than it states", 3, addresses, [ "c.", "d." ] ],
+      [ "a record more than it states", 1, addresses, ["c."] ],
+      [ "an octet behind its last record", 2, [ ...addresses, 0 ], [ "c.", "d." ] ],
+    ];
+
+    for (const [ label, additionals, octets, held ] of otherwiseLong) {
+      it(`gives the records of a response with ${label}`, () => {
+        assert.deepEqual(recordsIn(DNSPacket.decode(context, packetOf(PacketType.RESPONSE, [ 0, 1, 1, additionals ], octets))), [ ["a."], ["b."], held ]);
+      });
+    }
+
+    it("refuses a query for each of those, and for a question that cannot be read", () => {
+      const queries = [
+        ...badRecords.flatMap(([ , bad, ends ]) => packetsWith(PacketType.QUERY, bad, ends)),
+        ...otherwiseLong.map(([ , additionals, octets ]) => packetOf(PacketType.QUERY, [ 0, 1, 1, additionals ], octets)),
+        ...[ [ 0xff, 0xff ], pastTheLimit, [0x40] ].map(name => packetOf(PacketType.QUERY, [ 1, 1, 0, 0 ], [ ...question(name), ...address("a") ])),
+      ];
+
+      for (const query of queries) {
+        assert.throws(() => DNSPacket.decode(context, query), /reserved label type|prior location|maximum length|past the end|out of range|full buffer/);
+      }
+      // The same records are read where nothing is wrong with the packet.
+      assert.deepEqual(recordsIn(DNSPacket.decode(context, packetOf(PacketType.QUERY, [ 0, 1, 1, 2 ], addresses))), [ ["a."], ["b."], [ "c.", "d." ] ]);
+    });
+
+    it("gives every record of a response with a question that cannot be read, and its questions up to that one", () => {
+      for (const name of [ [ 0xff, 0xff ], pastTheLimit ]) {
+        const questions = [ [ 1, 0x71, 0 ], name, [ 1, 0x72, 0 ] ].flatMap(question);
+        const packet = DNSPacket.decode(context, packetOf(PacketType.RESPONSE, [ 3, 1, 0, 1 ], [ ...questions, ...address("a"), ...address("b") ]));
+
+        assert.deepEqual([...packet.questions.values()].map(({ name }) => name), ["q."]);
+        assert.deepEqual(recordsIn(packet), [ ["a."], [], ["b."] ]);
+      }
+    });
+
+    it("refuses a response with a question whose name ends nobody knows where, whatever stands ahead of it", () => {
+      for (const ahead of [ [], question([ 0xff, 0xff ]) ]) {
+        const packet = packetOf(PacketType.RESPONSE, [ ahead.length ? 2 : 1, 1, 0, 0 ], [ ...ahead, ...question([0x40]), ...address("a") ]);
+
+        assert.throws(() => DNSPacket.decode(context, packet), /reserved label type 0x40/);
+      }
+    });
+
+    it("loses a record whose data alone cannot be read, and no other, in a response as in a query", () => {
+      const fiveOctets = [ 1, 0x78, 0, ...fields(RType.A, [ 192, 0, 2, 1, 0 ]) ];
+
+      for (const type of [ PacketType.RESPONSE, PacketType.QUERY ]) {
+        const packet = packetOf(type, [ 0, 3, 0, 1 ], [ ...address("a"), ...fiveOctets, ...address("b"), ...address("c") ]);
+
+        assert.deepEqual(recordsIn(DNSPacket.decode(context, packet)), [ [ "a.", "b." ], [], ["c."] ]);
+      }
+    });
+
+    it("asks a response for the name of a question past the limit no more often where other questions point at it", () => {
+      const [ alone, pointedAt ] = [ 0, 2 ].map(others => {
+        const questions = [ ...question(pastTheLimit), ...Array(others).fill(question([ 0xc0, 12 ])).flat() ];
+        const packet = packetOf(PacketType.RESPONSE, [ 1 + others, 1, 0, 0 ], [ ...questions, ...address("a") ]);
+        const read = mock.method(packet, "readUInt8");
+
+        assert.deepEqual(recordsIn(DNSPacket.decode(context, packet)), [ ["a."], [], [] ]);
+
+        const asked = read.mock.calls.map(call => call.arguments[0]!).filter(offset => offset >= 12 && offset < 12 + pastTheLimit.length).length;
+
+        read.mock.restore();
+        return asked;
+      });
+
+      assert.ok(alone > 0);
+      assert.equal(pointedAt, alone);
+    });
+
+    // Decodes a packet with the debug output of the decoder on or off, and hands back the lines it leaves there.
+    function linesOf(packet: Buffer, enabled: boolean): string[] {
+      const lines: string[] = [];
+      const namespaces = createDebug.disable();
+      const log = mock.method(createDebug, "log", (...line: unknown[]) => lines.push(format(...line)));
+
+      try {
+        createDebug.enable(enabled ? "ciao:decoder" : "");
+        DNSPacket.decode(context, packet);
+      } finally {
+        createDebug.enable(namespaces);
+        log.mock.restore();
+      }
+
+      return lines;
+    }
+
+    it("is described in the debug output by its sender, the error and its octets, which are written out only where that output is on", () => {
+      const packet = packetOf(PacketType.RESPONSE, [ 0, 1, 1, 2 ], [ ...addresses, 0 ]);
+      const written = mock.method(packet, "toString");
+
+      assert.deepEqual(linesOf(packet, false), []);
+      assert.equal(written.mock.calls.filter(call => call.arguments[0] === "base64").length, 0);
+
+      const lines = linesOf(packet, true);
+
+      written.mock.restore();
+      assert.equal(lines.length, 1);
+      for (const part of [ "192.0.2.9:5353", "Didn't read the full buffer", packet.toString("base64") ]) {
+        assert.ok(lines[0].includes(part));
+      }
+    });
+
+    it("has the error of the first such part in the debug output, where a question and a part behind it cannot be read", () => {
+      const lines = linesOf(packetOf(PacketType.RESPONSE, [ 1, 1, 0, 0 ], [ ...question([ 0xff, 0xff ]), ...address("a"), 0 ]), true);
+
+      assert.equal(lines.length, 1);
+      assert.deepEqual([ "MUST point to a prior location", "Didn't read the full buffer" ].map(part => lines[0].includes(part)), [ true, false ]);
+    });
+  });
+
+  it("states in its header how many records each section of a response holds", () => {
+    const records = (count: number): ARecord[] => Array.from({ length: count }, (_, index) => new ARecord("Kitchen.local.", "192.0.2." + (10 * count + index)));
+    const buffer = new DNSPacket({
+      additionals: records(4),
+      answers: records(2),
+      authorities: records(3),
+      questions: [new Question("Kitchen.local.", QType.A)],
+      type: PacketType.RESPONSE,
+    }).encode();
+
+    assert.deepEqual([ 4, 6, 8, 10 ].map(offset => buffer.readUInt16BE(offset)), [ 1, 2, 3, 4 ]);
+  });
+
+  // Every flag with its bit in the header, which RFC 6762 18 goes through one by one. A flag added to PacketFlags does not compile until it is listed here, which gives
+  // it its cases below.
+  const flagBits: Record<keyof PacketFlags, number> = {
+    authenticData: 0x0020,
+    authoritativeAnswer: 0x0400,
+    checkingDisabled: 0x0010,
+    recursionAvailable: 0x0080,
+    recursionDesired: 0x0100,
+    truncation: 0x0200,
+    zero: 0x0040,
+  };
+
+  // The octets are given as numbers, as a packet that is written and read back tells nothing of where a bit stands.
+  describe("the second 16 bits of the header", () => {
+    for (const [ label, bits, definition ] of [
+      ...Object.entries(flagBits).map(([ flag, bit ]) => [ "the flag " + flag, bit, { flags: { [flag]: true }, type: PacketType.QUERY } ]),
+      [ "the opcode", 0x2800, { opcode: 5 as OpCode, type: PacketType.QUERY } ],
+      [ "the response code", 0x0003, { rCode: 3 as RCode, type: PacketType.QUERY } ],
+      // Every response is authoritative (RFC 6762 18.4).
+      [ "the mark of a response", 0x8400, { flags: { authoritativeAnswer: true }, type: PacketType.RESPONSE } ],
+    ] as [string, number, PacketDefinition][]) {
+      it(`are written and read with ${label} in its place`, () => {
+        const octets = Buffer.from([ 0, 0, bits >> 8, bits & 0xff, 0, 0, 0, 0, 0, 0, 0, 0 ]);
+        const packet = new DNSPacket(definition);
+
+        assert.deepEqual(packet.encode(), octets);
+
+        const { flags, opcode, rcode, type } = DNSPacket.decode({ address: "192.0.2.9", family: "IPv4", port: 5353 }, octets);
+
+        assert.deepEqual({ flags, opcode, rcode, type }, { flags: packet.flags, opcode: packet.opcode, rcode: packet.rcode, type: packet.type });
+      });
+    }
   });
 
   describe("canBeCombinedWith", () => {
-    // Every flag has its key here, so a flag added to PacketFlags does not compile until it is listed, which gives it its case below.
-    const everyFlag: Record<keyof PacketFlags, true> = {
-      authenticData: true,
-      authoritativeAnswer: true,
-      checkingDisabled: true,
-      recursionAvailable: true,
-      recursionDesired: true,
-      truncation: true,
-      zero: true,
-    };
-
-    for (const flag of Object.keys(everyFlag)) {
+    for (const flag of Object.keys(flagBits)) {
       it(`combines queries that both set ${flag}, and never one that sets it with one that does not`, () => {
         const plain = new DNSPacket({ type: PacketType.QUERY });
         const flagged = new DNSPacket({ flags: { [flag]: true }, type: PacketType.QUERY });
@@ -270,6 +450,14 @@ describe("DNSPacket", () => {
         assert.equal(flagged.canBeCombinedWith(new DNSPacket({ flags: { [flag]: true }, type: PacketType.QUERY })), true);
       });
     }
+
+    it("never combines two queries that each set one flag, and not the same one", () => {
+      const flagged = Object.keys(flagBits).map(flag => new DNSPacket({ flags: { [flag]: true }, type: PacketType.QUERY }));
+
+      for (const packet of flagged) {
+        assert.deepEqual(flagged.filter(other => packet.canBeCombinedWith(other)), [packet]);
+      }
+    });
 
     it("combines packets whose lengths add up to the payload size of 1440 octets, and none that add up to one more", () => {
       // A response of exactly the length given, held by one TXT record: 12 octets of header, 3 of name, 10 of fields, and strings with an octet each for a length.

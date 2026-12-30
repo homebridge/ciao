@@ -1,13 +1,17 @@
 import assert from "assert";
 import { escapeLabel, MAX_LABEL_OCTETS, MAX_NAME_OCTETS, splitLabels } from "../util/dns-labels.ts";
-import { NameLimitExceededError } from "../util/errors.ts";
+import { MalformedPacketError, NameLimitExceededError, toError } from "../util/errors.ts";
 import type { DecodedData } from "./DNSPacket.ts";
 
-interface WrittenName {
-  // The raw labels of the name, ending with the empty root label.
-  labels: string[];
-  // The offset in the buffer at which each label is written, in the order of the labels, and -1 where that offset is unknown.
-  writtenLabels: number[];
+/* What some of the names given to the coder end with: a run of labels, the root label aside. The endings of all those names stand in a tree. At its root is the run that
+ * holds no label, and every other ending is reached from the one that is a label shorter, by the label it has ahead of that one.
+ */
+interface NameEnding {
+  // The offset at which the first label of the run is written. The run of no label has none, and neither has an ending of the pass that measures.
+  readonly offset?: number;
+  // The endings that are one label longer, by the label each of them begins with. The map is made with the first of them, so a coder that only reads a packet makes none.
+  // A label is any text a host on the network sends, "constructor" and "__proto__" among it, and a plain object would hold something under those from the start.
+  longer?: Map<string, NameEnding>;
 }
 
 interface DecodedName {
@@ -19,18 +23,7 @@ interface DecodedName {
   pointerHops: number;
 }
 
-interface NameLength {
-  // The raw labels of the name, ending with the empty root label.
-  labels: string[];
-  // The bytes the name takes when encoded, a compression pointer standing in for the suffix it shares with a name measured before it.
-  length: number;
-  // The bytes each label takes, its length byte included, ending with the root label's single byte.
-  labelLengths: number[];
-}
-
 export class DNSLabelCoder {
-
-  static DISABLE_COMPRESSION = false;
 
   // RFC 1035 4.1.4. Message compression:
   //  In order to reduce the size of messages, the domain system utilizes a
@@ -58,9 +51,12 @@ export class DNSLabelCoder {
   private buffer?: Buffer;
   readonly legacyUnicastEncoding: boolean;
 
-  private readonly trackedLengths: NameLength[] = [];
-  private readonly writtenNames: WrittenName[] = [];
-  private readonly decodedNames: Map<number, DecodedName> = new Map(); // names read from the current buffer, by offset
+  // What the names measured so far end with, and what the names written so far end with. The two are kept apart, as a packet whose length was read earlier is written by
+  // a coder that measured none of its names.
+  private readonly measuredEndings: NameEnding = {};
+  private readonly writtenEndings: NameEnding = {};
+  // What a pointer led to in the current buffer, by offset: the name read there, or the error that says why none can be.
+  private readonly decodedNames: Map<number, DecodedName | Error> = new Map();
 
   constructor(legacyUnicastEncoding?: boolean) {
     this.legacyUnicastEncoding = legacyUnicastEncoding || false;
@@ -93,64 +89,24 @@ export class DNSLabelCoder {
   }
 
   public getNameLength(name: string): number {
-    if (DNSLabelCoder.DISABLE_COMPRESSION) {
-      return this.getUncompressedNameLength(name);
-    }
-
     if (name === ".") {
       return 1; // root label takes one zero byte and is not compressible
     }
     assert(name.endsWith("."), "Supplied illegal name which doesn't end with the root label!");
 
     const labels: string[] = splitLabels(name);
-    const labelLengths: number[] = labels.map(label => DNSLabelCoder.getLabelLength(label));
+    const { ahead, shared } = DNSLabelCoder.longestSharedEnding(this.measuredEndings, labels);
 
-    const nameLength: NameLength = {
-      labels: labels,
-      length: 0, // total length needed for encoding (with compression enabled)
-      labelLengths: labelLengths,
-    };
+    // A pointer stands in for the shared ending and takes two bytes. Where nothing is shared the root label ends the name and takes one.
+    let length = shared === this.measuredEndings ? 1 : 2;
 
-    let candidateSharingLongestSuffix: NameLength | undefined = undefined;
-    let longestSuffixLength = 0; // amount of labels which are identical
-
-    // pointers MUST only point to PRIOR label locations
-    for (let i = 0; i < this.trackedLengths.length; i++) {
-      const element = this.trackedLengths[i];
-      const suffixLength = DNSLabelCoder.computeLabelSuffixLength(element.labels, labels);
-
-      // it is very important that this is an GREATER and not just a GREATER EQUAL!!!!
-      // don't change anything unless you fully understand all implications (0, and big comment block below)
-      if (suffixLength > longestSuffixLength) {
-        candidateSharingLongestSuffix = element;
-        longestSuffixLength = suffixLength;
-      }
+    for (let i = 0; i < ahead; i++) {
+      length += DNSLabelCoder.getLabelLength(labels[i]);
     }
 
-    let length = 0;
-    if (candidateSharingLongestSuffix) {
-      // in theory, it is possible that the candidate has a pointer which "fromIndex" is smaller than
-      // the "toIndex" we are pointing to below. This could result in that we point to a location which
-      // never gets written into the buffer, thus we can't point to it.
-      // But as we always start in order (with the first element in our array; see for loop above)
-      // we will always find the label first, which such a theoretical candidate is also pointing at
+    DNSLabelCoder.addEndings(shared, labels, ahead);
 
-      const pointingFromIndex = labelLengths.length - 1 - longestSuffixLength; // -1 as the empty root label is always included
-
-      for (let i = 0; i < pointingFromIndex; i++) {
-        length += labelLengths[i];
-      }
-      length += 2; // 2 byte for the pointer
-    } else {
-      for (let i = 0; i < labelLengths.length; i++) {
-        length += labelLengths[i];
-      }
-    }
-
-    nameLength.length = length;
-    this.trackedLengths.push(nameLength);
-
-    return nameLength.length;
+    return length;
   }
 
   public encodeUncompressedName(name: string, offset: number): number {
@@ -189,10 +145,6 @@ export class DNSLabelCoder {
   }
 
   public encodeName(name: string, offset: number): number {
-    if (DNSLabelCoder.DISABLE_COMPRESSION) {
-      return this.encodeUncompressedName(name, offset);
-    }
-
     if (!this.buffer) {
       assert.fail("Illegal state. Buffer not initialized!");
     }
@@ -205,57 +157,26 @@ export class DNSLabelCoder {
     const oldOffset = offset;
 
     const labels: string[] = splitLabels(name);
-    const writtenName: WrittenName = {
-      labels: labels,
-      writtenLabels: new Array(labels.length).fill(-1), // init with "-1" meaning unknown location
-    };
+    const { ahead, shared } = DNSLabelCoder.longestSharedEnding(this.writtenEndings, labels);
+    const offsets: number[] = [];
 
-    let candidateSharingLongestSuffix: WrittenName | undefined = undefined;
-    let longestSuffixLength = 0; // amount of labels which are identical
-
-    for (let i = 0; i < this.writtenNames.length; i++) {
-      const element = this.writtenNames[i];
-      const suffixLength = DNSLabelCoder.computeLabelSuffixLength(element.labels, labels);
-
-      // it is very important that this is an GREATER and not just a GREATER EQUAL!!!!
-      // don't change anything unless you fully understand all implications (0, and big comment block below)
-      if (suffixLength > longestSuffixLength) {
-        candidateSharingLongestSuffix = element;
-        longestSuffixLength = suffixLength;
-      }
+    for (let i = 0; i < ahead; i++) {
+      offsets.push(offset);
+      offset += DNSLabelCoder.writeLabel(labels[i], this.buffer, offset);
     }
 
-    if (candidateSharingLongestSuffix) {
-      // in theory, it is possible that the candidate has a pointer which "fromIndex" is smaller than
-      // the "toIndex" we are pointing to below. This could result in that we point to a location which
-      // never gets written into the buffer, thus we can't point to it.
-      // But as we always start in order (with the first element in our array; see for loop above)
-      // we will always find the label first, which such a theoretical candidate is also pointing at
-
-      const pointingFromIndex = labels.length - 1 - longestSuffixLength; // -1 as the empty root label is always included
-      const pointingToIndex = candidateSharingLongestSuffix.writtenLabels.length - 1 - longestSuffixLength;
-
-      for (let i = 0; i < pointingFromIndex; i++) {
-        writtenName.writtenLabels[i] = offset;
-        offset += DNSLabelCoder.writeLabel(labels[i], this.buffer, offset);
-      }
-
-      const pointerDestination = candidateSharingLongestSuffix.writtenLabels[pointingToIndex];
-      assert(pointerDestination !== -1, "Label which was pointed at wasn't yet written to the buffer!");
-      assert(pointerDestination <= DNSLabelCoder.NOT_POINTER_MASK, "Pointer exceeds to length of a maximum of 14 bits");
-      assert(pointerDestination < offset, "Pointer can only point to a prior location");
-
-      const pointer = DNSLabelCoder.POINTER_MASK | pointerDestination;
-      this.buffer.writeUInt16BE(pointer, offset);
-      offset += 2;
+    // A pointer stands in for the shared ending. Where nothing is shared the root label ends the name.
+    if (shared.offset === undefined) {
+      this.buffer.writeUInt8(0, offset++);
     } else {
-      for (let i = 0; i < labels.length; i++) {
-        writtenName.writtenLabels[i] = offset;
-        offset += DNSLabelCoder.writeLabel(labels[i], this.buffer, offset);
-      }
+      assert(shared.offset <= DNSLabelCoder.NOT_POINTER_MASK, "Pointer exceeds to length of a maximum of 14 bits");
+      assert(shared.offset < offset, "Pointer can only point to a prior location");
+
+      this.buffer.writeUInt16BE(DNSLabelCoder.POINTER_MASK | shared.offset, offset);
+      offset += 2;
     }
 
-    this.writtenNames.push(writtenName);
+    DNSLabelCoder.addEndings(shared, labels, ahead, offsets);
 
     return offset - oldOffset; // written bytes
   }
@@ -296,7 +217,7 @@ export class DNSLabelCoder {
     }
 
     if (!ended || next > end) {
-      assert.fail("Name at " + offset + " runs past " + end + ", where the data that holds it ends");
+      throw new MalformedPacketError("Name at " + offset + " runs past " + end + ", where the data that holds it ends");
     }
 
     return next - offset;
@@ -334,7 +255,9 @@ export class DNSLabelCoder {
         offset++; // increment for the second byte of the pointer
 
         // if we would allow pointers to a later location, we MUST ensure that we don't end up in an endless loop
-        assert(pointer < oldOffset, "Pointer at " + (offset - 2) + " MUST point to a prior location!");
+        if (pointer >= oldOffset) {
+          throw new MalformedPacketError("Pointer at " + (offset - 2) + " MUST point to a prior location!");
+        }
 
         suffix = this.decodePointedName(pointer, prefixLength + length, pointerHops + 1);
         break; // pointer marks end of name
@@ -371,11 +294,26 @@ export class DNSLabelCoder {
       throw new NameLimitExceededError("Name exceeds the maximum of " + DNSLabelCoder.MAX_POINTER_HOPS + " compression pointers");
     }
 
-    // many names in a packet usually point at the same few names, so we only read each one once
+    // Many names in a packet usually point at the same few names, so each one is read once. That goes for one that cannot be read as well, whether it was refused or runs
+    // past the packet: whoever points there next meets the same error.
     let decoded = this.decodedNames.get(pointer);
     if (!decoded) {
-      decoded = this.decodeNameAt(pointer, prefixLength, pointerHops);
+      try {
+        decoded = this.decodeNameAt(pointer, prefixLength, pointerHops);
+      } catch (error) {
+        // A name past the limits is not remembered, as that depends on the labels and the pointers that led here: by a shorter way the same name can be read.
+        if (error instanceof NameLimitExceededError) {
+          throw error;
+        }
+
+        decoded = toError(error);
+      }
+
       this.decodedNames.set(pointer, decoded);
+    }
+
+    if (decoded instanceof Error) {
+      throw decoded;
     }
 
     // a name read before might have been reached with a shorter prefix or fewer pointers than we have now
@@ -397,7 +335,7 @@ export class DNSLabelCoder {
 
     // Every label of every name a packet holds is asked about here, so the sentence is built for a refusal alone.
     if (labelType !== 0 && labelType !== DNSLabelCoder.POINTER_MASK_ONE_BYTE) {
-      assert.fail("Received the reserved label type 0x" + labelType.toString(16) + " at " + offset);
+      throw new MalformedPacketError("Received the reserved label type 0x" + labelType.toString(16) + " at " + offset);
     }
 
     return labelType !== 0;
@@ -425,22 +363,48 @@ export class DNSLabelCoder {
     }
   }
 
-  /* The number of labels the names a and b share at their end, the root label aside, counted from the end and stopping at the first label that differs.
+  /* The longest ending a name shares with the names given so far, and how many of its labels stand ahead of that ending. The walk goes from the last label of the name
+   * to the first with one lookup for each, so it costs what the name's own labels do, however many names came before.
+   *
+   * An ending is recorded once, for the first name that has it. As no name ahead of that one ended so, it was written with the ending's first label in full, where a
+   * later name can have a pointer in that place. A pointer therefore always leads to a label that was written.
    *
    * Labels are compared whole, so a name that is a mid-label suffix of another shares only the labels after that point: "Bridge._hap._tcp.local." shares
    * three labels with "My Bridge._hap._tcp.local.", not four, because "Bridge" is not "My Bridge". Crediting the fourth would encode it as a bare pointer
    * to the other name, putting it on the wire under the other service's name. A dot inside a label is part of that label, so "Kitchen\.Lamp" and "Lamp"
-   * differ as wholes and share nothing more.
+   * differ as wholes and share nothing more. Labels that differ in letter case alone differ as well, so that each name goes out as it is spelled.
    */
-  private static computeLabelSuffixLength(a: string[], b: string[]): number {
-    let equalLabels = 0;
+  private static longestSharedEnding(endings: NameEnding, labels: string[]): { ahead: number; shared: NameEnding } {
+    // The empty root label stands last. Every name has it, and it is not counted.
+    let ahead = labels.length - 1;
+    let shared = endings;
 
-    // Both arrays end with the empty root label, which every name shares and which is not counted, so the comparison starts one label before it.
-    for (let i = a.length - 2, j = b.length - 2; i >= 0 && j >= 0 && a[i] === b[j]; i--, j--) {
-      equalLabels++;
+    while (ahead > 0) {
+      const longer = shared.longer?.get(labels[ahead - 1]);
+
+      if (!longer) {
+        break;
+      }
+
+      shared = longer;
+      ahead--;
     }
 
-    return equalLabels;
+    return { ahead, shared };
+  }
+
+  // Records the endings that a name is the first to have, from the one a label longer than the shared ending to the whole name. Each is given its offset by the pass that
+  // writes, and none by the one that measures.
+  private static addEndings(shared: NameEnding, labels: string[], ahead: number, offsets?: number[]): void {
+    let ending = shared;
+
+    for (let i = ahead - 1; i >= 0; i--) {
+      const longer: NameEnding = { offset: offsets?.[i] };
+
+      ending.longer ??= new Map();
+      ending.longer.set(labels[i], longer);
+      ending = longer;
+    }
   }
 
 }

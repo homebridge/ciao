@@ -9,9 +9,10 @@ import type { ResourceRecord } from "../coder/ResourceRecord.ts";
  *
  * @param recordA - record a
  * @param recordB - record b
+ * @param dataOf - How the binary content of a record's rdata is read, for a caller that keeps what was written out before.
  * @returns -1 if record a < record b, 0 if record a == record b, 1 if record a > record b
  */
-export function rrComparator(recordA: ResourceRecord, recordB: ResourceRecord): number {
+export function rrComparator(recordA: ResourceRecord, recordB: ResourceRecord, dataOf = (record: ResourceRecord): Buffer => record.getRawData()): number {
   // We return the sign of a difference, not the difference itself...runTiebreaking hands this result back as a TiebreakingResult, and a raw difference need
   // not be one of its members.
   if (recordA.class !== recordB.class) {
@@ -23,8 +24,8 @@ export function rrComparator(recordA: ResourceRecord, recordB: ResourceRecord): 
   }
 
   // now follows a raw comparison of the binary data
-  const aData = recordA.getRawData();
-  const bData = recordB.getRawData();
+  const aData = dataOf(recordA);
+  const bData = dataOf(recordB);
   const maxLength = Math.max(aData.length, bData.length); // get the biggest length
 
   for (let i = 0; i < maxLength; i++) {
@@ -72,8 +73,25 @@ export type TiebreakingResult = typeof TiebreakingResult[keyof typeof Tiebreakin
  * @returns the result {@see TiebreakingResult} of the tiebreaking algorithm
  */
 export function runTiebreaking(host: ResourceRecord[], opponent: ResourceRecord[]): TiebreakingResult {
-  const ours = host.toSorted(rrComparator);
-  const theirs = opponent.toSorted(rrComparator);
+  /* The sorts and the comparison of the two sets come to a record many times over, so its data is written out once and kept until the tiebreak is decided. It is written
+   * when a comparison first needs it and not ahead of the sorts: the class and the type decide before it, so a record that cannot be written costs the tiebreak nothing
+   * where its data decides nothing.
+   */
+  const written = new Map<ResourceRecord, Buffer>();
+  const dataOf = (record: ResourceRecord): Buffer => {
+    let data = written.get(record);
+
+    if (!data) {
+      data = record.getRawData();
+      written.set(record, data);
+    }
+
+    return data;
+  };
+  const compare = (recordA: ResourceRecord, recordB: ResourceRecord): number => rrComparator(recordA, recordB, dataOf);
+
+  const ours = host.toSorted(compare);
+  const theirs = opponent.toSorted(compare);
   const maxLength = Math.max(ours.length, theirs.length);
 
   for (let i = 0; i < maxLength; i++) {
@@ -83,7 +101,7 @@ export function runTiebreaking(host: ResourceRecord[], opponent: ResourceRecord[
       return TiebreakingResult.HOST; // host wins
     }
 
-    const recordComparison = rrComparator(ours[i], theirs[i]);
+    const recordComparison = compare(ours[i], theirs[i]);
     if (recordComparison !== 0) {
       return recordComparison as TiebreakingResult;
     }

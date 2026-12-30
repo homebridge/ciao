@@ -1,11 +1,24 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ERR_INTERFACE_NOT_FOUND, ERR_NAME_LIMIT_EXCEEDED, errorMessage, errorStack, InterfaceNotFoundError, NameLimitExceededError } from "./errors.ts";
+import {
+  ERR_INTERFACE_NOT_FOUND,
+  ERR_MALFORMED_PACKET,
+  ERR_NAME_LIMIT_EXCEEDED,
+  errorMessage,
+  errorStack,
+  InterfaceNotFoundError,
+  MalformedPacketError,
+  NameLimitExceededError,
+} from "./errors.ts";
 
 describe("errors", () => {
 
   it("should name an InterfaceNotFoundError by its exported code", () => {
     assert.equal(new InterfaceNotFoundError("socket gone").name, ERR_INTERFACE_NOT_FOUND);
+  });
+
+  it("should name a MalformedPacketError by its exported code", () => {
+    assert.equal(new MalformedPacketError("pointer leads ahead").name, ERR_MALFORMED_PACKET);
   });
 
   it("should name a NameLimitExceededError by its exported code", () => {

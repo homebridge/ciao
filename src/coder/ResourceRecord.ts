@@ -2,7 +2,7 @@ import assert from "assert";
 import createDebug from "debug";
 import type { AddressInfo } from "net";
 import { dnsLowerCase } from "../util/dns-equal.ts";
-import { errorStack, NameLimitExceededError } from "../util/errors.ts";
+import { errorStack, MalformedPacketError, NameLimitExceededError } from "../util/errors.ts";
 import { RClass, RType } from "./dns-constants.ts";
 import { dnsTypeToString } from "./dns-string-utils.ts";
 import type { DNSLabelCoder } from "./DNSLabelCoder.ts";
@@ -39,6 +39,8 @@ export abstract class ResourceRecord implements DNSRecord { // RFC 1035 4.1.3.
   private lowerCasedName?: string;
   readonly type: RType;
   readonly class: RClass;
+  // The key is built when it is first asked for and then kept, as everything in it is fixed when the record is made. A copy of the record builds its own.
+  #key?: string;
   ttl: number;
 
   flushFlag = false;
@@ -86,8 +88,7 @@ export abstract class ResourceRecord implements DNSRecord { // RFC 1035 4.1.3.
 
     let rClass = this.class;
     if (this.flushFlag) {
-      // for pseudo records like OPT, TSIG, TKEY, SIG0 the top bit should not be interpreted as the flush flag
-      // though we do not support those (OPT seems to be the only used, though no idea for what [by Apple for mdns])
+      // An OPT record never carries the flush flag, as its class is the payload size its sender takes (RFC 6891 6.1.2), and the top bit is a part of that number.
       rClass |= ResourceRecord.FLUSH_MASK;
     }
     buffer.writeUInt16BE(rClass, offset);
@@ -161,9 +162,12 @@ export abstract class ResourceRecord implements DNSRecord { // RFC 1035 4.1.3.
     return this.type === record.type && this.class === record.class && this.getLowerCasedName() === record.getLowerCasedName();
   }
 
+  /**
+   * The key of the record: its name as it is spelled, its type, its class and its data, with the ttl and the flush bit left out. {@link aboutEqual} compares names
+   * without regard to letter case, so two records it holds for the same can have two keys, which is why whoever looks a known answer up by its key goes on to compare.
+   */
   public asString(): string {
-    // same as aboutEqual, ttl is not included
-    return `RR ${this.name} ${this.type} ${this.class} ${this.dataAsString()}`;
+    return this.#key ??= `RR ${this.name} ${this.type} ${this.class} ${this.dataAsString()}`;
   }
 
   public static decode(context: AddressInfo, coder: DNSLabelCoder, buffer: Buffer, offset: number): OptionalDecodedData<ResourceRecord> {
@@ -176,6 +180,11 @@ export abstract class ResourceRecord implements DNSRecord { // RFC 1035 4.1.3.
     const rrDecoder = this.typeToRecordDecoder.get(header.type);
     // A record ends where its RDLENGTH says (RFC 1035 3.2.1), whatever its decoder reads, so the next record always starts there.
     const readBytes = (offset + header.rDataLength) - oldOffset;
+
+    // The octets past the end of the packet are not there to be read, and a decoder that takes a length as it is stated would make a whole record of those that are.
+    if (oldOffset + readBytes > buffer.length) {
+      throw new MalformedPacketError("Record at " + oldOffset + " runs past the end of the packet");
+    }
 
     if (!rrDecoder) {
       return { readBytes: readBytes };
@@ -192,11 +201,15 @@ export abstract class ResourceRecord implements DNSRecord { // RFC 1035 4.1.3.
       decodedRecord = rrDecoder(coder, header, rdata, offset);
     } catch (error) {
       if (error instanceof NameLimitExceededError) {
-        throw error; // the packet as a whole is invalid, no point in reading the remaining records
+        // It ends the reading of the packet and not of this record alone, as each later record could have the same name read again by another way.
+        throw error;
       }
 
-      debug(`Received malformed rdata section for ${dnsTypeToString(header.type)} ${header.name} ${header.ttl} \
-from ${context.address}:${context.port} with data '${rdata.subarray(offset).toString("hex")}': ${errorStack(error)}`);
+      // What a record holds is up to whoever sent it, so its data is written out and the stack of the error read only where the line is printed.
+      if (debug.enabled) {
+        debug("Received malformed rdata section for %s %s %d from %s:%d with data '%s': %s", dnsTypeToString(header.type), header.name, header.ttl,
+          context.address, context.port, rdata.subarray(offset).toString("hex"), errorStack(error));
+      }
 
       return { readBytes: readBytes };
     }

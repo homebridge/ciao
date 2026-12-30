@@ -22,7 +22,6 @@ afterEach(() => {
  */
 it("the conformance helper withdraws its service and advertises it under the name it is told, at the hostname it had", async () => {
   const clock = new FakeClock();
-  const error = mock.method(console, "error", () => { /* the line on a name that is refused */ });
   let answer: (name: string) => void = () => assert.fail("The helper asked for no name.");
   let asked = 0;
   let sent: [ at: number, what: string, name: string, hostname: string, port: number, txt?: string ][] = [];
@@ -72,7 +71,10 @@ it("the conformance helper withdraws its service and advertises it under the nam
   assert.deepEqual(sent.at(-1)?.slice(1), [ "announcement", "My Test Service (2)", "My-Test-Service-(2).local.", ...kept ]);
   assert.equal(asked, 1);
 
-  // A name that is refused leaves the service as it was, and the tester is asked for another.
+  // A name that is refused leaves the service as it was, and the tester is asked for another. The console's error line is caught from here on, so the first one
+  // read is the helper's own and no warning Node prints as the test starts.
+  const error = mock.method(console, "error", () => { /* the line on a name that is refused */ });
+
   sent = [];
   start = Date.now();
   answer("x".repeat(64));

@@ -14,6 +14,8 @@ export class Question implements DNSRecord {
   private lowerCasedName?: string;
   readonly type: QType;
   readonly class: QClass;
+  // The key is built when it is first asked for and then kept, as everything in it is fixed when the question is made. A copy of the question builds its own.
+  #key?: string;
 
   unicastResponseFlag = false;
 
@@ -56,12 +58,13 @@ export class Question implements DNSRecord {
     return offset - oldOffset; // written bytes
   }
 
-  public clone(): Question {
-    return new Question(this.name, this.type, this.unicastResponseFlag, this.class);
-  }
-
+  /**
+   * The key of the question. Two questions of one key are one question, whichever way their names are spelled, as names compare without regard to letter case (RFC 6762
+   * 16). The unicast-response bit is no part of the key, as it asks how the answer is to be sent and not for another one. The question itself keeps the spelling it came
+   * with, which a legacy answer repeats and the pointers of the service type enumeration are given in.
+   */
   public asString(): string {
-    return `Q ${this.name} ${this.type} ${this.class}`;
+    return this.#key ??= `Q ${this.getLowerCasedName()} ${this.type} ${this.class}`;
   }
 
   public static decode(context: AddressInfo, coder: DNSLabelCoder, buffer: Buffer, offset: number): DecodedData<Question> {

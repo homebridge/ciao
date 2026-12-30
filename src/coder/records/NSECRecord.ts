@@ -1,5 +1,6 @@
 import assert from "assert";
 import { dnsLowerCase } from "../../util/dns-equal.ts";
+import { MalformedPacketError } from "../../util/errors.ts";
 import { RType } from "../dns-constants.ts";
 import type { DNSLabelCoder } from "../DNSLabelCoder.ts";
 import type { DecodedData } from "../DNSPacket.ts";
@@ -13,6 +14,9 @@ interface RRTypeWindow {
 }
 
 export class NSECRecord extends ResourceRecord {
+
+  // A window covers 256 types, a bit for each (RFC 4034 4.1.2).
+  private static readonly MAX_BITMAP_LENGTH = 32;
 
   readonly nextDomainName: string;
   private lowerCasedNextDomainName?: string;
@@ -75,9 +79,9 @@ export class NSECRecord extends ResourceRecord {
     offset += length;
 
     // RFC 4034 4.1.2. type bit maps field has the following format ( Window Block # | Bitmap Length | Bitmap )+ (with | concatenation)
-    // e.g. 0x00 0x01 0x40 => defines the window 0; bitmap length 1; and the bitmap 10000000, meaning the first bit is
-    // set for the 0th window => rrTypes = [A]. The bitmap length depends on the rtype with the highest value for the
-    // given value (max 32 bytes per bitmap)
+    // e.g. 0x00 0x01 0x40 => defines the window 0; bitmap length 1; and the bitmap 01000000, whose first bit stands for
+    // type 0 and whose second, the one that is set, for type 1 => rrTypes = [A]. The bitmap length depends on the rtype
+    // with the highest value in the window (max 32 bytes per bitmap)
     for (const window of this.rrTypeWindows) {
       buffer.writeUInt8(window.windowId, offset++);
       buffer.writeUInt8(window.bitMapSize, offset++);
@@ -108,28 +112,27 @@ export class NSECRecord extends ResourceRecord {
      */
     offset += coder.skipName(offset, buffer.length);
 
+    /* RFC 6762 6.1 has every host read one form of what follows: a single window with the number 0, the length of its bitmap, and the bitmap up to the end of the data.
+     * It lets a host ignore a record of any other form, and such a one is refused here, which costs it alone. A record ciao builds can hold more than is read, as the
+     * constructor takes types of any window.
+     */
+    const bitmap = buffer.subarray(offset + 2);
+    if (bitmap.length < 1 || bitmap.length > NSECRecord.MAX_BITMAP_LENGTH || buffer.readUInt8(offset) !== 0 || buffer.readUInt8(offset + 1) !== bitmap.length) {
+      throw new MalformedPacketError("NSEC record does not hold its types in the form RFC 6762 6.1 gives");
+    }
+
     const rrTypes: RType[] = [];
-    while (offset < buffer.length) {
-      const windowId = buffer.readUInt8(offset++);
-      const bitMapLength = buffer.readUInt8(offset++);
-
-      const upperRType = windowId << 8;
-
-      for (let block = 0; block < bitMapLength; block++) {
-        const byte = buffer.readUInt8(offset++);
-
-        for (let bit = 0; bit < 8; bit++) { // iterate over every bit
-          if (byte & (1 << (7 - bit))) { // check if bit is set
-            const rType = upperRType | (block << 3) | bit; // OR upperWindowNum | basically block * 8 | bit number
-            rrTypes.push(rType as RType);
-          }
+    for (const [ block, byte ] of bitmap.entries()) {
+      for (let bit = 0; bit < 8; bit++) {
+        if (byte & (1 << (7 - bit))) {
+          rrTypes.push((block << 3 | bit) as RType);
         }
       }
     }
 
     return {
       data: new NSECRecord(header, header.name, rrTypes),
-      readBytes: offset - oldOffset,
+      readBytes: buffer.length - oldOffset,
     };
   }
 
@@ -168,11 +171,8 @@ export class NSECRecord extends ResourceRecord {
         }
       }
 
-      // The bitmap must be large enough to address the byte holding the highest
-      // rrtype in the window, i.e. (lowByte >> 3) + 1 bytes. The previous
-      // ceil(low/8) form underflowed by one for rrtypes that are exact multiples
-      // of 8 (e.g. TXT=16) — encoding a window containing only such a type would
-      // write past the end of the bitmap buffer.
+      // The bitmap has to hold the octet with the bit of the highest rrtype in the window. That octet has the index lowByte >> 3, so the bitmap takes one octet more
+      // than that number says. A type that is a multiple of 8, such as TXT with its 16, has the first bit of its octet, and that octet has to be there as well.
       if (!window) {
         window = {
           windowId: windowId,

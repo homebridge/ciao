@@ -134,7 +134,7 @@ export abstract class ResourceRecord implements DNSRecord { // RFC 1035 4.1.3.
    */
   public abstract dataEquals(record: ResourceRecord): boolean;
 
-  public static clone<T extends ResourceRecord>(records: T[]): T[] {
+  public static clone<T extends ResourceRecord>(records: readonly T[]): T[] {
     // clone() is declared to return a ResourceRecord, and each subclass narrows it to its own type, so the copy of a T is a T.
     return records.map(record => record.clone() as T);
   }
@@ -150,16 +150,15 @@ export abstract class ResourceRecord implements DNSRecord { // RFC 1035 4.1.3.
   }
 
   /**
-   * Returns if this and the supplied record are the same (ignoring ttl and flush flag)
+   * Returns if this and the supplied record are the same (ignoring ttl, flush flag and the case of their names, RFC 6762 16)
    * @param record
    */
   public aboutEqual(record: ResourceRecord): boolean {
-    return this.type === record.type && this.name === record.name && this.class === record.class
-      && this.dataEquals(record);
+    return this.representsSameData(record) && this.dataEquals(record);
   }
 
   public representsSameData(record: ResourceRecord): boolean {
-    return this.type === record.type && this.name === record.name && this.class === record.class;
+    return this.type === record.type && this.class === record.class && this.getLowerCasedName() === record.getLowerCasedName();
   }
 
   public asString(): string {
@@ -182,8 +181,6 @@ export abstract class ResourceRecord implements DNSRecord { // RFC 1035 4.1.3.
       return { readBytes: readBytes };
     }
 
-    coder.initRRLocation(oldOffset, offset, header.rDataLength); // defines record offset and rdata offset for local compression
-
     const rdata = buffer.subarray(0, offset + header.rDataLength);
 
     let decodedRecord;
@@ -202,9 +199,6 @@ export abstract class ResourceRecord implements DNSRecord { // RFC 1035 4.1.3.
 from ${context.address}:${context.port} with data '${rdata.subarray(offset).toString("hex")}': ${errorStack(error)}`);
 
       return { readBytes: readBytes };
-    } finally {
-      // The location defines local compression for the current record alone, so it is cleared on every exit, a throw among them.
-      coder.clearRRLocation();
     }
 
     if (decodedRecord.readBytes !== header.rDataLength) {

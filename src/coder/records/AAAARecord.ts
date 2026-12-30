@@ -14,8 +14,7 @@ export class AAAARecord extends ResourceRecord {
   readonly ipAddress: string;
 
   /**
-   * A record for an address given in any spelling `net.isIPv6` accepts, held in its canonical RFC 5952 text, so `dataEquals` and every lookup keyed by an
-   * address compare strings.
+   * A record for an address given in any spelling `net.isIPv6` accepts, held in its canonical RFC 5952 text, so `dataEquals` compares strings.
    */
   constructor(name: string, ipAddress: string, flushFlag?: boolean, ttl?: number, );
   /**

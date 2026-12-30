@@ -4,11 +4,10 @@ import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import type { ServiceOptions } from "../CiaoService.ts";
 import { CiaoService, ServiceState } from "../CiaoService.ts";
 import type { DNSProbeQueryDefinition } from "../coder/DNSPacket.ts";
-import { DNSPacket, PacketType, QType } from "../coder/DNSPacket.ts";
-import { Question } from "../coder/Question.ts";
-import type { EndpointInfo, MDNSServer, TimedSendResult } from "../MDNSServer.ts";
+import type { MDNSServer, TimedSendResult } from "../MDNSServer.ts";
 import type { NetworkManager } from "../NetworkManager.ts";
 import type { Responder } from "../Responder.ts";
+import { ConflictRate } from "./ConflictRate.ts";
 import { Prober } from "./Prober.ts";
 import { FakeClock } from "../fake-clock.helpers.ts";
 import { reachedNetwork } from "../fake-sockets.helpers.ts";
@@ -19,31 +18,15 @@ const networkManager = { getInterfaceMap: () => new Map() } as unknown as Networ
 const sentPacket: TimedSendResult = { interface: "en0", status: "fulfilled" };
 
 /**
- * Enough of a CiaoService for the Prober to build its record set and name its
- * questions. The Prober only reads these, so plain stand-ins are fine.
+ * Enough of a CiaoService for the Prober to name its questions and state its
+ * records. The Prober only reads these, so plain stand-ins are fine.
  */
 function fakeService() {
-  // The Prober sorts its record set with rrComparator, which reads class, type and
-  // the raw rdata off each record - so the stand-ins need those three.
-  const record = (type: number) => ({
-    flushFlag: true,
-    class: 1,
-    type,
-    getRawData: () => Buffer.from([ type ]),
-  });
-
   return {
     serviceState: ServiceState.PROBING,
     getFQDN: () => "Test._hap._tcp.local.",
     getHostname: () => "Test.local.",
-    getLowerCasedFQDN: () => "test._hap._tcp.local.",
-    getLowerCasedHostname: () => "test.local.",
-    srvRecord: () => record(33),
-    txtRecord: () => record(16),
-    ptrRecord: () => record(12),
-    subtypePtrRecords: () => [],
-    allAddressRecords: () => [],
-    advertisesOnInterface: () => true,
+    probedRecords: () => [],
   };
 }
 
@@ -74,13 +57,13 @@ describe("Prober", () => {
     // from a setTimeout callback, so that throw used to escape as an uncaught
     // exception and take the host process down with it. It must fail just the probe.
     it("rejects the probe promise when the query cannot be built", async () => {
-      const thrown = new Error("Probe query packet exceeds the mtu size (1600>1440).");
+      const thrown = new Error("DNS cannot exceed the size of 9000 bytes even with IP Fragmentation!");
       const server = {
         sendQueryBroadcast: mock.fn(() => {
           throw thrown;
         }),
       };
-      const responder = { getAnnouncedServices: () => [] };
+      const responder = { conflictRate: new ConflictRate(), getServicesAheadOf: () => [] };
       const service = fakeService();
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -102,10 +85,10 @@ describe("Prober", () => {
     it("keeps a failing probe off the console", async () => {
       const server = {
         sendQueryBroadcast: mock.fn(() => {
-          throw new Error("Probe query packet exceeds the mtu size (1600>1440).");
+          throw new Error("DNS cannot exceed the size of 9000 bytes even with IP Fragmentation!");
         }),
       };
-      const responder = { getAnnouncedServices: () => [] };
+      const responder = { conflictRate: new ConflictRate(), getServicesAheadOf: () => [] };
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const prober = new Prober(responder as any, server as any, fakeService() as any);
@@ -129,7 +112,7 @@ describe("Prober", () => {
           throw new Error("nope");
         },
       };
-      const responder = { getAnnouncedServices: () => [] };
+      const responder = { conflictRate: new ConflictRate(), getServicesAheadOf: () => [] };
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const prober = new Prober(responder as any, server as any, fakeService() as any);
@@ -149,27 +132,52 @@ describe("Prober", () => {
       return new CiaoService(networkManager, { name: "Living Room", type: "http", port: 4711, ...options });
     }
 
-    function hasLocalConflict(announced: CiaoService, probing: CiaoService): boolean {
-      const responder = { getAnnouncedServices: () => [ announced ] };
+    // The names of the one being probed that the announced one takes from it.
+    function takenLocally(announced: CiaoService, probing: CiaoService): string[] {
+      const responder = { conflictRate: new ConflictRate(), getServicesAheadOf: () => [ announced ] };
       /* eslint-disable @typescript-eslint/no-explicit-any */
       const prober = new Prober(responder as any, {} as any, probing);
-      const handleNameChange = mock.method(prober as any, "handleNameChange", () => { /* no-op */ });
+      const taken: string[] = [];
+
+      mock.method(prober, "giveWay", (names: ReadonlySet<string>) => void taken.push(...names));
       (prober as any).checkLocalConflicts();
       /* eslint-enable @typescript-eslint/no-explicit-any */
-      return handleNameChange.mock.callCount() > 0;
+      return taken;
     }
+
+    const name = "living room._http._tcp.local.";
+    const hostname = "living-room.local.";
 
     it("lets two services of different types keep the same name", () => {
       // both derive the hostname "Living-Room.local." from the name
-      assert.equal(hasLocalConflict(makeService({ type: "http" }), makeService({ type: "ipp" })), false);
+      assert.deepEqual(takenLocally(makeService({ type: "http" }), makeService({ type: "ipp" })), []);
     });
 
-    it("still renames a service whose name and type are taken", () => {
-      assert.equal(hasLocalConflict(makeService({}), makeService({ port: 4712 })), true);
+    it("takes the name alone from a service whose name and type are taken, as the two may share the hostname", () => {
+      assert.deepEqual(takenLocally(makeService({}), makeService({ port: 4712 })), [name]);
     });
 
-    it("still renames a service whose hostname is taken with other addresses", () => {
-      assert.equal(hasLocalConflict(makeService({ type: "http" }), makeService({ type: "ipp", disabledIpv6: true })), true);
+    it("takes the hostname alone from a service of another type whose hostname is taken with other addresses", () => {
+      assert.deepEqual(takenLocally(makeService({ type: "http" }), makeService({ type: "ipp", disabledIpv6: true })), [hostname]);
+    });
+
+    it("takes both at once from a service whose name and type are taken, and its hostname with other addresses", () => {
+      assert.deepEqual(takenLocally(makeService({}), makeService({ disabledIpv6: true })), [ name, hostname ]);
+    });
+
+    // A name left for the next round costs the service one more second and one more probe.
+    it("numbers both in one round where one service holds the name and another the hostname", () => {
+      const probed = makeService({});
+      const ahead = [ makeService({ hostname: "elsewhere" }), makeService({ disabledIpv6: true, hostname: "Living-Room", name: "Kitchen" }) ];
+      const responder = { conflictRate: new ConflictRate(), getServicesAheadOf: () => ahead };
+      /* eslint-disable @typescript-eslint/no-explicit-any */
+      const prober = new Prober(responder as any, {} as any, probed);
+
+      (prober as any).checkLocalConflicts();
+      // The next probe is due in a second, and this row has no server to send it.
+      (prober as any).clear();
+      /* eslint-enable @typescript-eslint/no-explicit-any */
+      assert.deepEqual([ probed.getFQDN(), probed.getHostname() ], [ "Living Room (2)._http._tcp.local.", "Living-Room-(2).local." ]);
     });
   });
 
@@ -179,7 +187,6 @@ describe("Prober", () => {
    * reads what the query does once its send resolves.
    */
   describe("an attempt that ends while a probe query is in flight", () => {
-    const endpoint: EndpointInfo = { address: "192.168.1.2", interface: "en0", port: 5353 };
     const failedSend: TimedSendResult = { interface: "en0", reason: new Error("The fake server fails this send."), status: "rejected" };
 
     interface HeldQuery {
@@ -226,7 +233,7 @@ describe("Prober", () => {
       twin.rebuildServiceRecords();
       service.serviceState = ServiceState.PROBING;
 
-      const responder = { getAnnouncedServices: () => [] };
+      const responder = { conflictRate: new ConflictRate(), getServicesAheadOf: () => [] };
       const prober = new Prober(responder as unknown as Responder, server as unknown as MDNSServer, service);
 
       prober.probe().catch(rejection);
@@ -238,19 +245,31 @@ describe("Prober", () => {
       return { prober, rejection, release, server, service, twin };
     }
 
+    // What the names are taken for, by a response or by a service of the host itself, is for the caller to know.
+    for (const [ what, taken, names ] of [
+      [ "the instance name alone", ["fqdn"], [ "Kitchen (2)", "Kitchen.local." ] ],
+      [ "the hostname alone", ["hostname"], [ "Kitchen", "Kitchen-(2).local." ] ],
+      [ "both names", [ "hostname", "fqdn" ], [ "Kitchen (2)", "Kitchen-(2).local." ] ],
+    ] satisfies [string, ("fqdn" | "hostname")[], [string, string]][]) {
+      it("giving way for " + what + " numbers that in one round, and nothing else", async () => {
+        const { prober, service } = await probingWithSecondQueryHeld();
+        const own = { fqdn: service.getLowerCasedFQDN(), hostname: service.getLowerCasedHostname() };
+
+        prober.giveWay(new Set(taken.map(name => own[name])));
+        assert.deepEqual([ service.getFQDN(), service.getHostname() ], [ names[0] + "._http._tcp.local.", names[1] ]);
+      });
+    }
+
     for (const [ label, results ] of [
       [ "is sent", [sentPacket] ],
       [ "fails", [failedSend] ],
     ] satisfies [string, TimedSendResult[]][]) {
       it(`a tiebreak lost with the second query held, which then ${label}, leaves one timer and probes again one second after the loss`, async () => {
         const held = await probingWithSecondQueryHeld();
-        const opponentQuery = new DNSPacket({
-          authorities: [ held.twin.ptrRecord(), held.twin.txtRecord(), held.twin.srvRecord() ],
-          questions: [new Question(held.twin.getFQDN(), QType.ANY, true)],
-          type: PacketType.QUERY,
-        });
+        const name = held.twin.getLowerCasedFQDN();
 
-        held.prober.handleQuery(opponentQuery, endpoint);
+        assert.equal(held.prober.losesTo(new Set([name]), held.twin.probedRecords(name), "en0"), true);
+        held.prober.pause();
         assert.equal(clock.timerCount, 1);
 
         held.release(results);
@@ -284,7 +303,7 @@ describe("Prober", () => {
         service.rebuildServiceRecords();
         service.serviceState = ServiceState.PROBING;
 
-        const prober = new Prober({ getAnnouncedServices: () => [] } as unknown as Responder, server as unknown as MDNSServer, service);
+        const prober = new Prober({ conflictRate: new ConflictRate(), getServicesAheadOf: () => [] } as unknown as Responder, server as unknown as MDNSServer, service);
 
         void prober.probe().then(ended);
         await clock.advanceWithJobs((heldQuery - 1) * 250);
@@ -301,27 +320,10 @@ describe("Prober", () => {
       });
     }
 
-    it("a goodbye for the probed name is no conflict, while a live record beside it still renames the service", async () => {
-      const held = await probingWithSecondQueryHeld();
-      const goodbye = held.twin.srvRecord();
-      const additionalGoodbye = held.twin.txtRecord();
-
-      // A ttl of zero says the sender gives the name up (RFC 6762 10.1).
-      goodbye.ttl = 0;
-      additionalGoodbye.ttl = 0;
-
-      held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [additionalGoodbye], answers: [goodbye] })[0], endpoint);
-      assert.equal(held.service.getFQDN(), "Kitchen._http._tcp.local.");
-      assert.equal(held.service.serviceState, ServiceState.PROBING);
-
-      held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [held.twin.txtRecord()], answers: [goodbye] })[0], endpoint);
-      assert.equal(held.service.getFQDN(), "Kitchen (2)._http._tcp.local.");
-    });
-
     it("a rename with the second query held leaves one timer, and the next query goes out one second later with the renamed records", async () => {
       const held = await probingWithSecondQueryHeld();
 
-      held.prober.handleResponse(DNSPacket.createDNSResponsePacketsFromRRSet({ answers: [held.twin.srvRecord()] })[0], endpoint);
+      held.prober.giveWay(new Set([held.service.getLowerCasedFQDN()]));
       assert.equal(held.service.getFQDN(), "Kitchen (2)._http._tcp.local.");
 
       held.release([sentPacket]);

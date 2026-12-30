@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AddressInfo } from "net";
 import { DNSLabelCoder } from "./DNSLabelCoder.ts";
-import type { OptionalDecodedData } from "./DNSPacket.ts";
+import type { OptionalDecodedData, RClass } from "./DNSPacket.ts";
 import { RType } from "./DNSPacket.ts";
 import { AAAARecord } from "./records/AAAARecord.ts";
 import { ARecord } from "./records/ARecord.ts";
@@ -15,6 +15,7 @@ import { SRVRecord } from "./records/SRVRecord.ts";
 import { TXTRecord } from "./records/TXTRecord.ts";
 import { ResourceRecord } from "./ResourceRecord.ts";
 import { runRecordEncodingTest } from "./round-trip.helpers.ts";
+import { rrComparator } from "../util/tiebreaking.ts";
 
 // The bytes one record encodes to on its own, as hex.
 function encodedHex(record: ResourceRecord): string {
@@ -85,6 +86,17 @@ describe("ResourceRecord", () => {
     assert.equal(record.flags.zero, 0x7fff);
     assert.equal(encodedHex(record), "00002905c000007fff0000");
     runRecordEncodingTest(record);
+  });
+
+  // The type and the data are the same throughout, so the name and the class alone tell the records apart.
+  it("should hold records about equal whose names differ in letter case alone, and none of another name or of another class", () => {
+    // The class CHAOS of RFC 1035 3.2.4, in which ciao sends nothing.
+    const chaos: number = 3;
+    const record = new ARecord("host.local.", "192.0.2.5", true);
+
+    assert.equal(record.aboutEqual(new ARecord("HOST.local.", "192.0.2.5", true)), true);
+    assert.equal(record.aboutEqual(new ARecord("other.local.", "192.0.2.5", true)), false);
+    assert.equal(record.aboutEqual(new ARecord({ ...record, class: chaos as RClass }, "192.0.2.5")), false);
   });
 
   describe("the equality of OPT records", () => {
@@ -161,7 +173,20 @@ describe("ResourceRecord", () => {
 
     runRecordEncodingTest(new SRVRecord("My Great Service._hap._tcp.local.", "test.local.", 8080));
     runRecordEncodingTest(new SRVRecord("My Great Service2._hap._tcp.local.", "test2.local", 8081));
+    runRecordEncodingTest(new SRVRecord("My Great Service._hap._tcp.local.", "test.local.", 8080, true, 120, 10, 20));
   });
+
+  // The priority and the weight are data of the record as its port is, and stand ahead of it on the wire (RFC 2782).
+  for (const [ label, first, second ] of [
+    ["priority", new SRVRecord("a.local.", "b.local.", 4711, true, 120, 1), new SRVRecord("a.local.", "b.local.", 4711, true)],
+    ["weight", new SRVRecord("a.local.", "b.local.", 4711, true, 120, 0, 1), new SRVRecord("a.local.", "b.local.", 4711, true)],
+    ["priority and a higher port", new SRVRecord("a.local.", "b.local.", 1, true, 120, 1), new SRVRecord("a.local.", "b.local.", 4711, true)],
+    ["priority and a higher weight", new SRVRecord("a.local.", "b.local.", 4711, true, 120, 1, 0), new SRVRecord("a.local.", "b.local.", 4711, true, 120, 0, 1)],
+  ] satisfies [string, SRVRecord, SRVRecord][]) {
+    it("should tell an SRV record from one with a lower " + label + ", and hold it for the later one", () => {
+      assert.deepEqual([ first.dataEquals(second), rrComparator(first, second), rrComparator(second, first) ], [ false, 1, -1 ]);
+    });
+  }
 
   it("should encode TXT", () => {
     runRecordEncodingTest(new TXTRecord("test.local.", []));
@@ -185,10 +210,11 @@ describe("ResourceRecord", () => {
   }
 
   /* A received record is read to the end its RDLENGTH declares, so one whose decoder reads short or long is dropped, and the record after it decodes from
-   * where the packet places it. Each packet holds the record under test for host.local., then an A record whose name is a compression pointer to that
+   * where the packet places it. One whose decoder refuses its data is dropped the same way and costs its packet nothing beside, as RFC 6762 6.1 asks for an
+   * NSEC record that cannot be read. Each packet holds the record under test for host.local., then an A record whose name is a compression pointer to that
    * name at offset 0, so the second record keeps its name only when its decode starts at its own first byte.
    */
-  describe("a received record whose decoder reads a length other than its RDLENGTH", () => {
+  describe("a received record whose decoder reads a length other than its RDLENGTH, or refuses its data", () => {
     const context: AddressInfo = { address: "192.0.2.9", family: "IPv4", port: 5353 };
     const hostLocal = [ 4, ...Buffer.from("host"), 5, ...Buffer.from("local"), 0 ];
     // The fields after a record's name: its type, the class IN, a TTL of 120 seconds and its RDLENGTH.
@@ -207,6 +233,8 @@ describe("ResourceRecord", () => {
     for (const [ label, first ] of [
       ["an A record whose RDLENGTH runs a byte past its address", [ ...hostLocal, ...fields(RType.A, 5), 192, 0, 2, 1, 0 ]],
       ["a PTR record whose name runs past its RDLENGTH into the next record's pointer", [ ...hostLocal, ...fields(RType.PTR, 2), 1, ...Buffer.from("x") ]],
+      ["an NSEC record whose next name runs past its data", [ ...hostLocal, ...fields(RType.NSEC, 3), 5, ...Buffer.from("ab") ]],
+      ["a PTR record whose name holds a label type RFC 1035 reserves", [ ...hostLocal, ...fields(RType.PTR, 2), 0x80, 0x01 ]],
     ] satisfies [string, number[]][]) {
       it(`should drop ${label} and decode the record after it`, () => {
         const decoded = decodePacket(first);
@@ -217,24 +245,6 @@ describe("ResourceRecord", () => {
         assert.equal((decoded.second.data as ARecord).ipAddress, "192.0.2.2");
       });
     }
-
-    /* A decoder that throws still clears the local compression location of its record. The record after it has an owner name of [ 0x80, 0x00 ], a local
-     * pointer to its own first byte, which it reads before its own location is set, so a location left from the record before would resolve it to that
-     * record's name at offset 0.
-     */
-    it("should clear the local compression location when a decoder throws, so the next record's name cannot resolve against it", () => {
-      // An A record whose RDLENGTH of 2 cuts its address short, so its decoder throws reading past the rdata.
-      const first = [ ...hostLocal, ...fields(RType.A, 2), 192, 0 ];
-      const second = [ 0x80, 0x00, ...fields(RType.A, 4), 192, 0, 2, 2 ];
-      const buffer = Buffer.from([ ...first, ...second ]);
-      const coder = new DNSLabelCoder();
-      coder.initBuf(buffer);
-
-      const decoded = ResourceRecord.decode(context, coder, buffer, 0);
-
-      assert.deepEqual(decoded, { readBytes: first.length });
-      assert.throws(() => ResourceRecord.decode(context, coder, buffer, decoded.readBytes), /Cannot decompress locally compressed name as record is not initialized!/);
-    });
   });
 
 });

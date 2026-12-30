@@ -458,6 +458,8 @@ describe("NetworkManager", () => {
     const secondIpv4: NetworkInterfaceInfo = { ...ipv4, address: "198.51.100.1", cidr: "198.51.100.1/24" };
     // The number of each interface that has a file with it in /sys, as every one has on Linux. None has one unless a row says so, whatever host the row runs on.
     let indexFiles: Record<string, number>;
+    // How often the link of each interface came back, which Linux gives in a file as well. None has one either unless a row says so.
+    let linkFiles: Record<string, number>;
     let manager: NetworkManager | undefined;
 
     beforeEach(() => {
@@ -465,16 +467,20 @@ describe("NetworkManager", () => {
 
       clock = new FakeClock();
       indexFiles = {};
+      linkFiles = {};
       mock.method(fs, "readFileSync", (path: string, encoding: "utf8"): string => {
-        const name = /^\/sys\/class\/net\/(.+)\/ifindex$/.exec(path)?.[1];
+        const [ , name, file ] = /^\/sys\/class\/net\/(.+)\/(carrier_up_count|ifindex)$/.exec(path) ?? [];
 
         if (name === undefined) {
           return readFileSync(path, encoding);
         }
-        if (indexFiles[name] === undefined) {
+
+        const held = (file === "ifindex" ? indexFiles : linkFiles)[name];
+
+        if (held === undefined) {
           throw new Error("ENOENT: no such file or directory, open '" + path + "'");
         }
-        return indexFiles[name] + "\n";
+        return held + "\n";
       });
     });
 
@@ -511,6 +517,32 @@ describe("NetworkManager", () => {
       }
 
       return updates;
+    }
+
+    for (const platform of [ "linux", "darwin" ] as const) {
+      it((platform === "linux" ? "reports" : "sees nothing of") + " an interface whose link went and came back between two checks (" + platform + ")", async () => {
+        mock.method(os, "platform", () => platform);
+        linkFiles = { eth0: 1 };
+        const { updates } = await started([ipv4]);
+
+        await clock.advanceWithJobs(15000);
+        assert.deepEqual(updates, []);
+
+        // A check that cannot read the file leaves the count as it was, so the outage still shows at the next one.
+        linkFiles = {};
+        await clock.advanceWithJobs(15000);
+        assert.deepEqual(updates, []);
+
+        linkFiles = { eth0: 2 };
+        await clock.advanceWithJobs(30000);
+        assert.deepEqual(updates.map(({ changes }) => changes), platform === "linux" ? [[{ madeAgain: true, name: "eth0" }]] : []);
+
+        // The count of the loopback is read for the first time at a check, so there is none before it that it could have moved from.
+        updates.length = 0;
+        linkFiles = { eth0: 2, lo: 1 };
+        await clock.advanceWithJobs(15000);
+        assert.deepEqual(updates.flatMap(({ changes = [] }) => changes).filter(({ madeAgain }) => madeAgain), []);
+      });
     }
 
     it("sends no update for an interface that reads as it did before", async () => {

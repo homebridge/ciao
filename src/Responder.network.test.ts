@@ -6,8 +6,11 @@ import { ServiceEvent, ServiceState } from "./CiaoService.ts";
 import { DNSPacket, PacketType, QType, RType } from "./coder/DNSPacket.ts";
 import { Question } from "./coder/Question.ts";
 import type { AAAARecord } from "./coder/records/AAAARecord.ts";
-import type { ARecord } from "./coder/records/ARecord.ts";
+import { ARecord } from "./coder/records/ARecord.ts";
+import { CNAMERecord } from "./coder/records/CNAMERecord.ts";
 import { SRVRecord } from "./coder/records/SRVRecord.ts";
+import { TXTRecord } from "./coder/records/TXTRecord.ts";
+import type { ResourceRecord } from "./coder/ResourceRecord.ts";
 import type { MDNSServerOptions } from "./MDNSServer.ts";
 import type { NetworkInterface } from "./NetworkManager.ts";
 import { NetworkManager } from "./NetworkManager.ts";
@@ -49,6 +52,8 @@ describe("Responder, as the network of its host changes", () => {
   // Whether sends are held, and what ends each that is.
   let holdSends: boolean;
   let heldSends: (() => void)[];
+  // How long after a response of ours a repeater sends its answers again, each with a ttl of a minute at most. There is no repeater where a row sets none.
+  let repeatAfter: number | undefined;
   // Whether binds are held, and the errors a join on an address fails with.
   let holding: boolean;
   let joinRefusals: Record<string, string>;
@@ -68,6 +73,18 @@ describe("Responder, as the network of its host changes", () => {
     return on.includes(":") ? on.split("%")[1] + "/6" : interfaces.find(({ ipv4 }) => ipv4 === on)?.name ?? "no interface";
   }
 
+  // Has another host send the records given, each with the ttl given where its own is higher.
+  function hearAgain(records: Iterable<ResourceRecord>, ttl: number): void {
+    const answers = Array.from(records, record => {
+      const copy = record.clone();
+
+      copy.ttl = Math.min(copy.ttl, ttl);
+      return copy;
+    });
+
+    kernel.multicast(new DNSPacket({ answers, type: PacketType.RESPONSE }).encode(), { address: "192.0.2.9" }, eth0.ipv4!);
+  }
+
   beforeEach(() => {
     clock = new FakeClock();
     heldSends = [];
@@ -76,6 +93,7 @@ describe("Responder, as the network of its host changes", () => {
     joinRefusals = {};
     random = 0;
     refuseSend = () => undefined;
+    repeatAfter = undefined;
     sent = [];
     start = Date.now();
     mock.method(Math, "random", () => random);
@@ -96,6 +114,10 @@ describe("Responder, as the network of its host changes", () => {
           heldSends.push(done);
         } else {
           done(refusal === undefined ? undefined : new Error(refusal));
+        }
+
+        if (repeatAfter !== undefined && packet.type === PacketType.RESPONSE) {
+          setTimeout(() => hearAgain(packet.answers.values(), 60), repeatAfter);
         }
       },
     });
@@ -343,6 +365,202 @@ describe("Responder, as the network of its host changes", () => {
     assert.deepEqual(times("announcement", "eth0"), [ 0, ...step(1000) ]);
   });
 
+  it("corrects its ttls once a second and no more on a network where a repeater sends every packet again with its ttls cut", async () => {
+    repeatAfter = 20;
+    advertising([ lo, eth0 ]);
+    await clock.advanceWithJobs(10000);
+    assert.deepEqual(times("announcement", "eth0"), [ 751, 1751, 3751, 4751, 5751, 6751, 7751, 8751, 9751 ]);
+    assert.deepEqual([ "lo", "eth0" ].flatMap(repeatedTooSoon), []);
+  });
+
+  it("answers however many ttls are heard too low within a second with one packet, a second after the last one that announced the service", async () => {
+    const service = await announced([ lo, eth0 ]);
+
+    for (let heard = 0; heard < 8; heard++) {
+      await clock.advanceWithJobs(100);
+      hearAgain([service.srvRecord()], 10);
+    }
+    await clock.advanceWithJobs(20000);
+    assert.deepEqual([ times("announcement", "eth0"), service.serviceState ], [ [1000], ServiceState.ANNOUNCED ]);
+  });
+
+  for (const [ what, begin, last ] of [
+    [ "the last packet of a first announcement", async () => advertising([ lo, eth0 ], { txt: { a: "1" } }), 3751 ],
+    [ "the last packet of the step of a TXT set", async () => {
+      const service = await announced([ lo, eth0 ], { txt: { a: "1" } });
+
+      service.updateTxt({ a: "2" });
+      return service;
+    }, 3051 ],
+    [ "the packet that corrects another ttl", async () => {
+      const service = await announced([ lo, eth0 ], { txt: { a: "1" } });
+
+      hearAgain([service.srvRecord()], 10);
+      return service;
+    }, 1000 ],
+  ] satisfies [string, () => Promise<CiaoService>, number][]) {
+    it("corrects a ttl that is heard while " + what + " is being sent with a packet of its own, a second after that one", async () => {
+      const service = await begin();
+
+      await clock.advanceWithJobs(last - 1);
+      holdSends = true;
+      await clock.advanceWithJobs(1);
+      hearAgain([service.srvRecord()], 0);
+      countFromNow();
+      holdSends = false;
+      heldSends.splice(0).forEach(done => done());
+      await clock.advanceWithJobs(20000);
+      assert.deepEqual([ times("announcement", "eth0"), service.serviceState ], [ [1000], ServiceState.ANNOUNCED ]);
+    });
+  }
+
+  it("carries a record another host says goodbye for with the next packet of a first announcement, and sends no packet more", async () => {
+    const service = advertising([ lo, eth0 ]);
+
+    await clock.advanceWithJobs(1900);
+    hearAgain([service.srvRecord()], 0);
+    await clock.advanceWithJobs(20000);
+    assert.deepEqual(on("eth0"), published(0));
+  });
+
+  // An update takes over the one packet that corrects a ttl, and waits for any step, as other hosts are owed each packet of those.
+  for (const [ what, begin, first ] of [
+    [ "a first announcement", async () => advertising([ lo, eth0 ], { txt: { a: "1" } }), 751 ],
+    [ "the step for an address that went", async () => {
+      const service = await announced([ lo, withRoutable ], { txt: { a: "1" } });
+
+      await change(lo, eth0);
+      return service;
+    }, 1000 ],
+  ] satisfies [string, () => Promise<CiaoService>, number][]) {
+    it("sends every packet of " + what + " when a ttl is heard too low and the TXT set changes after its first", async () => {
+      const service = await begin();
+
+      await clock.advanceWithJobs(first + 100);
+      hearAgain([service.srvRecord()], 10);
+      service.updateTxt({ a: "2" });
+      await clock.advanceWithJobs(20000);
+      // The step of the set begins a second after the last of them, once a timer without a delay has run, which the clock makes a millisecond.
+      assert.deepEqual([ times("announcement", "eth0"), times("update", "eth0") ], [ step(first), step(first + 4001) ]);
+    });
+  }
+
+  // Another host's record of a name and type of ours takes ours out of every cache that heeds its cache-flush bit (RFC 6762 10.2), though it claims nothing.
+  for (const [ what, record ] of [
+    [ "a goodbye for an SRV record of another host", service => new SRVRecord(service.getFQDN(), "other.local.", 9999, true, 0) ],
+    [ "a goodbye for an address of another host", service => new ARecord(service.getHostname(), "192.0.2.77", true, 0) ],
+    [ "a TXT record of another host", service => new TXTRecord(service.getFQDN(), [Buffer.from("a=0")], true) ],
+  ] satisfies [string, (service: CiaoService) => ResourceRecord][]) {
+    it("answers " + what + " under a name of an announced service with one packet of every record, and with no probe", async () => {
+      const service = await announced([ lo, eth0 ], { txt: { a: "1" } });
+
+      await clock.advanceWithJobs(5000);
+      countFromNow();
+      hearAgain([record(service)], 4500);
+      await clock.advanceWithJobs(20000);
+      assert.deepEqual([ on("eth0"), service.serviceState ], [ { announcement: [0], probe: [] }, ServiceState.ANNOUNCED ]);
+    });
+  }
+
+  for (const section of [ "answers", "authorities", "additionals" ] as const) {
+    it("has an announced service probed for its names again when a record among the " + section + " of a response claims one (RFC 6762 9)", async () => {
+      const service = await announced([ lo, eth0 ]);
+      const claim = new DNSPacket({ [section]: [new CNAMERecord(service.getFQDN(), "other.local.", true)], type: PacketType.RESPONSE });
+
+      kernel.multicast(claim.encode(), { address: "192.0.2.9" }, eth0.ipv4!);
+      await clock.advanceWithJobs(20000);
+      // The probe waits out a second, and then its random wait, which has no length and which the clock makes a millisecond.
+      assert.deepEqual([ on("eth0"), service.getFQDN(), service.serviceState ], [ published(1001), "Kitchen._hap._tcp.local.", ServiceState.ANNOUNCED ]);
+    });
+  }
+
+  it("sends nothing ahead of the probe when one response claims the name of an announced service and says goodbye for a record of it", async () => {
+    const service = await announced([ lo, eth0 ]);
+    const answers = [ Object.assign(service.txtRecord(), { ttl: 0 }), new SRVRecord(service.getFQDN(), "other.local.", 9999, true) ];
+
+    kernel.multicast(new DNSPacket({ answers, type: PacketType.RESPONSE }).encode(), { address: "192.0.2.9" }, eth0.ipv4!);
+    await clock.advanceWithJobs(20000);
+    assert.deepEqual([ on("eth0"), service.serviceState ], [ published(1001), ServiceState.ANNOUNCED ]);
+  });
+
+  it("has an address that goes just ahead of the packet of every record in the step of a TXT set told of by a step of its own", async () => {
+    const service = await announced([ lo, withRoutable ], { txt: { a: "1" } });
+
+    await clock.advanceWithJobs(500);
+    hearAgain([service.srvRecord()], 10);
+    service.updateTxt({ a: "2" });
+    await clock.advanceWithJobs(480);
+    await change(lo, eth0);
+    await clock.advanceWithJobs(20000);
+    assert.deepEqual([ times("announcement", "eth0"), times("update", "eth0") ], [ [ 1000, ...step(2000) ], [] ]);
+  });
+
+  it("leaves a ttl that is heard while a packet that fails is being sent to the next update", async () => {
+    mock.method(console, "warn", () => { /* the line on the packet that failed */ });
+
+    const service = await announced([ lo, eth0 ], { txt: { a: "1" } });
+
+    hearAgain([service.srvRecord()], 10);
+    await clock.advanceWithJobs(999);
+    // A send that never ends times out, and the packet then reached no network.
+    holdSends = true;
+    await clock.advanceWithJobs(1);
+    hearAgain([service.srvRecord()], 10);
+    await clock.advanceWithJobs(5000);
+    holdSends = false;
+    assert.deepEqual([ times("announcement", "eth0"), service.restoreOwed ], [ [1000], true ]);
+    service.updateTxt({ a: "2" });
+    await clock.advanceWithJobs(10000);
+    assert.deepEqual([ times("announcement", "eth0"), times("update", "eth0"), service.restoreOwed ], [ [ 1000, 6051 ], [ 7051, 9051 ], false ]);
+  });
+
+  // The other publishes the hostname once more as soon as its probe is through, whichever instance name it ends up with.
+  for (const [ what, claims, name ] of [ [ "and heard one claim on its instance name", 1, "Kitchen" ], [ "under its next name", 2, "Kitchen (2)" ] ] satisfies
+    [string, number, string][]) {
+    it("keeps the address of the hostname two services share when one of them leaves while the other is probed " + what, async () => {
+      const kitchen = await announced([ lo, eth0 ], { hostname: "shared" });
+      const pantry = create({ hostname: "shared", name: "Pantry", port: 4712 });
+
+      void pantry.advertise();
+      await clock.advanceWithJobs(10000);
+      await change(lo, eth0, eth1);
+      for (let claim = 0; claim < claims; claim++) {
+        await clock.advanceWithJobs(claim === 0 ? 100 : 1100);
+        hearAgain([new SRVRecord(kitchen.getFQDN(), "other.local.", 9999, true)], 120);
+      }
+      countFromNow();
+      void pantry.end();
+      await clock.advanceWithJobs(10);
+      assert.deepEqual(sent.filter(({ kind, on }) => kind === "goodbye" && on === "eth0").map(({ packet }) => [...packet.answers.values()].map(({ type }) => type)),
+        [[ RType.PTR, RType.SRV, RType.TXT ]]);
+      assert.equal(kitchen.getFQDN(), name + "._hap._tcp.local.");
+    });
+  }
+
+  it("tells once of a packet correcting a ttl that cannot be built, and does not build it again", async () => {
+    const warn = mock.method(console, "warn", () => { /* capture */ });
+    const service = await announced([ lo, eth0 ]);
+    const build = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => {
+      throw new Error("The packet could not be built.");
+    });
+
+    hearAgain([service.srvRecord()], 10);
+    await clock.advanceWithJobs(20000);
+    assert.deepEqual([ build.mock.callCount(), service.restoreOwed, service.serviceState ], [ 1, false, ServiceState.ANNOUNCED ]);
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments),
+      [["CIAO: [Kitchen._hap._tcp.local.] The records of the service could not be announced again: The packet could not be built."]]);
+  });
+
+  it("waits no longer than a second to correct a ttl on a host whose clock was set back by an hour", async () => {
+    const service = await announced([ lo, eth0 ]);
+
+    clock.setTimeOfDayAhead(-3600000);
+    countFromNow();
+    hearAgain([service.srvRecord()], 10);
+    await clock.advanceWithJobs(20000);
+    assert.deepEqual(times("announcement", "eth0"), [1000]);
+  });
+
   it("waits no longer than a second to announce an address that went on a host whose clock was set back by an hour", async () => {
     await announced([ lo, withRoutable ]);
     clock.setTimeOfDayAhead(-3600000);
@@ -399,7 +617,7 @@ describe("Responder, as the network of its host changes", () => {
     assert.deepEqual([ on("eth1"), service.serviceState ], [ published(3760, 4751), ServiceState.ANNOUNCED ]);
   });
 
-  it("keeps the place in the queue of a service whose probe starts over, and probes the one behind it once", async () => {
+  it("starts the probe of each service over at once for an interface that appears", async () => {
     advertising([ lo, eth0 ]);
     void create({ name: "Pantry" }).advertise();
     await clock.advanceWithJobs(300);
@@ -409,7 +627,7 @@ describe("Responder, as the network of its host changes", () => {
     const probed = sent.filter(packet => packet.kind === "probe" && packet.on === "eth1")
       .map(({ at, packet }) => [ at, [...packet.questions.values()][0].name.split(".")[0] ]);
 
-    assert.deepEqual(probed, [ ...[ 300, 550, 800 ].map(at => [ at, "Kitchen" ]), ...[ 1051, 1301, 1551 ].map(at => [ at, "Pantry" ]) ]);
+    assert.deepEqual(probed, [ 300, 550, 800 ].flatMap(at => [ [ at, "Kitchen" ], [ at, "Pantry" ] ]));
   });
 
   it("probes and announces a service on an interface it is restricted to that appears while it is being probed on another", async () => {
@@ -439,23 +657,37 @@ describe("Responder, as the network of its host changes", () => {
     assert.deepEqual([ on("eth0"), on("eth1") ], Array(2).fill(published(200)));
   });
 
-  for (const [ what, name, packetFor ] of [
-    [ "a lost tiebreak", "Kitchen", service => new DNSPacket({
+  const claimOf = (service: CiaoService): DNSPacket => (
+    new DNSPacket({ answers: [new SRVRecord(service.getFQDN(), "zzz.local.", 9, true)], type: PacketType.RESPONSE })
+  );
+
+  for (const [ what, name, packetsFor ] of [
+    [ "a lost tiebreak", "Kitchen", service => [new DNSPacket({
       authorities: [new SRVRecord(service.getFQDN(), "zzz.local.", 65535, true)], questions: [new Question(service.getFQDN(), QType.ANY)], type: PacketType.QUERY,
-    }) ],
-    [ "a rename", "Kitchen (2)", service => new DNSPacket({ answers: [new SRVRecord(service.getFQDN(), "zzz.local.", 9, true)], type: PacketType.RESPONSE }) ],
-  ] satisfies [string, string, (service: CiaoService) => DNSPacket][]) {
+    })] ],
+    [ "a first claim", "Kitchen", service => [claimOf(service)] ],
+    [ "a rename", "Kitchen (2)", service => [ claimOf(service), claimOf(service) ] ],
+  ] satisfies [string, string, (service: CiaoService) => DNSPacket[]][]) {
     it("does not cut short the second a probe waits after " + what + " when an interface appears in it (RFC 6762 8.2)", async () => {
       const service = advertising([ lo, eth0 ]);
       const names = mock.fn();
+      const queries = [ 0, 250 ];
 
       service.on(ServiceEvent.NAME_CHANGED, names);
       await clock.advanceWithJobs(300);
-      kernel.multicast(packetFor(service).encode(), { address: "192.0.2.9" }, "192.0.2.5");
+      // Each packet comes 50 ms after a query and ends the attempt, and the next one begins a second later.
+      for (const packet of packetsFor(service)) {
+        await clock.advanceWithJobs(queries.at(-1)! + 50 - (Date.now() - start));
+        kernel.multicast(packet.encode(), { address: "192.0.2.9" }, "192.0.2.5");
+        queries.push(queries.at(-1)! + 1050);
+      }
+
+      const next = queries.pop()!;
+
       await clock.advanceWithJobs(200);
       await change(lo, eth0, eth1);
       await clock.advanceWithJobs(20000);
-      assert.deepEqual([ on("eth1"), times("probe", "eth0") ], [ published(1300), [ 0, 250, ...published(1300).probe ] ]);
+      assert.deepEqual([ on("eth1"), times("probe", "eth0") ], [ published(next), [ ...queries, ...published(next).probe ] ]);
       assert.deepEqual([ service.getFQDN(), names.mock.callCount() ], [ name + "._hap._tcp.local.", name === "Kitchen" ? 0 : 1 ]);
     });
   }
@@ -472,32 +704,36 @@ describe("Responder, as the network of its host changes", () => {
   // RFC 6762 9 has a host that finds its name taken probe for another, and whoever keeps a service's name hears of the new one from these events alone.
   for (const [ what, upset, probes ] of [
     [ "a query under it reached no network, and the probe is tried again", async () => {
-      refuseAt(1300);
+      refuseAt(2400);
       await clock.advanceWithJobs(3000);
-    }, [ 1300, 3301, 3551, 3801 ] ],
+    }, [ 2400, 4401, 4651, 4901 ] ],
     [ "the probe under it is started over for an interface that appears", async () => {
       await clock.advanceWithJobs(1300);
       await change(lo, eth0, eth1);
-    }, [ 1300, 1550, 1600, 1850, 2100 ] ],
+    }, [ 2400, 2650, 2700, 2950, 3200 ] ],
   ] satisfies [string, () => Promise<void>, number[]][]) {
-    it("tells the listeners of a renamed service of its new name once when " + what, async () => {
+    it("tells the listeners of a renamed service of each new name once when " + what, async () => {
       const service = advertising([ lo, eth0 ]);
       const told = namesTold(service);
 
-      await clock.advanceWithJobs(300);
-      kernel.multicast(new DNSPacket({ answers: [new SRVRecord(service.getFQDN(), "zzz.local.", 9, true)], type: PacketType.RESPONSE }).encode(),
-        { address: "192.0.2.9" }, "192.0.2.5");
+      // The second claim, in the next attempt, takes the names.
+      for (const passed of [ 300, 1100 ]) {
+        await clock.advanceWithJobs(passed);
+        kernel.multicast(new DNSPacket({
+          answers: [ new SRVRecord(service.getFQDN(), "zzz.local.", 9, true), new ARecord(service.getHostname(), "192.0.2.77", true) ], type: PacketType.RESPONSE,
+        }).encode(), { address: "192.0.2.9" }, "192.0.2.5");
+      }
       await upset();
       // No probe has found the name free by now.
       assert.deepEqual(told, []);
       await clock.advanceWithJobs(20000);
-      assert.deepEqual(times("probe", "eth0"), [ 0, 250, ...probes ]);
+      assert.deepEqual(times("probe", "eth0"), [ 0, 250, 1300, ...probes ]);
       assert.deepEqual([ told, service.serviceState ], [ [ "Kitchen (2)", "hostname Kitchen-(2)" ], ServiceState.ANNOUNCED ]);
 
       // The next probe that succeeds has nothing more to tell.
       await change(lo, { ...eth0, ipv4: "192.0.2.7" });
       await clock.advanceWithJobs(20000);
-      assert.deepEqual([ times("probe", "eth0").length, told.length ], [ probes.length + 5, 2 ]);
+      assert.deepEqual([ times("probe", "eth0").length, told.length ], [ probes.length + 6, 2 ]);
     });
   }
 
@@ -640,10 +876,9 @@ describe("Responder, as the network of its host changes", () => {
       destroyed = true;
     });
     await clock.advanceWithJobs(0);
-    assert.deepEqual([ destroyed, resolvedAt ], [ true, undefined ]);
+    assert.deepEqual([ destroyed, resolvedAt ], [ true, 3000 ]);
     await clock.advanceWithJobs(20000);
-    // The retry that finds it withdrawn comes at the fourth second.
-    assert.deepEqual([ resolvedAt, sent ], [ 4001, [] ]);
+    assert.deepEqual(sent, []);
   });
 
   // Each kind of announcing step, up to the wait ahead of its first packet, with the time that packet leaves and what it is.
@@ -727,6 +962,9 @@ describe("Responder, as the network of its host changes", () => {
     const service = await announced([ lo, eth0 ], { txt: { a: "1" } });
     const lowTTL = new DNSPacket({ answers: [new SRVRecord(service.getFQDN(), service.getHostname(), 4711, true, 10)], type: PacketType.RESPONSE });
 
+    // The packet that corrects a ttl waits until the last one that announced the service is a second old.
+    await clock.advanceWithJobs(1000);
+    countFromNow();
     refuseSend = () => "send ENETUNREACH";
     // A record of the service heard with a low ttl is answered with a single packet of every record.
     kernel.multicast(lowTTL.encode(), { address: "192.0.2.9" }, "192.0.2.5");

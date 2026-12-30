@@ -59,39 +59,17 @@ describe("DNSLabelCoder", () => {
       DNSLabelCoder.DISABLE_COMPRESSION = previous;
     });
 
-    // Regression: the >=256 branch of the "10" local-compression label type
-    // used `localPointer -= -256`, which adds 256 instead of subtracting. The
-    // draft format for these pointers is rare in the wild, but any decode that
-    // reached this branch would resolve to the wrong place (or trip the
-    // "must point to a prior location" assertion).
-    it("decodes a local-compression pointer with the >=256 (RData-relative) form", () => {
-      const buf = Buffer.alloc(40, 0xff);
+    // RFC 1035 4.1.4 has a label begin with "00" and a pointer with "11", and reserves the two values between.
+    for (const reserved of [ 0x40, 0x80 ]) {
+      it("refuses the reserved label type 0x" + reserved.toString(16) + ", though what follows it could be read as a pointer to a name", () => {
+        const coder = new DNSLabelCoder();
+        coder.initBuf(Buffer.from([ 1, 0x58, 0, reserved, 0 ]));
 
-      // Lay down a real name "X." at offset 6 (1 length byte, 'X', 0).
-      buf[6] = 1;
-      buf[7] = "X".charCodeAt(0);
-      buf[8] = 0;
-
-      // Local-compression pointer at offset 20:
-      //   byte0 = 0x81 → high bits 10 (LOCAL_COMPRESSION_ONE_BYTE)
-      //   byte1 = 0x00
-      //   readUInt16BE(20) & 0x3FFF = 0x0100 = 256
-      // After the fix this becomes 256 - 256 = 0, then offset by startOfRData (6),
-      // landing at the "X." name. The bug would compute 256 + 256 = 512 + 6 = 518
-      // (out of range, and beyond oldOffset, tripping the assertion).
-      buf[20] = 0x81;
-      buf[21] = 0x00;
-
-      const coder = new DNSLabelCoder();
-      coder.initBuf(buf);
-      // startOfRData=6 means the >=256-form pointer (after subtracting 256)
-      // resolves relative to offset 6.
-      coder.initRRLocation(0, 6, 30);
-
-      const decoded = coder.decodeName(20);
-      assert.equal(decoded.data, "X.");
-      assert.equal(decoded.readBytes, 2); // pointer is exactly 2 bytes
-    });
+        for (const read of [ () => coder.decodeName(3), () => coder.skipName(3, 5) ]) {
+          assert.throws(read, new RegExp("Received the reserved label type 0x" + reserved.toString(16) + " at 3"));
+        }
+      });
+    }
 
     // Regression: computeLabelSuffixLength credited a shared top-level label
     // whenever the shorter name ran out of characters without one differing, so a
@@ -193,6 +171,16 @@ describe("DNSLabelCoder", () => {
       assert.equal(decodedRoot.data, ".");
       assert.equal(decodedRoot.readBytes, 1);
     });
+
+    // A label's length octet states at most 63 (RFC 1035 2.3.4), so the encoder refuses a longer label whoever built the name, compressed or not.
+    it("should count a label of 63 octets to write and refuse one of 64", () => {
+      const fits = "a".repeat(63) + ".local.";
+      const tooLong = "a".repeat(64) + ".local.";
+
+      assert.deepEqual([ new DNSLabelCoder().getNameLength(fits), new DNSLabelCoder().getUncompressedNameLength(fits) ], [ 71, 71 ]);
+      assert.throws(() => new DNSLabelCoder().getNameLength(tooLong), /Label cannot be longer than 63 bytes/);
+      assert.throws(() => new DNSLabelCoder().getUncompressedNameLength(tooLong), /Label cannot be longer than 63 bytes/);
+    });
   });
 
   describe("labels holding a dot or a backslash", () => {
@@ -268,16 +256,17 @@ describe("DNSLabelCoder", () => {
       return coder;
     }
 
-    it("decodes a name of exactly 255 bytes", () => {
-      const coder = coderFor(labels(63, 63, 63, 61)); // 64 * 3 + 62 + 1 = 255
+    // RFC 6762 Appendix C has the 255 octets of a name leave the root label out.
+    it("decodes a name of exactly 255 bytes and the root label", () => {
+      const coder = coderFor(labels(63, 63, 63, 62)); // 64 * 3 + 63 + 1 = 256
 
       const decoded = coder.decodeName(0);
-      assert.equal(decoded.data.length, 254); // 63 * 3 + 61 characters, 4 dots
-      assert.equal(decoded.readBytes, 255);
+      assert.equal(decoded.data.length, 255); // 63 * 3 + 62 characters, 4 dots
+      assert.equal(decoded.readBytes, 256);
     });
 
-    it("rejects a name longer than 255 bytes", () => {
-      const coder = coderFor(labels(63, 63, 63, 62)); // 256 bytes
+    it("rejects a name longer than 255 bytes and the root label", () => {
+      const coder = coderFor(labels(63, 63, 63, 63)); // 257 bytes
 
       assert.throws(() => coder.decodeName(0), /maximum length/);
     });
@@ -286,16 +275,16 @@ describe("DNSLabelCoder", () => {
       const coder = coderFor([
         ...labels(63, 63, 63), // 193 bytes at 0
         0xC0, 0, // bare pointer to it at 193, fine
-        60, ...Buffer.alloc(60, "b"), 0xC0, 0, // 61 + 193 = 254 bytes at 195, fine
-        61, ...Buffer.alloc(61, "c"), 0xC0, 0, // 62 + 193 = 255 bytes at 258, fine
-        62, ...Buffer.alloc(62, "d"), 0xC0, 0, // 63 + 193 = 256 bytes at 322, too long
+        61, ...Buffer.alloc(61, "b"), 0xC0, 0, // 62 + 193 = 255 bytes at 195, fine
+        62, ...Buffer.alloc(62, "c"), 0xC0, 0, // 63 + 193 = 256 bytes at 259, fine
+        63, ...Buffer.alloc(63, "d"), 0xC0, 0, // 64 + 193 = 257 bytes at 324, too long
       ]);
 
       assert.equal(coder.decodeName(193).readBytes, 2);
-      assert.equal(coder.decodeName(195).data, "b".repeat(60) + "." + coder.decodeName(0).data);
-      assert.equal(coder.decodeName(258).readBytes, 64);
+      assert.equal(coder.decodeName(195).data, "b".repeat(61) + "." + coder.decodeName(0).data);
+      assert.equal(coder.decodeName(259).readBytes, 65);
       // the name at 0 was read and remembered through the pointers above, the limit must still hold
-      assert.throws(() => coder.decodeName(322), /maximum length/);
+      assert.throws(() => coder.decodeName(324), /maximum length/);
     });
 
     it("rejects too long chains of compression pointers", () => {
@@ -310,6 +299,24 @@ describe("DNSLabelCoder", () => {
       assert.equal(coder.decodeName(1 + 127 * 2).data, "."); // 128 pointers
       assert.throws(() => coder.decodeName(1 + 128 * 2), /compression pointers/); // 129 pointers
       assert.throws(() => coder.decodeName(1 + 199 * 2), /compression pointers/);
+    });
+
+    // A pointer can lead to the root label that ends an earlier name as to any other label (RFC 1035 4.1.4).
+    it("decodes labels ahead of a pointer to the root label as a name that ends with one dot", () => {
+      const coder = coderFor([ ...labels(1), 2, ...Buffer.from("tv"), 0xC0, 2, 0xC0, 2 ]);
+
+      assert.deepEqual([ 3, 8 ].map(offset => coder.decodeName(offset)), [ { data: "tv.", readBytes: 5 }, { data: ".", readBytes: 2 } ]);
+    });
+
+    // The data a name stands in ends where its record does, and what follows that in the packet could be read on as more of the name.
+    it("passes over a name that ends where the data that holds it does, and refuses one that runs past it", () => {
+      const coder = coderFor([ ...labels(1), 1, "b".charCodeAt(0), 0xC0, 0, ...labels(1) ]);
+
+      assert.deepEqual([ coder.skipName(0, 3), coder.skipName(3, 7) ], [ 3, 4 ]);
+
+      for (const [ offset, end ] of [ [ 0, 2 ], [ 0, 1 ], [ 3, 6 ], [ 3, 5 ], [ 3, 4 ] ]) {
+        assert.throws(() => coder.skipName(offset, end), new RegExp("Name at " + offset + " runs past " + end + ", where the data that holds it ends"));
+      }
     });
 
     it("decodes the same name pointed to from different names", () => {

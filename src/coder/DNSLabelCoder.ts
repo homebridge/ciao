@@ -1,5 +1,5 @@
 import assert from "assert";
-import { escapeLabel, splitLabels } from "../util/dns-labels.ts";
+import { escapeLabel, MAX_LABEL_OCTETS, MAX_NAME_OCTETS, splitLabels } from "../util/dns-labels.ts";
 import { NameLimitExceededError } from "../util/errors.ts";
 import type { DecodedData } from "./DNSPacket.ts";
 
@@ -17,8 +17,6 @@ interface DecodedName {
   length: number;
   // How many compression pointers were followed to read the whole name.
   pointerHops: number;
-  // Whether the name may be cached by its offset, which it may not when it went through a local compression pointer, as that depends on the current record.
-  cacheable: boolean;
 }
 
 interface NameLength {
@@ -51,22 +49,14 @@ export class DNSLabelCoder {
 
   private static readonly POINTER_MASK = 0xC000; // 2 bytes, starting with 11
   private static readonly POINTER_MASK_ONE_BYTE = 0xC0; // same deal as above, just on a 1 byte level
-  private static readonly LOCAL_COMPRESSION_ONE_BYTE = 0x80; // "10" label type https://tools.ietf.org/html/draft-ietf-dnsind-local-compression-05#section-4
-  private static readonly EXTENDED_LABEL_TYPE_ONE_BYTE = 0x40; // "01" edns extended label type https://tools.ietf.org/html/rfc6891#section-4.2
   private static readonly NOT_POINTER_MASK = 0x3FFF;
-  private static readonly NOT_POINTER_MASK_ONE_BYTE = 0x3F;
 
-  // RFC 1035 2.3.4. names are limited to 255 octets, counting the length bytes and the root label
-  private static readonly MAX_NAME_LENGTH = 255;
-  // A well-formed name needs at most one pointer for each of its labels, and the 255-octet limit bounds how many labels a name can hold, so a longer
-  // chain of pointers is malformed.
+  // A well-formed name needs at most one pointer for each of its labels, the root label among them, and MAX_NAME_OCTETS bounds how many labels a name can hold, so
+  // a longer chain of pointers is malformed.
   private static readonly MAX_POINTER_HOPS = 128;
 
   private buffer?: Buffer;
   readonly legacyUnicastEncoding: boolean;
-  private startOfRR?: number;
-  private startOfRData?: number;
-  private rDataLength?: number;
 
   private readonly trackedLengths: NameLength[] = [];
   private readonly writtenNames: WrittenName[] = [];
@@ -79,18 +69,6 @@ export class DNSLabelCoder {
   public initBuf(buffer?: Buffer): void {
     this.buffer = buffer;
     this.decodedNames.clear();
-  }
-
-  public initRRLocation(recordOffset: number, rDataOffset: number, rDataLength: number): void {
-    this.startOfRR = recordOffset;
-    this.startOfRData = rDataOffset;
-    this.rDataLength = rDataLength;
-  }
-
-  public clearRRLocation(): void {
-    this.startOfRR = undefined;
-    this.startOfRData = undefined;
-    this.rDataLength = undefined;
   }
 
   public getUncompressedNameLength(name: string): number {
@@ -282,8 +260,8 @@ export class DNSLabelCoder {
     return offset - oldOffset; // written bytes
   }
 
-  public decodeName(offset: number, resolvePointers = true): DecodedData<string> {
-    const decoded = this.decodeNameAt(offset, resolvePointers, 0, 0);
+  public decodeName(offset: number): DecodedData<string> {
+    const decoded = this.decodeNameAt(offset, 0, 0);
 
     return {
       data: decoded.name,
@@ -292,14 +270,46 @@ export class DNSLabelCoder {
   }
 
   /**
+   * Counts the octets a name takes where it stands, for a reader that passes over it. No pointer is followed, so a name whose pointer leads nowhere is counted too,
+   * and the name is held to no limit of length. The walk stops where the data that holds the name ends, so a name that never ends does not cost a walk to the end of
+   * the packet.
+   *
+   * @param offset - Offset the name starts at.
+   * @param end - Offset at which the data that holds the name ends.
+   * @throws When the name runs past that end or holds a reserved label type, as nothing tells where such a name ends.
+   */
+  public skipName(offset: number, end: number): number {
+    if (!this.buffer) {
+      assert.fail("Illegal state. Buffer not initialized!");
+    }
+
+    let next = offset;
+    let ended = false;
+
+    while (!ended && next < end) {
+      const octet = this.buffer.readUInt8(next);
+      const pointer = DNSLabelCoder.beginsPointer(octet, next);
+
+      // A pointer takes two octets and ends the name, as the root label does with its one. Any other label takes what its length octet says and that octet.
+      next += pointer? 2: 1 + octet;
+      ended = pointer || octet === 0;
+    }
+
+    if (!ended || next > end) {
+      assert.fail("Name at " + offset + " runs past " + end + ", where the data that holds it ends");
+    }
+
+    return next - offset;
+  }
+
+  /**
    * Reads the name at the given offset.
    *
    * @param offset - Offset the name starts at.
-   * @param resolvePointers - If false, a pointer is put into the name as "~" instead of being followed.
    * @param prefixLength - Wire length of the labels which came before this name, if it is reached through a pointer.
    * @param pointerHops - How many pointers were followed to get here.
    */
-  private decodeNameAt(offset: number, resolvePointers: boolean, prefixLength: number, pointerHops: number): DecodedName {
+  private decodeNameAt(offset: number, prefixLength: number, pointerHops: number): DecodedName {
     if (!this.buffer) {
       assert.fail("Illegal state. Buffer not initialized!");
     }
@@ -318,66 +328,22 @@ export class DNSLabelCoder {
         break; // root label marks end of name
       }
 
-      const labelTypePattern: number = labelLength & DNSLabelCoder.POINTER_MASK_ONE_BYTE;
-      if (labelTypePattern) {
-        if (labelTypePattern === DNSLabelCoder.POINTER_MASK_ONE_BYTE) {
-          // we got a pointer here
-          const pointer = this.buffer.readUInt16BE(offset - 1) & DNSLabelCoder.NOT_POINTER_MASK; // extract the offset
-          offset++; // increment for the second byte of the pointer
+      if (DNSLabelCoder.beginsPointer(labelLength, offset - 1)) {
+        // we got a pointer here
+        const pointer = this.buffer.readUInt16BE(offset - 1) & DNSLabelCoder.NOT_POINTER_MASK; // extract the offset
+        offset++; // increment for the second byte of the pointer
 
-          if (!resolvePointers) {
-            name += name? ".~": "~";
-            break;
-          }
+        // if we would allow pointers to a later location, we MUST ensure that we don't end up in an endless loop
+        assert(pointer < oldOffset, "Pointer at " + (offset - 2) + " MUST point to a prior location!");
 
-          // if we would allow pointers to a later location, we MUST ensure that we don't end up in an endless loop
-          assert(pointer < oldOffset, "Pointer at " + (offset - 2) + " MUST point to a prior location!");
-
-          suffix = this.decodePointedName(pointer, prefixLength + length, pointerHops + 1, true);
-          name += (name? ".": "") + suffix.name; // add the rest of the name
-          break; // pointer marks end of name
-        }  else if (labelTypePattern === DNSLabelCoder.LOCAL_COMPRESSION_ONE_BYTE) {
-          let localPointer = this.buffer.readUInt16BE(offset - 1) & DNSLabelCoder.NOT_POINTER_MASK;
-          offset++; // increment for the second byte of the pointer;
-
-          if (!resolvePointers) {
-            name += name? ".~": "~";
-            break;
-          }
-
-          if (localPointer >= 0 && localPointer < 255) { // 255 is reserved
-            assert(this.startOfRR !== undefined, "Cannot decompress locally compressed name as record is not initialized!");
-            localPointer += this.startOfRR!;
-
-            assert(localPointer < oldOffset, "LocalPointer <255 at " + (offset - 2) + " MUST point to a prior location!");
-          } else if (localPointer >= 256) {
-            assert(this.startOfRData !== undefined && this.rDataLength !== undefined, "Cannot decompress locally compressed name as record is not initialized!");
-            localPointer -= 256; // subtract the offset 256
-
-            localPointer += this.startOfRData!;
-
-            assert(localPointer < oldOffset, "LocalPointer >=256 at " + (offset - 2) + " MUST point to a prior location!");
-          } else {
-            assert.fail("Encountered unknown pointer range " + localPointer);
-          }
-
-          suffix = this.decodePointedName(localPointer, prefixLength + length, pointerHops + 1, false);
-          name += (name? ".": "") + suffix.name; // add the rest of the name
-          break; // pointer marks end of name
-        } else if (labelTypePattern === DNSLabelCoder.EXTENDED_LABEL_TYPE_ONE_BYTE) {
-          const extendedLabelType = labelLength & DNSLabelCoder.NOT_POINTER_MASK_ONE_BYTE;
-
-          assert.fail("Received extended label type " + extendedLabelType + " at " + (offset - 1));
-        } else {
-          assert.fail("Encountered unknown pointer type: " + Buffer.from([labelTypePattern >> 6]).toString("hex") + " (with original byte " +
-            Buffer.from([labelLength]).toString("hex") + ")");
-        }
+        suffix = this.decodePointedName(pointer, prefixLength + length, pointerHops + 1);
+        break; // pointer marks end of name
       }
 
       length += 1 + labelLength;
       // + 1 for the root label, which every name still needs to end with
-      if (prefixLength + length + 1 > DNSLabelCoder.MAX_NAME_LENGTH) {
-        throw new NameLimitExceededError("Name at " + oldOffset + " exceeds the maximum length of " + DNSLabelCoder.MAX_NAME_LENGTH + " bytes");
+      if (prefixLength + length + 1 > MAX_NAME_OCTETS) {
+        throw new NameLimitExceededError("Name at " + oldOffset + " exceeds the maximum length of " + MAX_NAME_OCTETS + " bytes");
       }
 
       const label = this.buffer.toString("utf-8", offset, offset + labelLength);
@@ -387,34 +353,34 @@ export class DNSLabelCoder {
       name += (name? ".": "") + escapeLabel(label);
     }
 
+    if (suffix) {
+      // The rest of the name follows a dot, but for the root label, which is that dot.
+      name += (name && suffix.name !== "."? ".": "") + suffix.name;
+    }
+
     return {
       name: name,
       readBytes: offset - oldOffset,
       length: length + (suffix? suffix.length: 0),
       pointerHops: suffix? suffix.pointerHops + 1: 0,
-      cacheable: suffix? suffix.cacheable: true,
     };
   }
 
-  private decodePointedName(pointer: number, prefixLength: number, pointerHops: number, cacheable: boolean): DecodedName {
+  private decodePointedName(pointer: number, prefixLength: number, pointerHops: number): DecodedName {
     if (pointerHops > DNSLabelCoder.MAX_POINTER_HOPS) {
       throw new NameLimitExceededError("Name exceeds the maximum of " + DNSLabelCoder.MAX_POINTER_HOPS + " compression pointers");
     }
 
     // many names in a packet usually point at the same few names, so we only read each one once
-    let decoded = cacheable? this.decodedNames.get(pointer): undefined;
+    let decoded = this.decodedNames.get(pointer);
     if (!decoded) {
-      decoded = this.decodeNameAt(pointer, true, prefixLength, pointerHops);
-      decoded.cacheable = decoded.cacheable && cacheable;
-
-      if (decoded.cacheable) {
-        this.decodedNames.set(pointer, decoded);
-      }
+      decoded = this.decodeNameAt(pointer, prefixLength, pointerHops);
+      this.decodedNames.set(pointer, decoded);
     }
 
     // a name read before might have been reached with a shorter prefix or fewer pointers than we have now
-    if (prefixLength + decoded.length > DNSLabelCoder.MAX_NAME_LENGTH) {
-      throw new NameLimitExceededError("Name at " + pointer + " exceeds the maximum length of " + DNSLabelCoder.MAX_NAME_LENGTH + " bytes");
+    if (prefixLength + decoded.length > MAX_NAME_OCTETS) {
+      throw new NameLimitExceededError("Name at " + pointer + " exceeds the maximum length of " + MAX_NAME_OCTETS + " bytes");
     }
     if (pointerHops + decoded.pointerHops > DNSLabelCoder.MAX_POINTER_HOPS) {
       throw new NameLimitExceededError("Name exceeds the maximum of " + DNSLabelCoder.MAX_POINTER_HOPS + " compression pointers");
@@ -423,12 +389,26 @@ export class DNSLabelCoder {
     return decoded;
   }
 
+  /* Whether an octet begins a pointer, where it would otherwise hold the length of a label. The two label types between those are reserved (RFC 1035 4.1.4), so a
+   * name that holds one is refused, as nothing tells how it goes on.
+   */
+  private static beginsPointer(octet: number, offset: number): boolean {
+    const labelType = octet & DNSLabelCoder.POINTER_MASK_ONE_BYTE;
+
+    // Every label of every name a packet holds is asked about here, so the sentence is built for a refusal alone.
+    if (labelType !== 0 && labelType !== DNSLabelCoder.POINTER_MASK_ONE_BYTE) {
+      assert.fail("Received the reserved label type 0x" + labelType.toString(16) + " at " + offset);
+    }
+
+    return labelType !== 0;
+  }
+
   private static getLabelLength(label: string): number {
     if (!label) { // empty label aka root label
       return 1; // root label takes one zero byte
     } else {
       const byteLength = Buffer.byteLength(label);
-      assert(byteLength <= 63, "Label cannot be longer than 63 bytes (" + label + ")");
+      assert(byteLength <= MAX_LABEL_OCTETS, "Label cannot be longer than " + MAX_LABEL_OCTETS + " bytes (" + label + ")");
       return 1 + byteLength; // length byte + label data
     }
   }

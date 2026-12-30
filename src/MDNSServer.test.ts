@@ -9,8 +9,11 @@ import type { CiaoService } from "./CiaoService.ts";
 import type { NetworkInterface } from "./NetworkManager.ts";
 import { NetworkManager } from "./NetworkManager.ts";
 import { Question } from "./coder/Question.ts";
+import type { DNSProbeQueryDefinition } from "./coder/DNSPacket.ts";
 import { DNSPacket, QType } from "./coder/DNSPacket.ts";
 import { AAAARecord } from "./coder/records/AAAARecord.ts";
+import { ARecord } from "./coder/records/ARecord.ts";
+import { SRVRecord } from "./coder/records/SRVRecord.ts";
 import { FakeClock, settle } from "./fake-clock.helpers.ts";
 import { EVERY_ADDRESS, FakeKernel, FakeSocket } from "./fake-sockets.helpers.ts";
 import { InterfaceNotFoundError } from "./util/errors.ts";
@@ -827,33 +830,59 @@ describe("MDNSServer", () => {
   });
 
   describe("sendQueryBroadcast aggregation", () => {
-    // Whoever sends a query asks what the whole of it reached, however many packets that takes, so the results of every packet are handed on.
-    it("accumulates per-packet results across multiple split packets", async () => {
-      const server = makeBareServer();
-      const packetA = {} as DNSPacket;
-      const packetB = {} as DNSPacket;
-      const packetsSpy = mock.method(DNSPacket, "createDNSQueryPackets", () => [packetA, packetB]);
+    const hostname = "Kitchen.local.";
 
-      const perPacketResults: Map<DNSPacket, TimedSendResult[]> = new Map([
-        [packetA, [
-          { status: "fulfilled", interface: "eth0" },
-          { status: "rejected", interface: "eth1", reason: new Error("boom") },
-        ]],
-        [packetB, [
-          { status: "timeout", interface: "eth0" },
-          { status: "fulfilled", interface: "eth1" },
-        ]],
-      ]);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (server as any).sendOnAllNetworksForService = mock.fn((packet: DNSPacket) => Promise.resolve(perPacketResults.get(packet)!));
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const results = await (server as any).sendQueryBroadcast({} as any, {} as any);
-
-      assert.deepEqual(results, [ ...perPacketResults.get(packetA)!, ...perPacketResults.get(packetB)! ]);
-
-      packetsSpy.mock.restore();
+    // A probe for two names whose records take a packet each, and the addresses of the second so many that it takes up to the most octets a message may.
+    const probe = (addresses: number): DNSProbeQueryDefinition => ({
+      authorities: [
+        new SRVRecord("Kitchen._hap._tcp.local.", hostname, 4711),
+        ...Array.from({ length: addresses }, (_, index) => new ARecord(hostname, "10." + [ index >> 8, index & 0xff, 5 ].join("."))),
+      ],
+      questions: [ "Kitchen._hap._tcp.local.", hostname ].map(name => new Question(name, QType.ANY)),
     });
+
+    // A server that sends on the sockets given by handing each message to the function given.
+    function serverSending(names: string[], send: (name: string, message: Buffer) => Promise<TimedSendResult>): MDNSServer {
+      return Object.assign(makeBareServer(), { sendOnSocket: mock.fn(send), socketNamesFor: () => names });
+    }
+
+    /* Whoever sends a query asks what reached each network, however many packets the query takes. A network that heard some of them alone did not hear the query, so the
+     * first packet that did not leave there speaks for the socket.
+     */
+    it("gives one result for each socket, that of the first packet that did not leave on it", async () => {
+      const outcomes: Record<string, TimedSendResult[]> = {
+        eth0: [ { interface: "eth0", status: "fulfilled" }, { interface: "eth0", status: "timeout" } ],
+        eth1: [ { interface: "eth1", reason: new Error("boom"), status: "rejected" }, { interface: "eth1", status: "fulfilled" } ],
+        eth2: [ { interface: "eth2", status: "fulfilled" }, { interface: "eth2", status: "fulfilled" } ],
+        eth3: [ { interface: "eth3", reason: new Error("first"), status: "rejected" }, { interface: "eth3", reason: new Error("second"), status: "rejected" } ],
+      };
+      const sent: Record<string, number> = {};
+      const server = serverSending(Object.keys(outcomes), async name => outcomes[name][(sent[name] = (sent[name] ?? 0) + 1) - 1]);
+
+      assert.deepEqual(await server.sendQueryBroadcast(probe(100), {} as CiaoService),
+        [ outcomes.eth0[1], outcomes.eth1[0], outcomes.eth2[0], outcomes.eth3[0] ]);
+      assert.deepEqual(sent, { eth0: 2, eth1: 2, eth2: 2, eth3: 2 });
+    });
+
+    // RFC 6762 17: 9000 octets with the headers, 48 of them over IPv6. The packet for the hostname takes 31 octets and 16 for each address.
+    for (const [ addresses, octets, leaves ] of [ [ 557, 8943, true ], [ 558, 8959, false ] ] satisfies [number, number, boolean][]) {
+      it((leaves ? "sends each packet of a probe whose larger one takes " : "sends no packet of a probe one of which would take ") + octets + " octets", async () => {
+        const sent: number[] = [];
+        const server = serverSending([ "eth0", "eth0/6" ], async (name, message) => {
+          sent.push(message.length);
+          return { interface: name, status: "fulfilled" };
+        });
+        const send = (): Promise<TimedSendResult[]> => server.sendQueryBroadcast(probe(addresses), {} as CiaoService);
+
+        if (leaves) {
+          assert.equal((await send()).length, 2);
+          assert.deepEqual([ sent.length, Math.max(...sent) ], [ 4, octets ]);
+        } else {
+          assert.throws(send, /DNS cannot exceed the size of 9000 bytes even with IP Fragmentation!/);
+          assert.deepEqual(sent, []);
+        }
+      });
+    }
 
     it("propagates total socket failure rather than masking it as success", async () => {
       const server = makeBareServer();
@@ -953,7 +982,7 @@ describe("MDNSServer", () => {
       });
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const results: TimedSendResult[] = await (server as any).sendOnAllNetworksForService(packet, { advertisesOnInterface: () => true });
+      const results: TimedSendResult[] = await (server as any).sendOnAllNetworksForService([packet], { advertisesOnInterface: () => true });
 
       assert.equal(results.length, 1);
       assertRefused(results[0], /Not running/);

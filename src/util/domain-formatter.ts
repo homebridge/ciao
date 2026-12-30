@@ -3,7 +3,6 @@ import net from "net";
 import type { ServiceType } from "../CiaoService.ts";
 import { Protocol } from "../Protocol.ts";
 import { escapeLabel, splitLabels, splitRelativeName } from "./dns-labels.ts";
-import { getIPFromV4Mapped, isIPv4Mapped } from "./v4mapped.ts";
 
 /**
  * The most characters a service type may hold (RFC 6763 7.2), the limit every check of a type's length reads.
@@ -287,51 +286,6 @@ export function canonicalizeIPv6(address: string): string {
   const zoneStart = address.indexOf("%");
 
   return shortenIPv6(enlargeIPv6((zoneStart === -1? address: address.slice(0, zoneStart)).toLowerCase()));
-}
-
-export function formatReverseAddressPTRName(address: string): string {
-  if (net.isIPv4(address)) {
-    const split = address.split(".").reverse();
-
-    return split.join(".") + ".in-addr.arpa";
-  } 
-
-  if (!net.isIPv6(address)) {
-    throw new Error("Supplied illegal ip address format: " + address);
-  }
-
-  if (isIPv4Mapped(address)) {
-    return (getIPFromV4Mapped(address) as string).split(".").reverse().join(".") + ".in-addr.arpa";
-  }
-
-  address = enlargeIPv6(address).toUpperCase();
-
-  const nibbleSplit = address.replace(/:/g, "").split("").reverse();
-  assert(nibbleSplit.length === 32, "Encountered invalid ipv6 address length! " + nibbleSplit.length);
-
-  return nibbleSplit.join(".") + ".ip6.arpa";
-}
-
-export function ipAddressFromReversAddressName(name: string): string {
-  name = name.toLowerCase();
-
-  if (name.endsWith(".in-addr.arpa")) {
-    const split = name.replace(".in-addr.arpa", "").split(".").reverse();
-
-    return split.join(".");
-  } else if (name.endsWith(".ip6.arpa")) {
-    const split = name.replace(".ip6.arpa", "").split(".").reverse();
-    assert(split.length === 32, "Encountered illegal length for .ip6.arpa split!");
-
-    const parts: string[] = [];
-    for (let i = 0; i < split.length; i += 4) {
-      parts.push(split.slice(i, i + 4).join(""));
-    }
-
-    return shortenIPv6(parts.join(":"));
-  } else {
-    throw new Error("Supplied unknown reverse address name format: " + name);
-  }
 }
 
 export function getNetAddress(address: string, netmask: string): string {

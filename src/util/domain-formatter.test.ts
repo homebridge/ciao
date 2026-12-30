@@ -10,10 +10,8 @@ import {
   canonicalizeIPv6,
   enlargeIPv6,
   formatHostname,
-  formatReverseAddressPTRName,
   getNetAddress,
   ipv4ToNumber,
-  ipAddressFromReversAddressName,
   parseFQDN,
   removeTLD,
   shortenIPv6,
@@ -273,54 +271,6 @@ describe("domain-formatter", () => {
         assert.equal(new AAAARecord("host.local.", spelling).getRawData().toString("hex"), hex);
       });
     }
-  });
-
-  describe("formatReverseAddressPTRName", () => {
-    it("should format ipv4", () => {
-      assert.equal(formatReverseAddressPTRName("192.168.1.23"), "23.1.168.192.in-addr.arpa");
-    });
-
-    it("should format ipv6", () => {
-      // link-local
-      assert.equal(formatReverseAddressPTRName("fe80::72ee:50ff:fe63:d1a0"), "0.A.1.D.3.6.E.F.F.F.0.5.E.E.2.7.0.0.0.0.0.0.0.0.0.0.0.0.0.8.E.F.ip6.arpa");
-      // loopback
-      assert.equal(formatReverseAddressPTRName("::1"), "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa");
-      // routable
-      assert.equal(formatReverseAddressPTRName("2001:db8::ff00:42:8329"), "9.2.3.8.2.4.0.0.0.0.F.F.0.0.0.0.0.0.0.0.0.0.0.0.8.B.D.0.1.0.0.2.ip6.arpa");
-    });
-
-    it("should catch illegal ip address format", () => {
-      assert.throws(() => formatReverseAddressPTRName("192.168.1"), /Supplied illegal ip address format: 192\.168\.1/);
-    });
-
-    // Every canonical text names a reverse address, read from the address's bytes: an IPv4-mapped address the in-addr.arpa name of the IPv4 address it
-    // carries, and any other the ip6.arpa name of its 32 nibbles.
-    for (const [ spelling, hex ] of addressBytes) {
-      it(`should name the reverse address of the canonical text of ${spelling}`, () => {
-        const bytes = Buffer.from(hex, "hex");
-        const expected = hex.startsWith("00000000000000000000ffff")
-          ? [...bytes.subarray(12)].reverse().join(".") + ".in-addr.arpa"
-          : hex.toUpperCase().split("").reverse().join(".") + ".ip6.arpa";
-
-        assert.equal(formatReverseAddressPTRName(canonicalizeIPv6(spelling)), expected);
-      });
-    }
-  });
-
-  describe("ipAddressFromReversAddressName", () => {
-    it("should parse ipv4 query", () => {
-      assert.equal(ipAddressFromReversAddressName("23.1.168.192.in-addr.arpa"), "192.168.1.23");
-    });
-
-    it("should parse ipv6 query", () => {
-      assert.equal(ipAddressFromReversAddressName("0.A.1.D.3.6.E.F.F.F.0.5.E.E.2.7.0.0.0.0.0.0.0.0.0.0.0.0.0.8.E.F.ip6.arpa"), "fe80::72ee:50ff:fe63:d1a0");
-      assert.equal(ipAddressFromReversAddressName("1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa"), "::1");
-      assert.equal(ipAddressFromReversAddressName("9.2.3.8.2.4.0.0.0.0.F.F.0.0.0.0.0.0.0.0.0.0.0.0.8.B.D.0.1.0.0.2.ip6.arpa"), "2001:db8::ff00:42:8329");
-    });
-
-    it("should catch illegal ip address format", () => {
-      assert.throws(() => ipAddressFromReversAddressName("192.168.1"), /Supplied unknown reverse address name format: 192\.168\.1/);
-    });
   });
 
   describe("getNetAddress", () => {

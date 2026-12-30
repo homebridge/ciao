@@ -49,13 +49,14 @@ function makeQueryResponder(options: Partial<ServiceOptions> = {}, addresses: Pa
   const responder = Object.create(Responder.prototype) as QueryResponder;
 
   Object.assign(responder, {
+    advertisements: new Map(),
     announcedServices: new Map(),
-    currentProber: undefined,
+    bound: Promise.resolve(),
     delayedMulticastResponses: [],
     departures: 0,
+    failedAttempts: new Map(),
     ignoreUnicastResponseFlag: undefined,
     pendingUpdates: new Map(),
-    promiseChain: Promise.resolve(),
     server: {
       reachedNetwork,
       send: async () => ({ interface: "en0", status: "fulfilled" }),
@@ -65,7 +66,6 @@ function makeQueryResponder(options: Partial<ServiceOptions> = {}, addresses: Pa
     },
     servicePointer: new Map(),
     servicesWithRecordsOut: new Map(),
-    shutdownController: new AbortController(),
     truncatedQueries: new Map(),
   });
 

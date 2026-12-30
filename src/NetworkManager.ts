@@ -42,6 +42,8 @@ export interface NetworkInterface {
   mac: MacAddress;
   // The number the host knows the interface by, which an interface made again under the same name does not keep. Not every host tells it for every interface.
   index?: number;
+  // How often the link of the interface came back so far, as Linux counts it. No other platform tells.
+  linkReturns?: number;
 
   // one of ipv4 or ipv6 will be present, most of the time even both
   ipv4?: IPv4Address;
@@ -87,8 +89,8 @@ export interface InterfaceChange {
   name: InterfaceName;
 
   /**
-   * Set when the interface may not be the one that was there before, whatever its addresses say: the host made it again under its name, or the host slept and its
-   * link may have changed meanwhile. What was joined on it before is not to be relied on.
+   * Set when the interface may not be the one that was there before, whatever its addresses say: the host made it again under its name, its link went and came
+   * back, or the host slept and its link may have changed meanwhile. What was joined on it before is not to be relied on.
    */
   madeAgain?: true;
 
@@ -410,9 +412,16 @@ export class NetworkManager extends EventEmitter {
         if (currentInterface.index !== undefined) {
           networkInterface.index ??= currentInterface.index;
         }
+        if (currentInterface.linkReturns !== undefined) {
+          networkInterface.linkReturns ??= currentInterface.linkReturns;
+        }
 
         const madeAgain = stoodStill || currentInterface.mac !== networkInterface.mac
-          || (currentInterface.index !== undefined && currentInterface.index !== networkInterface.index);
+          || (currentInterface.index !== undefined && currentInterface.index !== networkInterface.index)
+          // A count that moved tells of a link that went and came back since the last check. The interface may be on another network since, or another host may have
+          // taken a name of ours, so it counts as a link change of RFC 6762 8. It is the count of the returns alone, as Linux can list an interface for up to a
+          // second after its link went, and a probe sent there in that second would be dropped and read as sent.
+          || (currentInterface.linkReturns !== undefined && currentInterface.linkReturns !== networkInterface.linkReturns);
 
         if (madeAgain || !isDeepStrictEqual(currentInterface, networkInterface)) {
           // indeed the interface changed
@@ -571,7 +580,7 @@ export class NetworkManager extends EventEmitter {
           }
 
           // The operating system's text is canonicalized once, here, so the unique-local test below and the interface map's fields read the RFC 5952 text
-          // every AAAA record carries, and the service's own records, the reverse-address map keyed by them and a received record compare as strings.
+          // every AAAA record carries, and the service's own records and a received record compare as strings.
           const canonicalInfo = { ...info, address: canonicalizeIPv6(info.address) };
 
           if (canonicalInfo.scopeid && !ipv6Info) { // we only care about non zero scope (aka link-local ipv6)
@@ -609,6 +618,12 @@ export class NetworkManager extends EventEmitter {
 
       if (index !== undefined) {
         networkInterface.index = index;
+      }
+
+      const linkReturns = NetworkManager.numberOf(name, "carrier_up_count");
+
+      if (linkReturns !== undefined) {
+        networkInterface.linkReturns = linkReturns;
       }
 
       if (ipv4Info) {
@@ -652,16 +667,28 @@ export class NetworkManager extends EventEmitter {
     return [ name, ...labels ].flatMap(listed => networkInterfaces[listed] ?? []);
   }
 
+  // A number that Linux gives of an interface in a file of its own. There is none elsewhere, nor where the file cannot be read: the interface can have gone since
+  // its addresses were read, and a container can be without the file.
+  private static numberOf(name: InterfaceName, file: "carrier_up_count" | "ifindex"): number | undefined {
+    if (os.platform() !== "linux") {
+      return undefined;
+    }
+
+    try {
+      return Number(fs.readFileSync("/sys/class/net/" + name + "/" + file, "utf8"));
+    } catch (error) {
+      return undefined;
+    }
+  }
+
   /* The number the host knows an interface by. Linux gives it for every interface, in a file. Elsewhere, and where that file cannot be read, it is the scope id of a
    * link-local IPv6 address, the one kind of address that has any. It says which interface this is and not what is published, so it is read where IPv6 is excluded too.
    */
   private static indexOf(name: InterfaceName, infos: NetworkInterfaceInfo[]): number | undefined {
-    if (os.platform() === "linux") {
-      try {
-        return Number(fs.readFileSync("/sys/class/net/" + name + "/ifindex", "utf8"));
-      } catch (error) {
-        // The interface can have gone since its addresses were read, and a container can be without the file.
-      }
+    const index = NetworkManager.numberOf(name, "ifindex");
+
+    if (index !== undefined) {
+      return index;
     }
 
     for (const info of infos) {

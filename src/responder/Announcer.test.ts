@@ -5,17 +5,16 @@ import { Announcer } from "./Announcer.ts";
 import { CiaoService, ServiceState } from "../CiaoService.ts";
 import { dnsTypeToString } from "../coder/dns-string-utils.ts";
 import { DNSPacket, RType } from "../coder/DNSPacket.ts";
-import { AAAARecord } from "../coder/records/AAAARecord.ts";
 import type { NSECRecord } from "../coder/records/NSECRecord.ts";
 import type { ResourceRecord } from "../coder/ResourceRecord.ts";
 import type { SendResult } from "../MDNSServer.ts";
-import type { NetworkInterface, NetworkManager } from "../NetworkManager.ts";
+import type { InterfaceName, NetworkInterface, NetworkManager } from "../NetworkManager.ts";
 import { InterfaceNotFoundError } from "../util/errors.ts";
 import { FakeClock } from "../fake-clock.helpers.ts";
 import { reachedNetwork } from "../fake-sockets.helpers.ts";
 
 describe("Announcer", () => {
-  describe("sendResponseAddingAddressRecords - sync throw handling", () => {
+  describe("sendOnEachInterface - sync throw handling", () => {
     beforeEach(() => {
       // The function builds a DNSPacket via createDNSResponsePacketsFromRRSet
       // which validates record shapes. We don't care about the packet content
@@ -42,25 +41,8 @@ describe("Announcer", () => {
         }),
       };
 
-      // Minimal nsec stand-ins — the function only reads/writes .ttl on these
-      // when goodbye=true, so plain objects are fine for goodbye=false.
-      const nsec = { ttl: 120 };
-      const serviceNsec = { ttl: 120 };
-
-      const service = {
-        advertisesOnInterface: () => true,
-        aRecord: () => undefined,
-        aaaaRecord: () => undefined,
-        aaaaRoutableRecord: () => undefined,
-        aaaaUniqueLocalRecord: () => undefined,
-        addressNSECRecord: () => nsec,
-        serviceNSECRecord: () => serviceNsec,
-      };
-
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const results = await (Announcer as any).sendResponseAddingAddressRecords(
-        server, service, [], false,
-      );
+      const results = await (Announcer as any).sendOnEachInterface(server, {}, () => ({ answers: [{} as ResourceRecord] }));
 
       assert.equal(server.send.mock.callCount(), 1);
       assert.equal(results.length, 1);
@@ -82,25 +64,13 @@ describe("Announcer", () => {
           throw new InterfaceNotFoundError("socket gone");
         },
       };
-      const nsec = { ttl: 120 };
-      const service = {
-        advertisesOnInterface: () => true,
-        aRecord: () => undefined,
-        aaaaRecord: () => undefined,
-        aaaaRoutableRecord: () => undefined,
-        aaaaUniqueLocalRecord: () => undefined,
-        addressNSECRecord: () => nsec,
-        serviceNSECRecord: () => nsec,
-      };
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      assert.doesNotThrow(() => (Announcer as any).sendResponseAddingAddressRecords(
-        server, service, [], false,
-      ));
+      assert.doesNotThrow(() => (Announcer as any).sendOnEachInterface(server, {}, () => ({ answers: [{} as ResourceRecord] })));
     });
   });
 
-  describe("sendResponseAddingAddressRecords - send timeout", () => {
+  describe("sendOnEachInterface - send timeout", () => {
     afterEach(() => {
       mock.reset();
     });
@@ -120,7 +90,7 @@ describe("Announcer", () => {
       service.rebuildServiceRecords();
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const results = await (Announcer as any).sendResponseAddingAddressRecords(server, service, [service.srvRecord()], false);
+      const results = await (Announcer as any).sendOnEachInterface(server, service, () => ({ answers: [service.srvRecord()] }));
 
       assert.deepEqual(results, [{ status: "fulfilled", interface: "eth0" }]);
       assert.equal(clock.timerCount, 0);
@@ -154,6 +124,29 @@ describe("Announcer", () => {
 
       assert.doesNotThrow(() => clock.advance(0));
       assert.equal(await outcome, "The records could not be encoded.");
+      assert.equal(server.send.mock.callCount(), 0);
+    });
+  });
+
+  describe("a goodbye whose packets cannot be built", () => {
+    afterEach(() => {
+      mock.reset();
+    });
+
+    // A goodbye is built in the call that withdraws the service, where a throw that escapes reaches whoever made that call.
+    it("rejects with the reason and does not throw at whoever withdraws the service", async () => {
+      const service = new CiaoService({ getInterfaceMap: () => new Map() } as unknown as NetworkManager, { name: "Kitchen", port: 4711, type: "hap" });
+      const server = { reachedNetwork, send: mock.fn(), socketNamesFor: () => ["eth0"] };
+
+      service.rebuildServiceRecords();
+      mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => {
+        throw new Error("The records could not be encoded.");
+      });
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const goodbye = new Announcer(server as any, service, { goodbye: new Set([service.getLowerCasedFQDN()]), repetitions: 1 }).announce();
+
+      await assert.rejects(goodbye, { message: "The records could not be encoded." });
       assert.equal(server.send.mock.callCount(), 0);
     });
   });
@@ -210,7 +203,7 @@ describe("Announcer", () => {
     });
 
     it("sends its goodbye in as many packets, with every ttl at zero", async () => {
-      const { sent } = announce({ goodbye: true, repetitions: 1 });
+      const { sent } = announce({ goodbye: new Set([ "kitchen._hap._tcp.local.", "kitchen.local." ]), repetitions: 1 });
 
       await clock.advanceWithJobs(1000);
       assert.deepEqual(sent, [ "eth0", "eth0/6" ].flatMap(name => [ "PTR SRV | ", "TXT | ", "A AAAA | NSEC NSEC" ].map(packet => [ 0, name, "goodbye " + packet ])));
@@ -274,111 +267,88 @@ describe("Announcer", () => {
     });
   });
 
-  describe("goodbye keeping the address records (#20)", () => {
-    function sentRecords(keepAddressRecords: boolean) {
-      const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => [{} as DNSPacket]);
+  describe("the records an announcer states", () => {
+    const KITCHEN = "kitchen._hap._tcp.local.";
+    const HOSTNAME = "kitchen.local.";
+    let clock: FakeClock;
+
+    beforeEach(() => {
+      clock = new FakeClock();
+    });
+
+    afterEach(() => {
+      mock.reset();
+    });
+
+    // What leaves for a service with one subtype on the interfaces given, by the sockets given or one for each: where each packet does, and the types of its answers and
+    // of its additionals.
+    async function sentOn(interfaces: Record<string, Partial<NetworkInterface>>, options: AnnouncerOptions, sockets = Object.keys(interfaces)):
+    Promise<{ on: InterfaceName[]; packets: DNSPacket[]; types: string[] }> {
+      const present = Object.entries(interfaces).map(([ name, addresses ]): NetworkInterface => ({ name, loopback: false, mac: "00:00:5e:00:53:01", ...addresses }));
+      const networkManager = { getInterfaceMap: () => new Map(present.map(each => [ each.name, each ])) } as unknown as NetworkManager;
+      const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, subtypes: ["x"], type: "hap" });
+      const on: InterfaceName[] = [];
+      const packets: DNSPacket[] = [];
       const server = {
         reachedNetwork,
-        socketNamesFor: () => ["eth0"],
-        send: mock.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0" })),
-      };
-      const aRecord = { ttl: 120 } as ResourceRecord;
-      const nsec = { ttl: 120 } as ResourceRecord;
-      const serviceNsec = { ttl: 120 } as ResourceRecord;
-      const service = {
-        advertisesOnInterface: () => true,
-        aRecord: () => aRecord,
-        aaaaRecord: () => undefined,
-        aaaaRoutableRecord: () => undefined,
-        aaaaUniqueLocalRecord: () => undefined,
-        addressNSECRecord: () => nsec,
-        serviceNSECRecord: () => serviceNsec,
+        socketNamesFor: () => sockets,
+        send: async (packet: DNSPacket, socket: InterfaceName): Promise<SendResult> => {
+          on.push(socket);
+          packets.push(packet);
+          return { interface: socket, status: "fulfilled" };
+        },
       };
 
+      service.rebuildServiceRecords();
+      service.serviceState = ServiceState.ANNOUNCING;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (Announcer as any).sendResponseAddingAddressRecords(server, service, [], true, keepAddressRecords);
-      const rrSet = packetSpy.mock.calls[0].arguments[0]!;
-      packetSpy.mock.restore();
-      return { rrSet, aRecord, nsec, serviceNsec };
+      const outcome = new Announcer(server as any, service, { repetitions: 1, ...options }).announce();
+
+      await clock.advanceWithJobs(1);
+      await outcome;
+
+      return {
+        on,
+        packets,
+        types: packets.map(packet => [ packet.answers, packet.additionals ]
+          .map(section => [...section.values()].map(({ type }) => dnsTypeToString(type)).join(" ")).join(" | ")),
+      };
     }
 
-    it("withdraws the address records when no other service uses the hostname", () => {
-      const { rrSet, aRecord, nsec } = sentRecords(false);
-      assert.ok(rrSet.answers.includes(aRecord));
-      assert.ok(rrSet.additionals!.includes(nsec));
-      assert.equal(aRecord.ttl, 0);
-    });
+    // The names of the sockets include each interface's IPv6 socket, "<name>/6", while the service's address records are keyed by the interface's own name.
+    for (const socket of [ "eth0", "eth0/6" ]) {
+      it("are all of the service's for an announcement on " + socket + ", with the addresses of its interface", async () => {
+        const { types } = await sentOn({ eth0: { ipv4: "192.0.2.1", ipv6: "fe80::1" } }, {}, [socket]);
 
-    it("leaves the address records alone when another service still uses the hostname", () => {
-      const { rrSet, aRecord, nsec, serviceNsec } = sentRecords(true);
-      assert.ok(!rrSet.answers.includes(aRecord));
-      assert.ok(!rrSet.additionals!.includes(nsec));
-      assert.ok(rrSet.additionals!.includes(serviceNsec));
-    });
-  });
+        assert.deepEqual(types, ["PTR PTR SRV TXT PTR A AAAA | NSEC NSEC"]);
+      });
 
-  describe("sendResponseAddingAddressRecords - IPv6 socket", () => {
-    // The names of the sockets include each interface's IPv6 socket, "<name>/6", while the
-    // service's address records are keyed by the interface's own name.
-    it("adds the interface's address records to an announcement on its IPv6 socket", async () => {
-      const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => [{} as DNSPacket]);
-      const aaaaRecord = new AAAARecord("host.local.", "fe80::1");
-      const server = {
-        reachedNetwork,
-        socketNamesFor: () => ["eth0/6"],
-        send: mock.fn(() => Promise.resolve({ status: "fulfilled", interface: "eth0/6" })),
-      };
-      const nsec = { ttl: 120 };
-      const service = {
-        advertisesOnInterface: () => true,
-        aRecord: () => undefined,
-        aaaaRecord: (name: string) => name === "eth0" ? aaaaRecord : undefined,
-        aaaaRoutableRecord: () => undefined,
-        aaaaUniqueLocalRecord: () => undefined,
-        addressNSECRecord: () => nsec,
-        serviceNSECRecord: () => nsec,
-      };
+      it("hold an NSEC record of the address types of that interface alone, for an announcement on " + socket, async () => {
+        const { packets } = await sentOn({ eth0: { ipv4: "192.0.2.1" } }, {}, [socket]);
+        const addressNSEC = [...packets[0].additionals.values()].find(record => record.getLowerCasedName() === HOSTNAME) as NSECRecord | undefined;
 
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        await (Announcer as any).sendResponseAddingAddressRecords(server, service, [], false);
-
-        assert.equal(packetSpy.mock.callCount(), 1);
-        assert.ok(packetSpy.mock.calls[0].arguments[0]!.answers.includes(aaaaRecord));
-      } finally {
-        packetSpy.mock.restore();
-      }
-    });
-  });
-
-  describe("sendResponseAddingAddressRecords - address NSEC", () => {
-    // An announcement's address NSEC lists the address types of the interface it goes out on, on either of that interface's sockets.
-    for (const name of ["eth0", "eth0/6"]) {
-      it(`lists only the address types of the interface an announcement on ${name} goes out on`, async () => {
-        const packetSpy = mock.method(DNSPacket, "createDNSResponsePacketsFromRRSet", () => [{} as DNSPacket]);
-        const eth0: NetworkInterface = { name: "eth0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1" };
-        const networkManager = { getInterfaceMap: () => new Map([[ eth0.name, eth0 ]]) } as unknown as NetworkManager;
-        const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, type: "hap" });
-        const server = {
-          reachedNetwork,
-          socketNamesFor: () => [name],
-          send: mock.fn(() => Promise.resolve({ status: "fulfilled", interface: name })),
-        };
-
-        service.rebuildServiceRecords();
-
-        try {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          await (Announcer as any).sendResponseAddingAddressRecords(server, service, [], false);
-
-          const additionals: ResourceRecord[] = packetSpy.mock.calls[0].arguments[0]!.additionals ?? [];
-          const addressNSEC = additionals.find(record => record.name === service.getHostname()) as NSECRecord | undefined;
-
-          assert.deepEqual(addressNSEC?.rrTypeWindows.flatMap(window => window.rrtypes), [RType.A]);
-        } finally {
-          packetSpy.mock.restore();
-        }
+        assert.deepEqual(addressNSEC?.rrTypeWindows.flatMap(window => window.rrtypes), [RType.A]);
       });
     }
+
+    // The pointer to the type is not among them, as the other services of the type need it (RFC 6763 9).
+    for (const [ what, names, expected ] of [
+      [ "both names", [ KITCHEN, HOSTNAME ], "PTR PTR SRV TXT A AAAA | NSEC NSEC" ],
+      [ "the instance name alone, whose addresses another service still needs (#20)", [KITCHEN], "PTR PTR SRV TXT | NSEC" ],
+      [ "the hostname alone", [HOSTNAME], "A AAAA | NSEC" ],
+    ] satisfies [string, string[], string][]) {
+      it("are those under the names it withdraws, each with a ttl of zero, for a goodbye for " + what, async () => {
+        const { packets, types } = await sentOn({ eth0: { ipv4: "192.0.2.1", ipv6: "fe80::1" } }, { goodbye: new Set(names) });
+
+        assert.deepEqual(types, [expected]);
+        assert.ok([ ...packets[0].answers.values(), ...packets[0].additionals.values() ].every(({ ttl }) => ttl === 0));
+      });
+    }
+
+    it("are none for a goodbye for the hostname alone on an interface the service has no address on, which sends no packet there and goes on to the next", async () => {
+      const { on, types } = await sentOn({ eth0: {}, eth1: { ipv4: "198.51.100.1" } }, { goodbye: new Set([HOSTNAME]) });
+
+      assert.deepEqual([ on, types ], [ ["eth1"], ["A | NSEC"] ]);
+    });
   });
 });

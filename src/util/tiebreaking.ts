@@ -64,24 +64,26 @@ export const TiebreakingResult = {
 export type TiebreakingResult = typeof TiebreakingResult[keyof typeof TiebreakingResult];
 
 /**
- * Runs the tiebreaking algorithm to resolve the race condition of simultaneous probing.
- * The input sets MUST already be sorted.
+ * Runs the tiebreaking algorithm to resolve the race condition of simultaneous probing. Both sets are sorted here, as RFC 6762 8.2.1 compares them in that order
+ * and a packet can hold its records in any.
  *
- * @param {ResourceRecord[]} host - sorted list of records the host wants to publish
- * @param {ResourceRecord[]} opponent - sorted list of records the opponent wants to publish
+ * @param {ResourceRecord[]} host - list of records the host wants to publish
+ * @param {ResourceRecord[]} opponent - list of records the opponent wants to publish
  * @returns the result {@see TiebreakingResult} of the tiebreaking algorithm
  */
 export function runTiebreaking(host: ResourceRecord[], opponent: ResourceRecord[]): TiebreakingResult {
-  const maxLength = Math.max(host.length, opponent.length);
+  const ours = host.toSorted(rrComparator);
+  const theirs = opponent.toSorted(rrComparator);
+  const maxLength = Math.max(ours.length, theirs.length);
 
   for (let i = 0; i < maxLength; i++) {
-    if (i >= host.length && i < opponent.length) { // host runs out of records and opponent still has some
+    if (i >= ours.length && i < theirs.length) { // host runs out of records and opponent still has some
       return TiebreakingResult.OPPONENT; // opponent wins
-    } else if (i >= opponent.length && i < host.length) { // opponent runs out of records and host still has some
+    } else if (i >= theirs.length && i < ours.length) { // opponent runs out of records and host still has some
       return TiebreakingResult.HOST; // host wins
     }
 
-    const recordComparison = rrComparator(host[i], opponent[i]);
+    const recordComparison = rrComparator(ours[i], theirs[i]);
     if (recordComparison !== 0) {
       return recordComparison as TiebreakingResult;
     }

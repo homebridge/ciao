@@ -5,6 +5,7 @@ import { CiaoService, InternalServiceEvent, ServiceState } from "./CiaoService.t
 import { Responder } from "./Responder.ts";
 import type { NetworkManager } from "./NetworkManager.ts";
 import { Announcer } from "./responder/Announcer.ts";
+import { ConflictRate } from "./responder/ConflictRate.ts";
 import { FakeClock } from "./fake-clock.helpers.ts";
 import { reachedNetwork } from "./fake-sockets.helpers.ts";
 
@@ -17,19 +18,20 @@ interface FakeResponderInternal {
     socketNamesFor: () => string[];
     send: Mock<() => Promise<{ status: string; interface: string }>>;
   };
-  promiseChain: Promise<void>;
-  shutdownController: AbortController;
+  bound: Promise<void>;
+  advertisements: Map<CiaoService, unknown>;
+  conflictRate: ConflictRate;
   servicePointer: Map<string, string[]>;
   announcedServices: Map<string, CiaoService>;
   departures: number;
+  failedAttempts: Map<CiaoService, unknown>;
   pendingUpdates: Map<CiaoService, unknown>;
   servicesWithRecordsOut: Map<CiaoService, unknown>;
   getAnnouncedServices: () => IterableIterator<CiaoService>;
-  probe?: (service: CiaoService) => Promise<void>;
 }
 
 interface FakeResponderFacade {
-  advertiseService: (service: CiaoService, callback: (error?: Error | undefined) => void) => Promise<void>;
+  advertiseService: (service: CiaoService, callback: (error?: Error | undefined) => void) => void;
   unpublishService: (service: CiaoService) => Promise<void>;
 }
 
@@ -43,11 +45,13 @@ function makeFakeResponder() {
 
   const responder = Object.create(Responder.prototype) as unknown as FakeResponderInternal;
   responder.server = server;
-  responder.promiseChain = Promise.resolve();
-  responder.shutdownController = new AbortController();
+  responder.bound = Promise.resolve();
+  responder.advertisements = new Map();
+  responder.conflictRate = new ConflictRate();
   responder.servicePointer = new Map();
   responder.announcedServices = new Map();
   responder.departures = 0;
+  responder.failedAttempts = new Map();
   responder.pendingUpdates = new Map();
   responder.servicesWithRecordsOut = new Map();
   responder.getAnnouncedServices = () => responder.announcedServices.values();
@@ -123,34 +127,21 @@ describe("immediate advertise()/destroy() lifecycle race", () => {
   });
 
   it("does not announce when destroy lands after probing has started", async () => {
-    const { responder } = makeFakeResponder();
+    const { responder, server } = makeFakeResponder();
     const service = makeService();
     wire(responder, service);
 
-    let finishProbe: () => void = () => {
-      throw new Error("probe did not start");
-    };
-    const probePromise = new Promise<void>(resolve => {
-      finishProbe = resolve;
-    });
-    const probe = mock.fn((probingService: CiaoService) => {
-      probingService.serviceState = ServiceState.PROBING;
-      return probePromise.then(() => {
-        probingService.serviceState = ServiceState.PROBED;
-      });
-    });
-    responder.probe = probe;
-
     const advertisePromise = service.advertise();
     await flush();
+    await advance(250);
 
-    assert.equal(probe.mock.callCount(), 1);
+    assert.equal(server.sendQueryBroadcast.mock.callCount(), 1);
     assert.equal(service.serviceState, ServiceState.PROBING);
 
     await service.destroy();
-    finishProbe();
-    await flush();
+    await advance(5000);
 
+    assert.equal(server.sendQueryBroadcast.mock.callCount(), 1);
     assert.equal(await advertisePromise, undefined);
     assert.equal(announceSpy.mock.callCount(), 0);
     assert.equal(service.serviceState, ServiceState.UNANNOUNCED);

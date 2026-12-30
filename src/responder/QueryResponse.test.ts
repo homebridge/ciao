@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import type { RClass } from "../coder/DNSPacket.ts";
 import type { ResourceRecord } from "../coder/ResourceRecord.ts";
+import { ARecord } from "../coder/records/ARecord.ts";
 import { PTRRecord } from "../coder/records/PTRRecord.ts";
 import { SRVRecord } from "../coder/records/SRVRecord.ts";
 import { TXTRecord } from "../coder/records/TXTRecord.ts";
@@ -43,11 +45,25 @@ describe("QueryResponse", () => {
       assert.equal(response.addAnswer(new TXTRecord("Kitchen._hap._tcp.local.", [Buffer.from("a=2")], true)), true);
     });
 
-    it("still sends an answer the querier knows with half its ttl or less", () => {
-      const response = new QueryResponse(knownAnswers(new PTRRecord("_HAP._tcp.local.", "Kitchen._hap._tcp.local.", false, 2250)));
+    it("still sends an answer whose data the querier lists under another name or in another class", () => {
+      // The class CHAOS of RFC 1035 3.2.4, in which ciao sends nothing.
+      const chaos: number = 3;
+      const record = new ARecord("Kitchen.local.", "192.0.2.5", true);
+      const response = new QueryResponse(knownAnswers(
+        new ARecord("other.local.", "192.0.2.5", true),
+        new ARecord({ ...record, class: chaos as RClass }, "192.0.2.5"),
+      ));
 
-      assert.equal(response.addAnswer(new PTRRecord("_hap._tcp.local.", "Kitchen._hap._tcp.local.")), true);
+      assert.equal(response.addAnswer(record), true);
     });
+
+    for (const [ ttl, sent ] of [ [ 2250, false ], [ 2249, true ] ] satisfies [number, boolean][]) {
+      it((sent ? "still sends" : "leaves out") + " an answer the querier knows with " + (sent ? "a second less than" : "exactly") + " half its ttl", () => {
+        const response = new QueryResponse(knownAnswers(new PTRRecord("_HAP._tcp.local.", "Kitchen._hap._tcp.local.", false, ttl)));
+
+        assert.equal(response.addAnswer(new PTRRecord("_hap._tcp.local.", "Kitchen._hap._tcp.local.")), sent);
+      });
+    }
   });
 
   describe("additionals", () => {

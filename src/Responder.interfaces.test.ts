@@ -342,23 +342,68 @@ describe("Responder, on a host with more than one interface", () => {
     assert.deepEqual(await answersTo(question => kernel.direct(question, { address: "203.0.113.9" }, "127.0.0.1"), true), []);
   });
 
-  it("keeps a service's name against responses sent directly to the host from off its networks, and gives it up to a neighbor's, on Linux (RFC 6762 11)", async () => {
-    const service = await startAnnounced("linux", [ lo, eth0, docker0 ]);
-    const claim = new DNSPacket({ answers: [new SRVRecord(service.getFQDN(), "other.local.", 9999, true)], type: PacketType.RESPONSE }).encode();
-    const names: string[] = [];
-    // Makes the claim until well past the probes that one on the name of an announced service brings about.
-    const claimFrom = async (address: string): Promise<void> => {
-      for (let claims = 0; claims < 50; claims++) {
-        kernel.direct(claim, { address }, "192.0.2.5");
+  // Has a host send a response to the address of eth0 that holds an SRV record of the service's name, with the hostname, the port and the ttl given.
+  function respondDirectly(address: string, hostname: string, port: number, ttl = 120): void {
+    const response = new DNSPacket({ answers: [new SRVRecord("Kitchen._hap._tcp.local.", hostname, port, true, ttl)], type: PacketType.RESPONSE });
+
+    kernel.direct(response.encode(), { address }, "192.0.2.5");
+  }
+
+  /* A response sent to one host answers what that host asked, which an announced service did not (RFC 6762 6). No other host hears it either, so none of them loses a
+   * record of ours to it. Only a socket that hears nothing but direct packets can tell, and there are those on Linux alone: on macOS a direct packet goes to the socket
+   * bound first, where it reads as one sent to the group. The loopback's own drops what comes from off the host, so here that comes last.
+   */
+  for (const [ delivery, address, name ] of [
+    [ "linux", "198.18.0.9", undefined ], [ "linux", "192.0.2.9", undefined ], [ "macos", "192.0.2.9", "Kitchen (2)" ],
+  ] satisfies [Delivery, string, string | undefined][]) {
+    it("has an announced service " + (name ? "give way to" : "take no notice of") + " responses " + address + " sends to the host alone (" + delivery + ")", async () => {
+      const service = await startAnnounced(delivery, [ eth0, docker0, lo ]);
+      const names: string[] = [];
+
+      service.on(ServiceEvent.NAME_CHANGED, name => names.push(name));
+      // The other host claims the name, and says with a ttl of zero that the service's own record is given up, until well past the probes that a claim brings about.
+      for (let responses = 0; responses < 50; responses++) {
+        respondDirectly(address, "other.local.", 9999);
+        respondDirectly(address, "Kitchen.local.", 4711, 0);
         await clock.advanceWithJobs(100);
       }
-    };
+      assert.deepEqual([ names, probes > 0, answers.length > 0 ], name ? [ [name], true, true ] : [ [], false, false ]);
+    });
+  }
 
-    service.on(ServiceEvent.NAME_CHANGED, name => names.push(name));
-    await claimFrom("198.18.0.9");
-    assert.deepEqual([ names, probes ], [ [], 0 ]);
-    await claimFrom("192.0.2.9");
-    assert.deepEqual(names, ["Kitchen (2)"]);
+  it("has an announced service take no notice of a response sent to the link-local address of the host alone, on Linux", async () => {
+    const service = await startAnnounced("linux", [ eth0, docker0, lo ], { advertiseIpv6: true });
+    const claim = new DNSPacket({ answers: [new SRVRecord(service.getFQDN(), "other.local.", 9999, true)], type: PacketType.RESPONSE });
+
+    kernel.direct(claim.encode(), { address: "fe80::9" }, "fe80::5%eth0");
+    await clock.advanceWithJobs(10000);
+    assert.deepEqual([ probes, answers.length, service.serviceState ], [ 0, 0, ServiceState.ANNOUNCED ]);
+  });
+
+  // A probe asks, so a neighbor's direct response is an answer to it. One from off the networks of the host is dropped ahead of the service (RFC 6762 11).
+  for (const [ address, name ] of [ [ "192.0.2.9", "Kitchen (2)" ], [ "198.18.0.9", "Kitchen" ] ]) {
+    it("has a service being probed end up as " + name + " when " + address + " claims its name in a response sent to the host alone, on Linux", async () => {
+      const service = startHost("linux", [ lo, eth0, docker0 ]).createService({ name: "Kitchen", port: 4711, type: "hap" });
+
+      void service.advertise();
+      await clock.advanceWithJobs(100);
+      respondDirectly(address, "other.local.", 9999);
+      await clock.advanceWithJobs(1100);
+      respondDirectly(address, "other.local.", 9999);
+      await clock.advanceWithJobs(10000);
+      assert.deepEqual([ service.getFQDN(), service.serviceState ], [ name + "._hap._tcp.local.", ServiceState.ANNOUNCED ]);
+    });
+  }
+
+  // macOS and Windows hand on a direct response as one sent to the group, so it has the same second chance on every platform. A query goes out on each interface.
+  it("has a service being probed wait a second and keep its name when a neighbor claims it once in a response sent to the host alone, on Linux", async () => {
+    const service = startHost("linux", [ lo, eth0, docker0 ]).createService({ name: "Kitchen", port: 4711, type: "hap" });
+
+    void service.advertise();
+    await clock.advanceWithJobs(100);
+    respondDirectly("192.0.2.9", "other.local.", 9999);
+    await clock.advanceWithJobs(10000);
+    assert.deepEqual([ service.getFQDN(), service.serviceState, probes ], [ "Kitchen._hap._tcp.local.", ServiceState.ANNOUNCED, 4 * 3 ]);
   });
 
   it("answers no direct question from the network of an interface it has no socket on, and prints nothing, on Linux", async () => {
@@ -463,6 +508,15 @@ describe("Responder, on a host with more than one interface", () => {
       assert.deepEqual(await answersTo(ask, true), [[ "eth0", "192.0.2.9", "192.0.2.5 fe80::5" ]]);
     });
   }
+
+  it("probes and announces a service again on an interface whose link went and came back between two checks, on Linux (RFC 6762 8)", async () => {
+    const interfaces = [ lo, { ...eth0, linkReturns: 1 }, docker0 ];
+    const service = await startAnnounced("linux", interfaces);
+
+    interfaces[1] = { ...eth0, linkReturns: 2 };
+    await clock.advanceWithJobs(30000);
+    assert.deepEqual([ probes, service.serviceState ], [ 9, ServiceState.ANNOUNCED ]);
+  });
 
   // RFC 6762 8 has a host that wakes from sleep probe and announce as at its start. The three probes go out on each interface.
   it("probes and announces a service again once the host has slept, and not while it stays awake, whatever its time of day is set to", async () => {

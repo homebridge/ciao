@@ -5,15 +5,31 @@ import os from "os";
 import type { PublishCallback, ServiceOptions, ServiceTxt } from "./CiaoService.ts";
 import { CiaoService, InternalServiceEvent, ServiceState, ServiceType } from "./CiaoService.ts";
 import { DNSLabelCoder } from "./coder/DNSLabelCoder.ts";
-import { DNSPacket, QType, RClass, RType } from "./coder/DNSPacket.ts";
-import { Question } from "./coder/Question.ts";
+import { DNSPacket, RClass, RType } from "./coder/DNSPacket.ts";
 import { AAAARecord } from "./coder/records/AAAARecord.ts";
+import { ARecord } from "./coder/records/ARecord.ts";
+import { CNAMERecord } from "./coder/records/CNAMERecord.ts";
+import { NSECRecord } from "./coder/records/NSECRecord.ts";
+import { PTRRecord } from "./coder/records/PTRRecord.ts";
+import { SRVRecord } from "./coder/records/SRVRecord.ts";
+import { TXTRecord } from "./coder/records/TXTRecord.ts";
+import type { ResourceRecord } from "./coder/ResourceRecord.ts";
 import type { NetworkChange } from "./MDNSServer.ts";
 import type { NetworkInterface } from "./NetworkManager.ts";
 import { NetworkManager } from "./NetworkManager.ts";
 import { dnsLowerCase } from "./util/dns-equal.ts";
 import { escapeLabel, splitLabels, wireLength } from "./util/dns-labels.ts";
 import { FakeClock } from "./fake-clock.helpers.ts";
+
+// Both names a service carries, as a conflict that takes both hands them to it.
+function namesOf(service: CiaoService): ReadonlySet<string> {
+  return new Set([ service.getLowerCasedFQDN(), service.getLowerCasedHostname() ]);
+}
+
+// What the records of one response, heard on the socket given, are to the service.
+function judgedBy(service: CiaoService, records: ResourceRecord[], on: string): ReturnType<CiaoService["judge"]> {
+  return service.judge(Map.groupBy(records, record => record.getLowerCasedName()), on);
+}
 
 // The types the address NSEC of en0 lists, for a service whose records are built from an interface map holding en0 with the addresses given, or undefined
 // when the service holds no NSEC there.
@@ -147,6 +163,154 @@ describe("CiaoService", () => {
     });
   });
 
+  describe("judge()", () => {
+    const NAME = "Kitchen._hap._tcp.local.";
+    const HOST = "Kitchen.local.";
+    const TYPE = "_hap._tcp.local.";
+    const SUBTYPE = "_x._sub._hap._tcp.local.";
+    const CHAOS = 3 as RClass;
+    const en0: NetworkInterface = { name: "en0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.5" };
+    const en1: NetworkInterface = { ...en0, name: "en1", ipv4: "198.51.100.5" };
+
+    // A service with its records built, on a host whose interfaces are those of the map, read again whenever they are built.
+    function serviceOn(interfaces: Map<string, NetworkInterface>, options: Partial<ServiceOptions> = {}): CiaoService {
+      const networkManager = { getInterfaceMap: () => interfaces } as unknown as NetworkManager;
+      const service = new CiaoService(networkManager, { name: "Kitchen", port: 4711, subtypes: ["x"], txt: { a: "1" }, type: "hap", ...options });
+
+      service.rebuildServiceRecords();
+      return service;
+    }
+
+    const bothInterfaces = (): Map<string, NetworkInterface> => new Map([ [ en0.name, en0 ], [ en1.name, en1 ] ]);
+
+    // The record with another ttl, class or cache-flush bit.
+    const given = (record: ResourceRecord, changed: Partial<Pick<ResourceRecord, "class" | "flushFlag" | "ttl">>): ResourceRecord => Object.assign(record, changed);
+    const txt = (entry: string, name = NAME): TXTRecord => new TXTRecord(name, [Buffer.from(entry)], true);
+    const own = {
+      address: () => new ARecord(HOST, "192.0.2.5", true),
+      elsewhere: () => new ARecord(HOST, "198.51.100.5", true),
+      pointer: () => new PTRRecord(TYPE, NAME),
+      srv: () => new SRVRecord(NAME, HOST, 4711, true),
+      subtype: () => new PTRRecord(SUBTYPE, NAME),
+      txt: () => txt("a=1"),
+    };
+    const theirs = {
+      address: () => new ARecord(HOST, "192.0.2.77", true),
+      srv: () => new SRVRecord(NAME, "other.local.", 4711, true),
+      txt: () => txt("a=2"),
+    };
+
+    // The records of a response, the names of the service they claim, and the places of those that are a reason to tell its own again.
+    for (const [ what, records, claimed, toRestore ] of [
+      [ "its own records", Object.values(own).map(make => make()), [], [] ],
+      [ "its own SRV record in another case", [new SRVRecord(NAME.toUpperCase(), HOST.toUpperCase(), 4711, true)], [], [] ],
+      [ "its own SRV record with half its ttl", [given(own.srv(), { ttl: 60 })], [], [] ],
+      [ "its own SRV record with less than half its ttl", [given(own.srv(), { ttl: 59 })], [], [0] ],
+      [ "a goodbye for its own SRV record", [given(own.srv(), { ttl: 0 })], [], [0] ],
+      [ "a goodbye for its own SRV record without the cache-flush bit", [given(own.srv(), { flushFlag: false, ttl: 0 })], [], [0] ],
+      [ "its own addresses, one with half its ttl and that of another interface with less", [ given(own.address(), { ttl: 60 }), given(own.elsewhere(), { ttl: 59 }) ],
+        [], [1] ],
+      [ "its own TXT record with half its ttl", [given(own.txt(), { ttl: 2250 })], [], [] ],
+      [ "its own TXT record with less than half its ttl", [given(own.txt(), { ttl: 2249 })], [], [0] ],
+      [ "the pointers to it with half their ttl", [ given(own.pointer(), { ttl: 2250 }), given(own.subtype(), { ttl: 2250 }) ], [], [] ],
+      [ "the pointers to it with less than half their ttl", [ given(own.pointer(), { ttl: 2249 }), given(own.subtype(), { ttl: 2249 }) ], [], [ 0, 1 ] ],
+      [ "a low ttl on the pointer to its type that every host with a service of the type sends", [new PTRRecord("_services._dns-sd._udp.local.", TYPE, false, 1)],
+        [], [] ],
+      [ "a pointer to another service, whether it says goodbye or has the cache-flush bit", [
+        new PTRRecord(TYPE, "Pantry." + TYPE), new PTRRecord(TYPE, "Attic." + TYPE, false, 0), new PTRRecord(TYPE, "Porch." + TYPE, true),
+      ], [], [] ],
+      [ "the records of another service", [ new SRVRecord("Pantry." + TYPE, HOST, 4711, true), new ARecord("Pantry.local.", "192.0.2.77", true) ], [], [] ],
+      [ "an SRV record with another hostname", [theirs.srv()], [NAME], [] ],
+      [ "an SRV record with another port", [new SRVRecord(NAME, HOST, 4712, true)], [NAME], [] ],
+      [ "an SRV record with another priority", [new SRVRecord(NAME, HOST, 4711, true, 120, 1)], [NAME], [] ],
+      [ "an SRV record with another weight", [new SRVRecord(NAME, HOST, 4711, true, 120, 0, 1)], [NAME], [] ],
+      [ "an SRV record of another host with a ttl of a second and without the cache-flush bit", [given(theirs.srv(), { flushFlag: false, ttl: 1 })], [NAME], [] ],
+      [ "an address of another host", [theirs.address()], [HOST], [] ],
+      [ "an address of a type it has none of", [new AAAARecord(HOST, "fe80::9", true)], [HOST], [] ],
+      [ "an address under its instance name", [new ARecord(NAME, "192.0.2.5", true)], [NAME], [] ],
+      [ "a CNAME record of either name", [ new CNAMERecord(NAME, "other.local.", true), new CNAMERecord(HOST, "other.local.", true) ], [ NAME, HOST ], [] ],
+      [ "records of another host under both names, the hostname first", [ theirs.address(), theirs.srv() ], [ NAME, HOST ], [] ],
+      [ "an SRV record of another host beside its own address with a low ttl", [ given(own.address(), { ttl: 1 }), theirs.srv() ], [NAME], [0] ],
+      // The SRV record of a host that uses the instance name decides who holds it. A hostname has no such record.
+      [ "another TXT set under its instance name", [theirs.txt()], [], [0] ],
+      [ "another TXT set without the cache-flush bit, whatever its ttl",
+        [ given(theirs.txt(), { flushFlag: false }), given(theirs.txt(), { flushFlag: false, ttl: 0 }) ], [], [] ],
+      [ "a goodbye for another TXT set", [given(theirs.txt(), { ttl: 0 })], [], [0] ],
+      [ "a TXT record under its hostname", [txt("a=1", HOST)], [HOST], [] ],
+      [ "a goodbye for an SRV record and for an address of another host", [ given(theirs.srv(), { ttl: 0 }), given(theirs.address(), { ttl: 0 }) ], [], [ 0, 1 ] ],
+      [ "a goodbye for an SRV record and for an address of another host, without the cache-flush bit",
+        [ given(theirs.srv(), { flushFlag: false, ttl: 0 }), given(theirs.address(), { flushFlag: false, ttl: 0 }) ], [], [] ],
+      [ "a goodbye for an SRV record of another host beside a live one", [ given(theirs.srv(), { ttl: 0 }), new SRVRecord(NAME, "other.local.", 4712, true) ],
+        [NAME], [0] ],
+      [ "a goodbye for an address of a type it has none of", [new AAAARecord(HOST, "fe80::9", true, 0)], [], [] ],
+      [ "an NSEC record with other types under either name, one of them a goodbye",
+        [ new NSECRecord(NAME, NAME, [RType.A], 4500, true), new NSECRecord(HOST, HOST, [RType.AAAA], 0, true) ], [], [] ],
+      [ "records of another class, its own data among them",
+        [ given(own.srv(), { class: CHAOS, ttl: 1 }), given(theirs.srv(), { class: CHAOS }), given(theirs.txt(), { class: CHAOS }) ], [], [] ],
+    ] satisfies [string, ResourceRecord[], (typeof HOST | typeof NAME)[], number[]][]) {
+      const verdict = [ ...claimed.map(name => "a claim on " + name), ...toRestore.length > 0 ? ["a reason to tell its own again"] : [] ].join(" and ") || "nothing";
+
+      it("should take " + verdict + " from " + what, () => {
+        const judged = judgedBy(serviceOn(bothInterfaces()), records, "en0");
+
+        assert.deepEqual([ judged.claimed, new Set(judged.toRestore) ], [ new Set(claimed.map(dnsLowerCase)), new Set(toRestore.map(index => records[index])) ]);
+      });
+    }
+
+    it("should know the empty TXT record of a service without a set for its own as it comes back off the network", () => {
+      const service = serviceOn(bothInterfaces(), { txt: undefined });
+      // An empty TXT record is sent as a single empty string (RFC 6763 6.1) and decodes as one.
+      const empty = (ttl?: number): TXTRecord => new TXTRecord(NAME, [Buffer.alloc(0)], true, ttl);
+
+      assert.deepEqual([ empty(), empty(2249) ].map(record => judgedBy(service, [record], "en0").toRestore.length), [ 0, 1 ]);
+    });
+
+    // A consumer can give any hostname, and one that is the instance name has every record of the service stand under that.
+    it("should take nothing from its own records when its hostname is its instance name", () => {
+      const service = serviceOn(bothInterfaces(), { hostname: "Kitchen._hap._tcp" });
+
+      assert.equal(service.getHostname(), service.getFQDN());
+
+      const judged = judgedBy(service, [ service.srvRecord(), service.txtRecord(), ...service.allAddressRecords() ], "en0");
+
+      assert.deepEqual([ judged.claimed.size, judged.toRestore.length ], [ 0, 0 ]);
+    });
+
+    it("should take nothing from another host's records that are heard where it is not advertised", () => {
+      const service = serviceOn(bothInterfaces(), { restrictedAddresses: ["en0"] });
+      const judged = [ "en0", "en0/6", "en1" ].map(on => judgedBy(service, [ theirs.srv(), theirs.txt() ], on));
+
+      assert.deepEqual(judged.map(({ claimed, toRestore }) => [ claimed.size, toRestore.length ]), [ [ 1, 1 ], [ 1, 1 ], [ 0, 0 ] ]);
+    });
+
+    it("should take nothing from another host's records that are heard on an interface it is restricted to and holds no address of", () => {
+      const bare: NetworkInterface = { name: "en1", loopback: false, mac: en0.mac };
+      const service = serviceOn(new Map([ [ en0.name, en0 ], [ bare.name, bare ] ]), { restrictedAddresses: [ "en0", "en1" ] });
+      const judged = [ "en0", "en1" ].map(on => judgedBy(service, [theirs.srv()], on));
+
+      assert.deepEqual(judged.map(({ claimed, toRestore }) => [ claimed.size, toRestore.length ]), [ [ 1, 0 ], [ 0, 0 ] ]);
+    });
+
+    // A response is weighed against the records other hosts are told by now, and not against those of an earlier build.
+    it("should know the set of an update for its own from the call that brings it, and take a reason to tell it again from the one before it", () => {
+      const service = serviceOn(bothInterfaces());
+
+      service.serviceState = ServiceState.ANNOUNCED;
+      service.updateTxt({ a: "2" });
+      assert.deepEqual([ txt("a=2"), txt("a=1") ].map(record => judgedBy(service, [record], "en0").toRestore.length), [ 0, 1 ]);
+    });
+
+    it("should know an address the host gained for its own from the change on, and take a claim from the one it lost", () => {
+      const interfaces = bothInterfaces();
+      const service = serviceOn(interfaces);
+
+      interfaces.set(en0.name, { ...en0, ipv4: "192.0.2.7" });
+      service.handleNetworkInterfaceUpdate({ appeared: [], gained: [], lost: [] });
+      assert.deepEqual([ "192.0.2.7", "192.0.2.5" ].map(address => [...judgedBy(service, [new ARecord(HOST, address, true)], "en0").claimed]),
+        [ [], [dnsLowerCase(HOST)] ]);
+    });
+  });
+
   describe("IPv6 address spelling", () => {
     // A routable address whose only zero hextet is a lone one, which RFC 5952 keeps as "0" and a shortener compressing it to "::" would spell another way.
     const routableAddress = "2001:db8:1234:0:abcd:ef01:2345:6789";
@@ -176,10 +340,10 @@ describe("CiaoService", () => {
       return networkManager;
     }
 
-    // The address text of the AAAA record decoded from an address's 16 bytes, given as hex, as a record received from the network carries it.
-    function receivedAddress(hex: string): string {
+    // The AAAA record decoded from an address's 16 bytes, given as hex, as one received from the network is.
+    function receivedAddress(hex: string): AAAARecord {
       const header = { name: "Test-Service.local.", type: RType.AAAA, class: RClass.IN, ttl: 120, flushFlag: true };
-      return AAAARecord.decodeData(new DNSLabelCoder(), header, Buffer.from(hex, "hex"), 0).data.ipAddress;
+      return AAAARecord.decodeData(new DNSLabelCoder(), header, Buffer.from(hex, "hex"), 0).data;
     }
 
     // Each interface-map field's address is reported in Node's own spelling and in a lowercase spelling Node does not produce, which stands in for any
@@ -200,8 +364,8 @@ describe("CiaoService", () => {
         service.rebuildServiceRecords();
 
         assert.equal(manager.getInterface("eth0")?.[field], canonical);
-        assert.equal(receivedAddress(hex), canonical);
-        assert.equal(service.hasAddress(receivedAddress(hex)), true);
+        assert.equal(receivedAddress(hex).ipAddress, canonical);
+        assert.deepEqual([...judgedBy(service, [receivedAddress(hex)], "eth0").claimed], []);
       });
     }
 
@@ -307,7 +471,7 @@ describe("CiaoService", () => {
 
       assert.equal(service.getFQDN(), "Mr\\. Coffee._hap._tcp.local.");
 
-      service.incrementName();
+      service.incrementName(namesOf(service));
       service.informAboutNameUpdates();
 
       assert.deepEqual(names, ["Mr. Coffee (2)"]);
@@ -407,10 +571,10 @@ describe("CiaoService", () => {
       ["an instance label over 63 octets, dotted into shorter pieces", "a".repeat(32) + "." + "b".repeat(32), {}, /takes 65 octets as an instance label/],
       ["a 64-octet name, whose derived hostname label the instance check bounds too", "Living Room " + "x".repeat(52), {}, /takes 64 octets/],
       ["an FQDN over 255 octets in fewer than 255 characters", "Test", { domain: Array(4).fill("é".repeat(31)).join(".") }, /takes 268 octets on the wire/],
-      ["a hostname label the name's number grows past 63 octets", "Test (2)", { hostname: "h".repeat(62) }, /The hostname '.*' holds a label of 66 octets/],
       ["a hostname label of 32 two-byte characters", "Test", { hostname: "é".repeat(32) }, /The hostname '.*' holds a label of 64 octets/],
-      ["a hostname over 255 octets whose labels each fit", "Test", { hostname: [ ...Array(3).fill("h".repeat(63)), "h".repeat(56) ].join(".") },
-        /The hostname '.*' takes 256 octets on the wire/],
+      ["a hostname over 256 octets whose labels each fit", "Test", { hostname: [ ...Array(3).fill("h".repeat(63)), "h".repeat(57) ].join(".") },
+        /The hostname '.*' takes 257 octets on the wire/],
+      ["an FQDN of 257 octets", "a".repeat(62), { domain: Array(3).fill("d".repeat(60)).join(".") }, /The name '.*' takes 257 octets on the wire/],
       ["a hostname with an empty label", "Test", { hostname: "a..b" }, /The hostname 'a\.\.b\.local\.' holds a label of 0 octets/],
       ["a domain with an empty label ahead of the root", "Test", { domain: "local.." }, /The hostname 'Test\.local\.\.\.' holds a label of 0 octets/],
       ["a domain of a dot alone, one empty label", "Test", { domain: "." }, /The hostname 'Test\.\.\.' holds a label of 0 octets/],
@@ -430,11 +594,18 @@ describe("CiaoService", () => {
     for (const [ label, hostname ] of [
       ["a hostname label of 63 octets", "h".repeat(63)],
       ["a hostname label of 61 octets written in 91 characters", "a\\.".repeat(30) + "a"],
+      ["a hostname of 255 octets and the root label", [ ...Array(3).fill("h".repeat(63)), "h".repeat(56) ].join(".")],
     ]) {
       it(`should construct ${label}`, () => {
         assert.equal(serviceNamed("Test", { hostname: hostname }).getHostname(), hostname + ".local.");
       });
     }
+
+    it("should construct a name whose FQDN takes 255 octets and the root label", () => {
+      const service = serviceNamed("a".repeat(61), { domain: Array(3).fill("d".repeat(60)).join(".") });
+
+      assert.equal(wireLength(splitLabels(service.getFQDN())), 256);
+    });
   });
 
   /* A conflict rename, as the Prober asks for it, numbers the name and the hostname's last own label, and cuts either one first when the number would carry
@@ -453,7 +624,7 @@ describe("CiaoService", () => {
       service.on("hostname-change", changed => {
         reported.hostname = changed;
       });
-      service.incrementName();
+      service.incrementName(namesOf(service));
       service.informAboutNameUpdates();
 
       return { ...reported, service };
@@ -469,6 +640,9 @@ describe("CiaoService", () => {
       ["a name with a backslash at the cut", "a".repeat(58) + "\\bbb", "a".repeat(58) + "\\ (2)", "a".repeat(58) + "\\-(2)"],
       ["a name ending in a flag of two regional indicators", "a".repeat(55) + "\u{1F1E9}\u{1F1EA}", "a".repeat(55) + " (2)", "a".repeat(55) + "-(2)"],
       ["a name ending in a letter with a combining accent", "a".repeat(58) + "e\u0301x", "a".repeat(58) + " (2)", "a".repeat(58) + "-(2)"],
+      ["a name with a space at the cut", "a".repeat(58) + " bbbb", "a".repeat(58) + " (2)", "a".repeat(58) + "--(2)"],
+      ["a name with two spaces at the cut", "a".repeat(57) + "  bbbb", "a".repeat(57) + " (2)", "a".repeat(57) + "---(2)"],
+      ["a name that opens with a space", " " + "a".repeat(62), " " + "a".repeat(58) + " (2)", "-" + "a".repeat(58) + "-(2)"],
     ]) {
       it(`should shorten ${label} and its hostname label to fit the number in 63 octets`, () => {
         const result = renamed(name);
@@ -525,12 +699,12 @@ describe("CiaoService", () => {
       assert.equal(renamed("Test", { hostname: "a\\.\\" }).service.getHostname(), "a\\.-(2).local.");
     });
 
-    // The hostname's other labels and its domain take 196 octets on the wire, so the 255 of the hostname bounds its last own label to 58, fewer than 63.
+    // The hostname's other labels and its domain take 196 octets on the wire, so the 256 of the hostname bounds its last own label to 59, fewer than 63.
     it("should shorten an explicit hostname's last label to the octets its other labels and its domain leave the hostname", () => {
       const result = renamed("Test", { hostname: [ ...Array(3).fill("h".repeat(60)), "h".repeat(5), "x".repeat(56) ].join(".") });
 
-      assert.deepEqual(splitLabels(result.service.getHostname()), [ ...Array(3).fill("h".repeat(60)), "h".repeat(5), "x".repeat(54) + "-(2)", "local", "" ]);
-      assert.equal(wireLength(splitLabels(result.service.getHostname())), 255);
+      assert.deepEqual(splitLabels(result.service.getHostname()), [ ...Array(3).fill("h".repeat(60)), "h".repeat(5), "x".repeat(55) + "-(2)", "local", "" ]);
+      assert.equal(wireLength(splitLabels(result.service.getHostname())), 256);
     });
 
     it("should number an explicit hostname's own label under a domain holding a backslash, cutting the domain off whole", () => {
@@ -548,36 +722,95 @@ describe("CiaoService", () => {
       assert.equal(result.service.getFQDN(), "Foo (2)._hap._tcp.my.domain.");
     });
 
-    // A domain of three 60-octet labels leaves an instance label 60 octets within the 255 of the FQDN, fewer than the 63 a label may hold.
+    // A domain of three 60-octet labels leaves an instance label 61 octets within the 256 of the FQDN, fewer than the 63 a label may hold.
     it("should shorten the name to the octets a long custom domain leaves the FQDN", () => {
       const result = renamed("a".repeat(58), { domain: Array(3).fill("d".repeat(60)).join(".") });
 
-      assert.equal(result.name, "a".repeat(56) + " (2)");
-      assert.equal(wireLength(splitLabels(result.service.getFQDN())), 255);
+      assert.equal(result.name, "a".repeat(57) + " (2)");
+      assert.equal(wireLength(splitLabels(result.service.getFQDN())), 256);
       assert.equal(splitLabels(result.service.getHostname())[0], "a".repeat(58) + "-(2)");
     });
 
-    it("should refuse a rename no prefix of the name fits, leaving the service unchanged", () => {
-      const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
-      const service = new CiaoService(networkManager, { domain: Array(4).fill("d".repeat(59)).join("."), name: "a", port: 4711, type: "http" });
-      const before = [ service.getFQDN(), service.getHostname() ];
+    // Whoever holds one of a service's names need not hold the other, so each goes by itself and is told of by itself. The console is told of an instance name that
+    // changes with nobody listening for it, whoever listens for the hostname, and never of a hostname.
+    for (const [ what, taken, listened, told, lines ] of [
+      [ "the instance name alone", ["test._hap._tcp.local."], [ "name-change", "hostname-change" ], ["Test (2)"], [] ],
+      [ "the hostname alone", ["test.local."], [ "name-change", "hostname-change" ], ["Test-(2)"], [] ],
+      [ "both names", [ "test.local.", "test._hap._tcp.local." ], [ "name-change", "hostname-change" ], [ "Test (2)", "Test-(2)" ], [] ],
+      [ "a name it does not carry", ["other.local."], [ "name-change", "hostname-change" ], [], [] ],
+      [ "the instance name alone, with a listener for the hostname", ["test._hap._tcp.local."], ["hostname-change"], [],
+        ["CIAO: [Test (2)] Service changed name but nobody was listening on the 'name-change' event!"] ],
+      [ "the hostname alone, with a listener for the name", ["test.local."], ["name-change"], [], [] ],
+      [ "both names, with a listener for the name", [ "test.local.", "test._hap._tcp.local." ], ["name-change"], ["Test (2)"], [] ],
+    ] satisfies [string, string[], ("hostname-change" | "name-change")[], string[], string[]][]) {
+      it("should number what a conflict takes and tell of that once, where it takes " + what, () => {
+        const service = new CiaoService({ getInterfaceMap: () => new Map() } as unknown as NetworkManager, { name: "Test", port: 4711, type: "hap" });
+        const warn = mock.method(console, "warn", () => undefined);
+        const events: string[] = [];
 
-      assert.throws(() => service.incrementName(), /The service name 'a' has no prefix that fits with the number ' \(2\)'/);
-      assert.deepEqual([ service.getFQDN(), service.getHostname() ], before);
-    });
+        for (const event of listened) {
+          service.on(event as "name-change", name => events.push(name));
+        }
 
-    it("should refuse at construction a persisted name the hostname's number carries past 63 octets, emitting no name-change", () => {
-      const emit = mock.method(CiaoService.prototype, "emit");
-      const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
+        try {
+          service.incrementName(new Set(taken));
+          assert.deepEqual([ service.getFQDN(), service.getHostname() ], [
+            (taken.includes("test._hap._tcp.local.") ? "Test (2)" : "Test") + "._hap._tcp.local.", (taken.includes("test.local.") ? "Test-(2)" : "Test") + ".local.",
+          ]);
+          service.informAboutNameUpdates();
+          service.informAboutNameUpdates();
+          assert.deepEqual([ events, warn.mock.calls.map(call => call.arguments.join()) ], [ told, lines ]);
+        } finally {
+          warn.mock.restore();
+        }
+      });
+    }
 
-      try {
-        assert.throws(() => new CiaoService(networkManager, { hostname: "h-(10)", name: "x".repeat(59) + " (9)", port: 4711, type: "hap" }),
-          /takes 64 octets as an instance label/);
-        assert.ok(!emit.mock.calls.map(call => String(call.arguments[0])).includes("name-change"));
-      } finally {
-        emit.mock.restore();
-      }
-    });
+    for (const [ what, name, options, message ] of [
+      [ "name", "a", { domain: Array(4).fill("d".repeat(59)).join(".") }, /The service name 'a' has no prefix that fits with the number ' \(2\)'/ ],
+      [ "hostname", "Test", { hostname: [ ...Array(3).fill("h".repeat(63)), "h".repeat(53), "hh" ].join(".") },
+        /The hostname '.*' has no prefix that fits with the number '-\(2\)'/ ],
+    ] satisfies [string, string, Partial<ServiceOptions>, RegExp][]) {
+      it("should refuse a rename no prefix of the " + what + " fits, leaving the service unchanged", () => {
+        const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
+        const service = new CiaoService(networkManager, { name, port: 4711, type: "http", ...options });
+        const before = [ service.getFQDN(), service.getHostname() ];
+
+        assert.throws(() => service.incrementName(namesOf(service)), message);
+        assert.deepEqual([ service.getFQDN(), service.getHostname() ], before);
+      });
+    }
+
+    // A name can end in a number of the caller's own, or in one that a conflict put there and the caller kept. The service is advertised under it as it is given, and a
+    // conflict counts the number up (RFC 6762 9).
+    for (const [ name, hostname, given, after ] of [
+      [ "Lamp (0)", undefined, "Lamp-(0)", [ "Lamp (2)", "Lamp-(2)" ] ],
+      [ "Lamp (1)", undefined, "Lamp-(1)", [ "Lamp (2)", "Lamp-(2)" ] ],
+      [ "Lamp (2)", undefined, "Lamp-(2)", [ "Lamp (3)", "Lamp-(3)" ] ],
+      [ "Lamp (007)", undefined, "Lamp-(007)", [ "Lamp (8)", "Lamp-(8)" ] ],
+      [ "Lamp (999999999)", undefined, "Lamp-(999999999)", [ "Lamp (1000000000)", "Lamp-(1000000000)" ] ],
+      // A longer run of digits is part of the name.
+      [ "Lamp (1000000000)", undefined, "Lamp-(1000000000)", [ "Lamp (1000000000) (2)", "Lamp-(1000000000)-(2)" ] ],
+      [ "Lamp (9007199254740992)", undefined, "Lamp-(9007199254740992)", [ "Lamp (9007199254740992) (2)", "Lamp-(9007199254740992)-(2)" ] ],
+      // A space at the end stays, as one goes only where the name is cut.
+      [ "Lamp ", undefined, "Lamp-", [ "Lamp  (2)", "Lamp--(2)" ] ],
+      // A number with no space ahead of it is part of the name.
+      [ "Lamp(2)", undefined, "Lamp(2)", [ "Lamp(2) (2)", "Lamp(2)-(2)" ] ],
+      [ "two\nlines (2)", undefined, "two\nlines-(2)", [ "two\nlines (3)", "two\nlines-(3)" ] ],
+      [ "Lamp", "node-(0)", "node-(0)", [ "Lamp (2)", "node-(2)" ] ],
+      [ "Sensor (12)", "my-box", "my-box", [ "Sensor (13)", "my-box-(2)" ] ],
+      [ "Light", "node-(5)", "node-(5)", [ "Light (2)", "node-(6)" ] ],
+      [ "x".repeat(59) + " (9)", "h-(10)", "h-(10)", [ "x".repeat(58) + " (10)", "h-(11)" ] ],
+    ] satisfies [string, string | undefined, string, [string, string]][]) {
+      it("should advertise " + JSON.stringify(name) + " at " + (hostname ?? "the hostname derived from it") + " as they are given, and count the number up", () => {
+        const networkManager = { getInterfaceMap: () => new Map() } as unknown as NetworkManager;
+        const service = new CiaoService(networkManager, { hostname, name, port: 4711, type: "hap" });
+        const result = renamed(name, { hostname });
+
+        assert.deepEqual([ service.getFQDN(), service.getHostname() ], [ name + "._hap._tcp.local.", given + ".local." ]);
+        assert.deepEqual([ result.name, result.hostname ], after);
+      });
+    }
   });
 
   describe("a listener of a name event that throws", () => {
@@ -595,7 +828,7 @@ describe("CiaoService", () => {
         throw new Error("The app could not save the name.");
       });
       service.on("hostname-change", hostname => hostnames.push(hostname));
-      service.incrementName();
+      service.incrementName(namesOf(service));
 
       assert.doesNotThrow(() => service.informAboutNameUpdates());
       assert.equal(hostnames.length, 1);
@@ -903,23 +1136,19 @@ describe("CiaoService", () => {
     });
 
     // RFC 6762 17: 9000 octets, 48 of them the headers of an IPv6 packet, are the most a packet may take.
-    it("should leave a set of that size room in a packet of its own and in a probe that carries it beside the SRV record alone, with every name at its longest", () => {
-      const domain = Array(3).fill("d".repeat(59)).join(".");
+    it("should leave a set of that size room in a packet of its own, with every name at its longest", () => {
+      const domain = [ ...Array(2).fill("d".repeat(59)), "d".repeat(60) ].join(".");
       const service = new CiaoService(networkManager, {
         domain, hostname: "h".repeat(9) + "." + "h".repeat(63), name: "n".repeat(63), port: 4711, txt: txtOf(8192), type: "hap",
       });
 
       service.rebuildServiceRecords();
-      assert.deepEqual([ service.getFQDN(), service.getHostname() ].map(name => wireLength(splitLabels(name))), [ 255, 255 ]);
+      assert.deepEqual([ service.getFQDN(), service.getHostname() ].map(name => wireLength(splitLabels(name))), [ 256, 256 ]);
 
       const [ announcement, ...others ] = DNSPacket.createDNSResponsePacketsFromRRSet({ additionals: [service.serviceNSECRecord()], answers: [service.txtRecord()] });
-      const probe = DNSPacket.createDNSQueryPacket({
-        authorities: [ service.srvRecord(), service.txtRecord() ], questions: [new Question(service.getFQDN(), QType.ANY, true)],
-      }, 9000 - 48);
 
       assert.deepEqual(others, []);
       assert.ok(announcement.encode().length <= 9000 - 48);
-      assert.ok(probe.encode().length <= 9000 - 48);
     });
   });
 });

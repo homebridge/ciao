@@ -28,19 +28,19 @@ export interface AnnouncerOptions {
    */
   repetitions?: number;
   /**
-   * If set to true, goodbye packets will be sent (ttl will be set to zero on all records)
+   * The names a goodbye withdraws the records of (RFC 6762 10.1), in lower case: the instance name of the service, with the pointers that lead to it, its hostname, or
+   * both. Without it the records are announced.
    */
-  goodbye?: boolean;
-  /**
-   * If set to true, a goodbye leaves the address records of the service's hostname alone,
-   * as another service of the same responder still publishes them (#20).
-   */
-  keepAddressRecords?: boolean;
+  goodbye?: ReadonlySet<string>;
   /**
    * The records of an update (RFC 6762 8.4), asked for at every packet, so each carries them as they are by then. Without it every record of the service is
-   * announced.
+   * announced. With it, a packet that leaves while every record is owed once more carries them all (see {@link CiaoService.restoreOwed}).
    */
   changedRecords?: () => DNSResponseDefinition;
+  /**
+   * Whether an announcement of every record carries the pointer to the service's type (RFC 6763 9) on an interface, asked for at every packet. Without it each does.
+   */
+  carriesType?: (interfaceName: InterfaceName) => boolean;
   /**
    * If set to true, the service is announced already and stays so whatever comes of this announcement.
    */
@@ -78,9 +78,9 @@ export class Announcer {
 
   private readonly repetitions: number = 1;
   private readonly announceIntervalIncreaseFactor = 2; // RFC states a factor of AT LEAST two (could be higher as it seems)
-  private readonly goodbye: boolean = false;
-  private readonly keepAddressRecords: boolean = false;
+  private readonly goodbye?: ReadonlySet<string>;
   private readonly changedRecords?: () => DNSResponseDefinition;
+  private readonly carriesType?: (interfaceName: InterfaceName) => boolean;
   private readonly staysAnnounced: boolean = false;
   private readonly waitOutSecond: boolean = false;
 
@@ -110,19 +110,15 @@ export class Announcer {
       if (options.repetitions !== undefined) {
         this.repetitions = options.repetitions;
       }
-      if (options.goodbye) {
-        this.goodbye = true;
-      }
-      if (options.keepAddressRecords) {
-        this.keepAddressRecords = true;
-      }
       if (options.staysAnnounced) {
         this.staysAnnounced = true;
       }
       if (options.waitOutSecond) {
         this.waitOutSecond = true;
       }
+      this.goodbye = options.goodbye;
       this.changedRecords = options.changedRecords;
+      this.carriesType = options.carriesType;
     }
 
     assert(this.repetitions > 0 && this.repetitions <= 8, "repetitions must in [1;8]");
@@ -140,6 +136,13 @@ export class Announcer {
     return (this.promise = new Promise((resolve, reject) => {
       this.promiseResolve = resolve;
       this.promiseReject = reject;
+
+      // A goodbye leaves in this same call. Were it to wait for a timer, a claim heard meanwhile would come too late for the names it was given, and its packets would
+      // take the records of the host that made the claim out of every cache (RFC 6762 10.2).
+      if (this.goodbye) {
+        this.sendAnnouncement();
+        return;
+      }
 
       // A system clock that was set back shows the last packet as still to come, and the wait is then a second, and not as long as the clock went back.
       const wait = this.waitOutSecond
@@ -177,14 +180,29 @@ export class Announcer {
   }
 
   public isSendingGoodbye(): boolean {
-    return this.goodbye;
+    return this.goodbye !== undefined;
   }
 
   /**
-   * Whether this announcement carries the changed records of an update, and not every record of the service.
+   * Whether a packet of this announcement has reached a network, as the server counts one: off the loopback, or on it where the loopback was all there was to send on.
+   */
+  public hasReachedNetwork(): boolean {
+    return this.reachedNetwork;
+  }
+
+  /**
+   * Whether this announcement is the step of an update that has changed records of its own to tell. One of its packets can carry every record of the service all the
+   * same, as it does while those are owed once more.
    */
   public isAnnouncingUpdate(): boolean {
     return this.changedRecords !== undefined;
+  }
+
+  /**
+   * Whether this announcement is the one packet that tells the records of an announced service once more, and not a step, each packet of which other hosts are owed.
+   */
+  public isRestoringRecords(): boolean {
+    return this.staysAnnounced && this.repetitions === 1;
   }
 
   /**
@@ -200,15 +218,25 @@ export class Announcer {
 
     debug("[%s] Sending %s number %d", this.service.getFQDN(), this.goodbye? "goodbye": "announcement", this.sentAnnouncements + 1);
 
-    /* Building the packets throws synchronously when the records cannot be encoded. This runs from a setTimeout callback, where an escaping throw is an
-     * uncaught exception that ends the host process, so the throw rejects the announcement instead, which ends the step where it stands. It goes to
-     * debug alone, as the rejection tells the Responder, which retries an announcement that follows a probe and reports any other.
+    // A packet of an update carries every record while those are owed once more. The first packet of a step that did not wait out the second leaves them to the next one,
+    // a second later, as the last packet of every record can have left a moment ago (RFC 6762 6).
+    const restoresRecords = this.service.restoreOwed && (this.waitOutSecond || this.sentAnnouncements > 0);
+    const changedRecords = restoresRecords ? undefined : this.changedRecords;
+
+    // This debt is lowered ahead of the build. What is heard while the packet is on its way is owed another one then, and a packet that cannot be built is reported and
+    // leaves nothing owed.
+    if (!changedRecords) {
+      this.service.restoreOwed = false;
+    }
+
+    /* Building the packets throws synchronously when the records cannot be encoded. Those of an announcement are built in a setTimeout callback, where an escaping throw
+     * is an uncaught exception that ends the host process, and those of a goodbye in the call that withdraws the service. So the throw rejects the promise of either
+     * instead, which ends the step where it stands. It goes to debug alone, as the rejection tells the Responder, which retries an announcement that follows a probe and
+     * reports any other.
      */
     let sending: Promise<TimedSendResult[]>;
     try {
-      sending = this.changedRecords
-        ? Announcer.sendOnEachInterface(this.server, this.service, this.changedRecords)
-        : Announcer.sendResponseAddingAddressRecords(this.server, this.service, this.serviceRecords(), this.goodbye, this.keepAddressRecords);
+      sending = Announcer.sendOnEachInterface(this.server, this.service, changedRecords ?? (name => this.recordsFor(name)));
     } catch (error) {
       debug(`[${this.service.getFQDN()}] Failed to build the ${this.goodbye? "goodbye": "announcement"}: ${error instanceof Error? error.message: String(error)}`);
       this.promiseReject!(toError(error));
@@ -221,7 +249,8 @@ export class Announcer {
 
     /* The packets have just taken the TXT set as it stands, and those of a step for every record the addresses as well. The first of a step to reach a network pays what
      * is owed for them. The debt is lowered ahead of the send, as a change made from here on is owed a step of its own, and when no packet reached one the Responder
-     * raises it again or announces the service anew. A step is at least two responses (RFC 6762 8.3), so the single packet that corrects a ttl settles nothing.
+     * raises it again or announces the service anew. A step is at least two responses (RFC 6762 8.3), so the single packet that tells the records once more settles
+     * nothing, and neither does a packet of every record in the step of a TXT set for an address that went meanwhile, which has a step of its own coming.
      */
     if (!this.reachedNetwork && this.repetitions > 1) {
       this.service.txtUnannounced = false;
@@ -276,80 +305,49 @@ export class Announcer {
     });
   }
 
-  // The service's own records, read at every packet. The A and AAAA records are added when sending, as which ones depends on the interface sent on.
-  private serviceRecords(): ResourceRecord[] {
-    const records = [
-      this.service.ptrRecord(), ...this.service.subtypePtrRecords(),
-      this.service.srvRecord(), this.service.txtRecord(),
-    ];
+  /* The records of the service for an interface, read at every packet. An announcement states them all, with the pointer to the service's type where it carries that, and
+   * a goodbye those under the names it withdraws, each with a ttl of zero.
+   */
+  private recordsFor(interfaceName: InterfaceName): DNSResponseDefinition {
+    const { goodbye, service } = this;
+    const statesInstance = goodbye?.has(service.getLowerCasedFQDN()) ?? true;
+    const statesHostname = goodbye?.has(service.getLowerCasedHostname()) ?? true;
+    const answers: ResourceRecord[] = [];
+    const additionals: ResourceRecord[] = [];
 
-    if (this.goodbye) {
-      for (const record of records) {
-        record.ttl = 0; // setting ttl to zero to indicate "goodbye"
-      }
-    } else {
-      records.push(this.service.metaQueryPtrRecord());
+    if (statesInstance) {
+      answers.push(service.ptrRecord(), ...service.subtypePtrRecords(), service.srvRecord(), service.txtRecord());
     }
 
-    return records;
-  }
+    if (!goodbye && (this.carriesType?.(interfaceName) ?? true)) {
+      answers.push(service.metaQueryPtrRecord());
+    }
 
-  private static sendResponseAddingAddressRecords(server: MDNSServer, service: CiaoService, records: ResourceRecord[], goodbye: boolean,
-    keepAddressRecords = false): Promise<TimedSendResult[]> {
-    return Announcer.sendOnEachInterface(server, service, interfaceName => {
-      const answer: ResourceRecord[] = records.concat([]);
+    if (statesHostname) {
+      const addresses = [
+        service.aRecord(interfaceName), service.aaaaRecord(interfaceName), service.aaaaRoutableRecord(interfaceName), service.aaaaUniqueLocalRecord(interfaceName),
+      ];
+      const addressNSEC = service.addressNSECRecord(interfaceName);
 
-      // a goodbye for the address records would make every querier forget the hostname,
-      // while another service of this responder is still reachable under it
-      const aRecord = keepAddressRecords? undefined: service.aRecord(interfaceName);
-      const aaaaRecord = keepAddressRecords? undefined: service.aaaaRecord(interfaceName);
-      const aaaaRoutableRecord = keepAddressRecords? undefined: service.aaaaRoutableRecord(interfaceName);
-      const aaaaUniqueLocalRecord = keepAddressRecords? undefined: service.aaaaUniqueLocalRecord(interfaceName);
+      answers.push(...addresses.filter(record => record !== undefined));
+
       // The address NSEC lists the address types this interface carries, and none exists where it carries neither.
-      const nsecRecord = keepAddressRecords? undefined: service.addressNSECRecord(interfaceName);
-      const serviceNsecRecord = service.serviceNSECRecord();
+      if (addressNSEC) {
+        additionals.push(addressNSEC);
+      }
+    }
 
-      if (aRecord) {
-        if (goodbye) {
-          aRecord.ttl = 0;
-        }
-        answer.push(aRecord);
-      }
+    if (statesInstance) {
+      additionals.push(service.serviceNSECRecord());
+    }
 
-      if (aaaaRecord) {
-        if (goodbye) {
-          aaaaRecord.ttl = 0;
-        }
-        answer.push(aaaaRecord);
+    if (goodbye) {
+      for (const record of [ ...answers, ...additionals ]) {
+        record.ttl = 0;
       }
-      if (aaaaRoutableRecord) {
-        if (goodbye) {
-          aaaaRoutableRecord.ttl = 0;
-        }
-        answer.push(aaaaRoutableRecord);
-      }
-      if (aaaaUniqueLocalRecord) {
-        if (goodbye) {
-          aaaaUniqueLocalRecord.ttl = 0;
-        }
-        answer.push(aaaaUniqueLocalRecord);
-      }
+    }
 
-      if (goodbye) {
-        if (nsecRecord) {
-          nsecRecord.ttl = 0;
-        }
-        serviceNsecRecord.ttl = 0;
-      }
-
-      const additionals: ResourceRecord[] = [];
-      if (nsecRecord) {
-        additionals.push(nsecRecord);
-      }
-      additionals.push(serviceNsecRecord);
-
-      return { answers: answer, additionals: additionals };
-    });
+    return { answers, additionals };
   }
 
   // Sends the records on every socket called for where the service is advertised, asking for them with the interface's own name, which the address records
@@ -359,10 +357,17 @@ export class Announcer {
     const promises: Promise<TimedSendResult>[] = [];
 
     for (const name of server.socketNamesFor(service)) {
+      const records = recordsFor(name.endsWith("/6") ? name.slice(0, -2) : name);
+
+      // A goodbye for the hostname alone has nothing to say on an interface the service has no address on.
+      if (records.answers.length === 0) {
+        continue;
+      }
+
       // The packets of one socket go out back to back, as the parts of a unique record set must (RFC 6762 10.2), and each answers for itself with a result.
-      for (const packet of DNSPacket.createDNSResponsePacketsFromRRSet(recordsFor(name.endsWith("/6") ? name.slice(0, -2) : name))) {
-        // server.send throws InterfaceNotFoundError for a socket that is called for and not open. The throw becomes a rejected SendResult here, where it would
-        // otherwise leave the setTimeout callback of sendAnnouncement and end the process.
+      for (const packet of DNSPacket.createDNSResponsePacketsFromRRSet(records)) {
+        // server.send throws InterfaceNotFoundError for a socket that is called for and not open. The throw becomes a rejected SendResult here, as any other send that
+        // fails has one, so the packets for the sockets after it leave all the same.
         let sendPromise: Promise<TimedSendResult>;
         try {
           sendPromise = server.send(packet, name);

@@ -73,6 +73,15 @@ describe("tiebreaking", () => {
       assert.equal(runTiebreaking([printerHost, differentType], [printerHost]), TiebreakingResult.HOST);
     });
 
+    // 8.2.1: the records of each side are sorted first, whatever order a packet holds them in.
+    it("should compare the records of each side in their order, however they are listed", () => {
+      const sorted = [ printerHost, printerOpponent, differentType ];
+      const reversed = [ differentType, printerOpponent, printerHost ];
+
+      assert.equal(runTiebreaking(sorted, reversed), TiebreakingResult.TIE);
+      assert.equal(runTiebreaking(reversed, sorted), TiebreakingResult.TIE);
+    });
+
     it("should decide on record type when the first unequal records differ in type", () => {
       assert.equal(runTiebreaking([printerHost, printerOpponent], [printerHost, shortData]), TiebreakingResult.OPPONENT);
       assert.equal(runTiebreaking([printerHost, shortData], [printerHost, printerOpponent]), TiebreakingResult.HOST);

@@ -33,6 +33,11 @@ export interface EndpointInfo {
   address: string;
   port: number;
   interface: string;
+  /**
+   * Whether the packet is known to have been sent to this host alone and not to the group. A receiver alone knows it, and there are those on Linux only. What any other
+   * socket hears reads as sent to the group.
+   */
+  direct?: boolean;
 }
 
 export interface SendFulfilledResult {
@@ -414,21 +419,7 @@ export class MDNSServer {
       debug("Query broadcast is split into %d packets!", packets.length);
     }
 
-    const promises: Promise<TimedSendResult[]>[] = [];
-    for (const packet of packets) {
-      promises.push(this.sendOnAllNetworksForService(packet, service));
-    }
-
-    return Promise.all(promises).then((values: TimedSendResult[][]) => {
-      const results: TimedSendResult[] = [];
-
-      for (const value of values) {
-        // Every packet's results are kept, as whoever asks what the broadcast reached reads them all. push() adds to the array, where concat() would return another.
-        results.push(...value);
-      }
-
-      return results;
-    });
+    return this.sendOnAllNetworksForService(packets, service);
   }
 
   public sendResponse(response: DNSPacket, endpoint: EndpointInfo, callback?: SendCallback): void;
@@ -455,26 +446,31 @@ export class MDNSServer {
     });
   }
 
-  private sendOnAllNetworksForService(packet: DNSPacket, service: CiaoService): Promise<TimedSendResult[]> {
+  /* Sends the packets of one broadcast on each socket of a service and answers one outcome for each socket: that of the first packet that did not leave there, and
+   * otherwise that of the first one. A network that a part of the broadcast did not reach has not heard it.
+   */
+  private sendOnAllNetworksForService(packets: DNSPacket[], service: CiaoService): Promise<TimedSendResult[]> {
     if (this.closed) {
       return Promise.resolve([]); // silently drop broadcasts during shutdown
     }
 
-    this.checkUnicastResponseFlag(packet);
+    // Every packet is encoded and checked before the first one leaves, so no part of a broadcast goes out that cannot go out whole. One message serves both families, so
+    // it is held to the size that the larger header, the one of IPv6, leaves it.
+    const messages = packets.map(packet => {
+      this.checkUnicastResponseFlag(packet);
 
-    const message = packet.encode();
-    this.assertBeforeSend(message, IPFamily.IPv4);
+      const message = packet.encode();
 
-    const promises: Promise<TimedSendResult>[] = [];
-    for (const name of this.socketNamesFor(service)) {
-      const isIPv6 = name.endsWith("/6");
+      this.assertBeforeSend(message, IPFamily.IPv6);
+      return message;
+    });
 
-      const send = this.sendOnSocket(name, message, MDNSServer.MDNS_PORT, isIPv6 ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4);
+    return Promise.all(this.socketNamesFor(service).map(async name => {
+      const group = name.endsWith("/6") ? MDNSServer.MULTICAST_IPV6 : MDNSServer.MULTICAST_IPV4;
+      const results = await Promise.all(messages.map(message => withSendTimeout(this.sendOnSocket(name, message, MDNSServer.MDNS_PORT, group), name)));
 
-      promises.push(withSendTimeout(send, name));
-    }
-
-    return Promise.all(promises);
+      return results.find(({ status }) => status !== "fulfilled") ?? results[0];
+    }));
   }
 
   public send(packet: DNSPacket, endpointOrInterface: EndpointInfo | InterfaceName): Promise<SendResult> {
@@ -682,6 +678,7 @@ export class MDNSServer {
       address: rinfo.address,
       port: rinfo.port,
       interface: socketNameOf(name, family),
+      direct,
     };
 
     if (packet.type === PacketType.QUERY) {

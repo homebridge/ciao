@@ -2,6 +2,17 @@
 // backslash "\\", so one string can carry a label holding a dot or a backslash, as an RFC 6763 4.1.1 instance name may.
 
 /**
+ * The most octets a label may hold, its length octet aside (RFC 1035 2.3.4).
+ */
+export const MAX_LABEL_OCTETS = 63;
+
+/**
+ * The most octets a name may take on the wire, as {@link wireLength} counts them: 255 for its labels with their length octets, and one for the root label.
+ * RFC 1035 2.3.4 does not say whether its 255 count the root label, and RFC 6762 Appendix C has them leave it out.
+ */
+export const MAX_NAME_OCTETS = 256;
+
+/**
  * Splits a name in presentation form into its raw labels, the empty root label last for a name that ends with the root, which is the array the label coder
  * encodes. A backslash quotes the character after it, so "\." and "\\" give a literal dot and backslash and "\X" gives X. A name holding no backslash
  * takes the native split, so it costs what a plain split costs.

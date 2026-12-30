@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { DNSLabelCoder } from "../DNSLabelCoder.ts";
 import { RType } from "../DNSPacket.ts";
+import { ResourceRecord } from "../ResourceRecord.ts";
 import { runRecordEncodingTest } from "../round-trip.helpers.ts";
 import { NSECRecord } from "./NSECRecord.ts";
 
@@ -30,6 +32,33 @@ describe("NSECRecord", () => {
         new NSECRecord("test.local.", "test.local.", [RType.TXT], 120),
       );
     });
+  });
+
+  // RFC 6762 6.1 has the field hold the record's own name, whatever else it holds ignored, and the rest of the record read as usual.
+  describe("the next domain name of a received record", () => {
+    const ownName = [ 7, ...Buffer.from("Kitchen"), 5, ...Buffer.from("local"), 0 ];
+
+    for (const [ label, field ] of [
+      ["the record's own name in full", ownName],
+      ["a pointer to the record's own name", [ 0xc0, 0 ]],
+      ["a pointer to a place past the packet, as a forwarder that rewrites none leaves", [ 0xc1, 0xff ]],
+      ["labels ahead of a pointer into the record's own fields", [ 1, 0x58, 0xc0, 20 ]],
+      ["another name", [ 6, ...Buffer.from("Pantry"), 0 ]],
+      ["a name past the limit of a DNS name", [ ...Array(5).fill([ 63, ...Buffer.alloc(63, "a") ]).flat(), 0 ]],
+    ] satisfies [string, number[]][]) {
+      it(`is read as its own name where the field holds ${label}`, () => {
+        const bitmap = [ 0, 1, 0x40 ];
+        const octets = field.length + bitmap.length;
+        const buffer = Buffer.from([ ...ownName, 0, RType.NSEC, 0x80, 1, 0, 0, 0, 120, octets >> 8, octets & 0xff, ...field, ...bitmap ]);
+        const coder = new DNSLabelCoder();
+
+        coder.initBuf(buffer);
+
+        const { data, readBytes } = ResourceRecord.decode({ address: "192.0.2.9", family: "IPv4", port: 5353 }, coder, buffer, 0);
+
+        assert.deepEqual([ data, readBytes ], [ new NSECRecord("Kitchen.local.", "Kitchen.local.", [RType.A], 120, true), buffer.length ]);
+      });
+    }
   });
 
   describe("dataEquals", () => {

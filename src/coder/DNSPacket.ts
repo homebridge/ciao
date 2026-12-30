@@ -40,10 +40,6 @@ export interface DNSResponseDefinition {
   legacyUnicast?: boolean, // used to define that we address and legacy unicast querier and thus need to handle that in encoding
 }
 
-function isQuery(query: DNSQueryDefinition | DNSProbeQueryDefinition): query is DNSQueryDefinition {
-  return "answers" in query;
-}
-
 function isProbeQuery(query: DNSQueryDefinition | DNSProbeQueryDefinition): query is DNSProbeQueryDefinition {
   return "authorities" in query;
 }
@@ -177,13 +173,17 @@ export class DNSPacket {
   }
 
   public static createDNSQueryPackets(definition: DNSQueryDefinition | DNSProbeQueryDefinition, udpPayloadSize = this.UDP_PAYLOAD_SIZE_IPV4): DNSPacket[] {
+    if (isProbeQuery(definition)) {
+      return this.createDNSProbePackets(definition, udpPayloadSize);
+    }
+
     const packets: DNSPacket[] = [];
 
     // packet is like the "main" packet
     const packet = new DNSPacket({
       type: PacketType.QUERY,
       questions: definition.questions,
-      additionals: isQuery(definition)? definition.additionals: undefined, // OPT record is included in additionals section
+      additionals: definition.additionals, // OPT record is included in additionals section
     });
     packets.push(packet);
 
@@ -197,7 +197,7 @@ export class DNSPacket {
 
     // related https://en.wikipedia.org/wiki/Knapsack_problem
 
-    if (isQuery(definition) && definition.answers) {
+    if (definition.answers) {
       let currentPacket = packet;
       let i = 0;
       const answers = definition.answers.concat([]); // concat basically creates a copy of the array
@@ -247,16 +247,37 @@ export class DNSPacket {
           packets.push(currentPacket);
         }
       }
-    } else if (isProbeQuery(definition) && definition.authorities) {
-      packet.addAuthorities(...definition.authorities);
-      const compressedLength = packet.getEncodingLength();
-
-      if (compressedLength > udpPayloadSize) {
-        assert.fail(`Probe query packet exceeds the mtu size (${compressedLength}>${udpPayloadSize}). Can't split probe queries at the moment!`);
-      }
     } // otherwise, the packet consist of only questions
 
     return packets;
+  }
+
+  /* Builds the packets of a probe: one when it fits, and otherwise as many as it needs, each with the questions that fit it and every record proposed for the names those
+   * ask for. A tiebreak compares all the records of a name (RFC 6762 8.2), so whoever hears a packet can weigh each name in it by that packet alone, and none is marked
+   * truncated, as the bit says that known answers follow (RFC 6762 18.5).
+   *
+   * A name whose records alone pass the payload size has them sent together all the same, in fragments. That departs from RFC 6762 17, which has a packet in fragments
+   * hold one record, as a part of the records would lose the tiebreak against a host that proposes the same ones.
+   */
+  private static createDNSProbePackets({ questions, authorities = [] }: DNSProbeQueryDefinition, udpPayloadSize: number): DNSPacket[] {
+    const packetOf = (asked: Question[]): DNSPacket => new DNSPacket({
+      authorities: authorities.filter(record => asked.some(question => question.getLowerCasedName() === record.getLowerCasedName())),
+      questions: asked,
+      type: PacketType.QUERY,
+    });
+    const parts: Question[][] = [];
+
+    for (const question of questions) {
+      const part = parts.at(-1);
+
+      if (part && packetOf([ ...part, question ]).getEncodingLength() <= udpPayloadSize) {
+        part.push(question);
+      } else {
+        parts.push([question]);
+      }
+    }
+
+    return parts.map(packetOf);
   }
 
   /**

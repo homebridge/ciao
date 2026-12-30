@@ -1,22 +1,20 @@
 import assert from "assert";
 import createDebug from "debug";
 import type { CiaoService } from "../CiaoService.ts";
-import type { DNSPacket } from "../coder/DNSPacket.ts";
 import { QType } from "../coder/dns-constants.ts";
 import { Question } from "../coder/Question.ts";
 import type { ResourceRecord } from "../coder/ResourceRecord.ts";
-import type { EndpointInfo, MDNSServer, TimedSendResult } from "../MDNSServer.ts";
+import type { MDNSServer, TimedSendResult } from "../MDNSServer.ts";
 import { broadcastFailure, SendResultFormatError } from "../MDNSServer.ts";
+import type { InterfaceName } from "../NetworkManager.ts";
 import type { Responder } from "../Responder.ts";
 import { ServiceState } from "../ServiceState.ts";
-import { toError } from "../util/errors.ts";
-import * as tiebreaking from "../util/tiebreaking.ts";
-import { rrComparator, TiebreakingResult } from "../util/tiebreaking.ts";
+import { errorMessage, toError } from "../util/errors.ts";
+import { runTiebreaking, TiebreakingResult } from "../util/tiebreaking.ts";
 
 type Timeout = NodeJS.Timeout;
 
 const PROBE_INTERVAL = 250; // 250ms as defined in RFC 6762 8.1.
-const LIMITED_PROBE_INTERVAL = 1000;
 const debug = createDebug("ciao:Prober");
 
 /**
@@ -34,23 +32,24 @@ export class Prober {
   private readonly server: MDNSServer;
   private readonly service: CiaoService;
 
-  private records: ResourceRecord[] = [];
-
   private timer?: Timeout;
-  private currentInterval: number = PROBE_INTERVAL;
   private promiseResolve?: (value?: void | PromiseLike<void>) => void;
   private promiseReject?: (reason?: unknown) => void;
 
   private sentFirstProbeQuery = false; // we MUST ignore responses received BEFORE the first probe is sent
   private sentQueriesForCurrentTry = 0;
-  private sentQueries = 0;
   /**
-   * Numbers the current probing attempt. An attempt ends when it succeeds or fails, and early by a cancel, a lost tiebreak, a rename or {@link startOver}, and
+   * Numbers the current probing attempt. An attempt ends when it succeeds or fails, and early by a cancel, {@link pause}, a rename or {@link startOver}, and
    * every ending goes through {@link clear}, which moves the number on. Each probe query captures the number before it is sent, and a query whose send resolves
    * after its attempt has ended must not re-arm the timer: whatever ended the attempt owns the Prober by then, and the service state alone cannot tell, as
    * the service is still probing after all but the cancel, and can be probing again under a new Prober after that.
    */
   private attempt = 0;
+  /**
+   * Whether a response has claimed a name of the service since it took the names it carries (see {@link handleClaim}). It stands for both names, as a host that holds
+   * both can tell of them in two responses, and each is not to cost a wait of its own.
+   */
+  private claimedBefore = false;
 
   constructor(responder: Responder, server: MDNSServer, service: CiaoService) {
     assert(responder, "responder must be defined");
@@ -61,8 +60,18 @@ export class Prober {
     this.service = service;
   }
 
-  public getService(): CiaoService {
-    return this.service;
+  /**
+   * Whether a query of the current attempt has left this host.
+   */
+  public hasAsked(): boolean {
+    return this.sentFirstProbeQuery;
+  }
+
+  /**
+   * Whether a timer stands, for the next query or the next attempt. Once the probe has succeeded none does, unless {@link startOver} has begun another attempt.
+   */
+  public isWaiting(): boolean {
+    return this.timer !== undefined;
   }
 
   /**
@@ -88,14 +97,30 @@ export class Prober {
       this.promiseResolve = resolve;
       this.promiseReject = reject;
 
-      this.awaitFirstQuery();
+      this.beginAttemptAfter(0);
     });
   }
 
-  // RFC 6762 8.1. The first query waits a random time, so that hosts that one event set off, such as a link that came up among them, do not all probe at once.
-  private awaitFirstQuery(): void {
-    this.timer = setTimeout(this.sendProbeRequest.bind(this), Math.random() * PROBE_INTERVAL);
-    this.timer.unref();
+  /* Begins an attempt once the wait given is over, and a random time after that (RFC 6762 8.1), so that hosts that one event set off, such as a link that came up among
+   * them, do not all probe at once. Two hosts whose probes crossed and that each lost a name to the other are such hosts as well: both wait a second, and with nothing
+   * random after it their probes would cross again, for good. Each service of a host waits a time of its own, which spreads the packets of that host.
+   *
+   * Every attempt comes by here ahead of its first query, whatever it waits for, so this is where a Responder whose services met too many conflicts holds it back. It
+   * asks for that pause once. An attempt that has waited it out has kept the five seconds RFC 6762 8.1 wants ahead of it, and were it to ask again, a service that
+   * nobody contests would wait for as long as others of the Responder go on being contested.
+   */
+  private beginAttemptAfter(milliseconds: number): void {
+    this.timer = setTimeout(() => {
+      const pause = this.responder.conflictRate.pause();
+
+      if (pause > 0) {
+        debug("Probing for '%s' waits %d ms, as the services of its Responder met too many conflicts", this.service.getFQDN(), pause);
+        this.timer = setTimeout(this.sendProbeRequest.bind(this), pause + Math.random() * PROBE_INTERVAL).unref();
+        return;
+      }
+
+      this.sendProbeRequest();
+    }, milliseconds + Math.random() * PROBE_INTERVAL).unref();
   }
 
   /**
@@ -103,7 +128,7 @@ export class Prober {
    * meanwhile.
    *
    * While no query of the attempt is out there is nothing to repeat, as the first one goes out on every interface with the records of that moment. The wait ahead of it
-   * is then left as it is, because the second after a lost tiebreak (RFC 6762 8.2) is not to be cut short.
+   * is then left as it is, because the second that follows a lost tiebreak (RFC 6762 8.2) or a claim is not to be cut short.
    */
   public startOver(): void {
     if (this.timer && this.sentQueriesForCurrentTry === 0) {
@@ -112,7 +137,7 @@ export class Prober {
 
     debug("Probing for '%s' starts over for a change of the network", this.service.getFQDN());
     this.clear();
-    this.awaitFirstQuery();
+    this.beginAttemptAfter(0);
   }
 
   public cancel(): void {
@@ -130,17 +155,16 @@ export class Prober {
     // Every attempt ends here, so a probe query still in flight finds the number moved on once its send resolves.
     this.attempt++;
 
-    // reset all values to default (so the Prober can be reused if it wasn't successful)
+    // The next attempt sends all of its queries, and hears nothing ahead of its first.
     this.sentFirstProbeQuery = false;
     this.sentQueriesForCurrentTry = 0;
   }
 
   /**
-   * End the current ongoing probing requests. If
-   * @param success
+   * Ends the current attempt.
+   * @param success - Whether the names were found free. The promise of {@link probe} is then settled, and the listeners are told of each name that changed.
    */
   private endProbing(success: boolean): void {
-    // reset all values to default (so the Prober can be reused if it wasn't successful)
     this.clear();
 
     if (success) {
@@ -155,38 +179,13 @@ export class Prober {
     // The query is on its way from here on, so what starts the probe over has one to repeat.
     this.timer = undefined;
 
-    if (this.sentQueriesForCurrentTry === 0) { // this is the first query sent, init some stuff
-      // RFC 6762 8.2. When a host is probing for a group of related records with the same
-      //    name (e.g., the SRV and TXT record describing a DNS-SD service), only
-      //    a single question need be placed in the Question Section, since query
-      //    type "ANY" (255) is used, which will elicit answers for all records
-      //    with that name.  However, for tiebreaking to work correctly in all
-      //    cases, the Authority Section must contain *all* the records and
-      //    proposed rdata being probed for uniqueness.
-
-      // It states all records, every A and AAAA record among them, though some are of no use on the interface a probe goes out on. The probe is then one
-      // packet for every interface, and a tiebreak (RFC 6762 8.2) compares the same records whichever interface another host's probe is heard on.
-      this.records = [
-        this.service.srvRecord(), this.service.txtRecord(),
-        this.service.ptrRecord(), ...this.service.subtypePtrRecords(),
-        ...this.service.allAddressRecords(),
-      ].sort(rrComparator); // we sort them for the tiebreaking algorithm
-      this.records.forEach(record => record.flushFlag = false);
-    }
-
     if (this.sentQueriesForCurrentTry >= 3) {
       // we sent three requests, and it seems like we weren't canceled, so we have a success right here
       this.endProbing(true);
       return;
     }
 
-    if (this.sentQueries >= 15) {
-      this.currentInterval = LIMITED_PROBE_INTERVAL;
-    }
-
     debug("Sending prober query number %d for '%s'...", this.sentQueriesForCurrentTry + 1, this.service.getFQDN());
-
-    assert(this.records.length > 0, "Tried sending probing request for zero record length!");
 
     const questions = [
       // probes SHOULD be sent with unicast response flag as of the RFC
@@ -195,20 +194,37 @@ export class Prober {
       new Question(this.service.getHostname(), QType.ANY, true),
     ];
 
+    // RFC 6762 8.2. When a host is probing for a group of related records with the same
+    //    name (e.g., the SRV and TXT record describing a DNS-SD service), only
+    //    a single question need be placed in the Question Section, since query
+    //    type "ANY" (255) is used, which will elicit answers for all records
+    //    with that name.  However, for tiebreaking to work correctly in all
+    //    cases, the Authority Section must contain *all* the records and
+    //    proposed rdata being probed for uniqueness.
+
+    // What it states for each name is for the service to say (see CiaoService's probedRecords). Every address of the service is among it, though some are of no use on
+    // the interface a probe goes out on. The probe is then the same on every interface, and a tiebreak (RFC 6762 8.2) compares the same records whichever interface the
+    // probe of another host is heard on.
+    const authorities = questions.flatMap(question => this.service.probedRecords(question.getLowerCasedName()));
+
+    // The cache-flush bit tells other hosts what to keep of a response (RFC 6762 10.2), and a probe only proposes.
+    for (const record of authorities) {
+      record.flushFlag = false;
+    }
+
     const attempt = this.attempt;
 
-    // sendQueryBroadcast builds and encodes the packet synchronously, so a probe
-    // query too big to fit an MTU-sized packet (a long TXT record plus subtype PTRs
-    // plus one address record per interface adds up) throws right here rather than
-    // rejecting. This runs from a setTimeout callback, so an escaping throw is an
-    // uncaught exception that takes the whole host process down instead of failing
-    // just this probe. Same reasoning as the try/catch in Announcer's send path.
+    // sendQueryBroadcast builds and encodes the packets synchronously, so a hostname
+    // with more addresses than fit the 9000 octets a packet may take (RFC 6762 17)
+    // throws right here rather than rejecting. This runs from a setTimeout callback,
+    // so an escaping throw is an uncaught exception that takes the whole host process
+    // down instead of failing just this probe. Same reasoning as the try/catch in
+    // Announcer's send path.
     let broadcast: Promise<TimedSendResult[]>;
     try {
       broadcast = this.server.sendQueryBroadcast({
         questions: questions,
-        // TODO certified homekit accessories only include the main service PTR record
-        authorities: this.records, // include records we want to announce in authorities to support Simultaneous Probe Tiebreaking (RFC 6762 8.2.)
+        authorities: authorities,
       }, this.service);
     } catch (error) {
       // debug: this rejects the probe, and the Responder logs and retries it - the console
@@ -244,77 +260,82 @@ export class Prober {
 
       this.sentFirstProbeQuery = true;
       this.sentQueriesForCurrentTry++;
-      this.sentQueries++;
 
-      this.timer = setTimeout(this.sendProbeRequest.bind(this), this.currentInterval);
+      this.timer = setTimeout(this.sendProbeRequest.bind(this), PROBE_INTERVAL);
       this.timer.unref();
 
       this.checkLocalConflicts();
     }).catch(error => {
-      // Terminal handler. endProbing(true) emits 'name-change' to the consumer, and a
-      // throwing consumer listener would otherwise become an unhandled rejection with
-      // no caller to catch it - there is none, this chain is started from a timer.
+      // Terminal handler for what follows the send, such as the check against the other services of the Responder. This chain is started from a timer, so an error
+      // has no caller to catch it and would otherwise become an unhandled rejection, which ends the host process.
       console.error(`Probing for '${this.service.getFQDN()}' failed unexpectedly: ${error?.message ?? error}`);
     });
   }
 
+  // The server hands us none of our own packets, so no answer from the network tells of a name that another service of this Responder holds. Each name is asked for by
+  // itself, as a service can be ahead of this one for the one and not for the other, and those that are taken are given up together.
   private checkLocalConflicts() {
-    let containsAnswer = false;
-    for (const service of this.responder.getAnnouncedServices()) {
+    const taken = new Set<string>();
+    const fqdn = this.service.getLowerCasedFQDN();
+    const hostname = this.service.getLowerCasedHostname();
+
+    for (const service of this.responder.getServicesAheadOf(this.service, fqdn)) {
+      if (service.getLowerCasedFQDN() === fqdn) {
+        taken.add(fqdn);
+      }
+    }
+
+    for (const service of this.responder.getServicesAheadOf(this.service, hostname)) {
       // services of this responder may share a hostname, as long as they publish the same addresses for it (#20)
-      if (service.getLowerCasedFQDN() === this.service.getLowerCasedFQDN()
-        || service.getLowerCasedHostname() === this.service.getLowerCasedHostname() && !service.sharesAddressRecordsWith(this.service)) {
-        containsAnswer = true;
-        break;
+      if (service.getLowerCasedHostname() === hostname && !service.sharesAddressRecordsWith(this.service)) {
+        taken.add(hostname);
       }
     }
 
-    if (containsAnswer) {
+    if (taken.size > 0) {
       debug("Probing for '%s' failed as of local service. Doing a name change", this.service.getFQDN());
-      this.handleNameChange();
+      this.giveWay(taken);
     }
   }
 
-  handleResponse(packet: DNSPacket, endpoint: EndpointInfo): void {
-    if (!this.sentFirstProbeQuery || !this.service.advertisesOnInterface(endpoint.interface)) {
-      return;
+  /**
+   * Takes a response of another host that claims names of the service. The first one under the names it carries has it wait a second and probe again under the same
+   * names, and any further one has it take another in place of each name claimed. A packet can be older than what holds now, one with an address that this host has since
+   * given up among them, and a host that does hold a name answers the next probe for it as well. So the service defers to a first claim by its wait and chooses another
+   * name at the second one, where RFC 6762 8.1 has it choose at once.
+   *
+   * What one response says comes once for each socket that heard it. The first copy ends the attempt, so the others find a prober that has not asked.
+   *
+   * @param claimed - The names the response claims, in lower case.
+   * @returns Whether the names are given up.
+   */
+  public handleClaim(claimed: ReadonlySet<string>): boolean {
+    if (this.claimedBefore) {
+      this.giveWay(claimed);
+      return true;
     }
 
-    // A record with a ttl of zero is a goodbye (RFC 6762 10.1): its sender is giving the name up, not holding it, so it answers no probe.
-    const holdsProbedName = (record: ResourceRecord): boolean => record.ttl !== 0
-      && (record.getLowerCasedName() === this.service.getLowerCasedFQDN() || record.getLowerCasedName() === this.service.getLowerCasedHostname());
-
-    let containsAnswer = false;
-    // search answers and additionals for answers to our probe queries
-    for (const record of packet.answers.values()) {
-      if (holdsProbedName(record)) {
-        containsAnswer = true;
-        break;
-      }
-    }
-    for (const record of packet.additionals.values()) {
-      if (holdsProbedName(record)) {
-        containsAnswer = true;
-        break;
-      }
-    }
-
-    if (containsAnswer) { // abort and cancel probes
-      debug("Probing for '%s' failed. Doing a name change", this.service.getFQDN());
-      this.handleNameChange();
-    }
+    this.claimedBefore = true;
+    this.pause();
+    return false;
   }
 
-  private handleNameChange() {
+  /**
+   * Ends the attempt, as another host or another service of this Responder holds a name of the service, and probes again a second later under another name in place of
+   * each that is taken. Names that are taken together are given up together, as one left for the next round would cost the service one more second and one more probe.
+   *
+   * @param taken - The names that are taken, in lower case.
+   */
+  public giveWay(taken: ReadonlySet<string>): void {
     this.endProbing(false); // reset the prober
     this.service.serviceState = ServiceState.UNANNOUNCED;
 
     try {
-      this.service.incrementName();
+      this.service.incrementName(taken);
     } catch (error) {
       /* A rename no prefix of the name fits throws with the service unchanged. The probe is rejected with it, as the catch around the query build rejects
-       * a probe, so the Responder retries the advertisement and the ones queued behind it move on, where a throw escaping here would leave the probe
-       * pending and the queue waiting on it. The service stays UNANNOUNCED, as the Responder holds a service whose probe rejected.
+       * a probe, so the Responder tries the service again, where a throw escaping here would leave the probe pending for good. The service stays
+       * UNANNOUNCED, as the Responder holds a service whose probe rejected.
        */
       debug("Failed to rename '%s' after a conflict: %s", this.service.getFQDN(), error instanceof Error? error.message: String(error));
       this.promiseReject!(toError(error));
@@ -322,72 +343,50 @@ export class Prober {
     }
 
     this.service.serviceState = ServiceState.PROBING;
+    // Nobody has been heard to claim the name it carries from here on.
+    this.claimedBefore = false;
 
-    this.timer = setTimeout(this.sendProbeRequest.bind(this), 1000);
-    this.timer.unref();
+    this.beginAttemptAfter(1000);
   }
 
-  handleQuery(packet: DNSPacket, endpoint: EndpointInfo): void {
-    if (!this.sentFirstProbeQuery || !this.service.advertisesOnInterface(endpoint.interface)) {
-      return;
-    }
+  /**
+   * Whether the service loses a name to another host that probes for it at the same time (RFC 6762 8.2): the records that host proposes for the name are the later ones.
+   * Each name is decided by its own records, so neither has a say in the other.
+   *
+   * A probe of our own can come back, as other bytes or once the server has forgotten it. While the records of the service are what they were, it states the very same
+   * ones, which is a tie and no loss, as is the probe of another service of this Responder for a hostname the two share. One from before an address changed reads as
+   * another host's, as nothing in it tells the two apart. It can win, and then costs the service the second that a stale probe is meant to cost.
+   *
+   * @param asked - The names the other host's packet asks for, in lower case. What it proposes for any other name decides nothing.
+   * @param proposed - The records the packet proposes.
+   * @param interfaceName - The name of the socket that heard them.
+   */
+  public losesTo(asked: ReadonlySet<string>, proposed: readonly ResourceRecord[], interfaceName: InterfaceName): boolean {
+    return this.service.advertisesOnInterface(interfaceName) && [ this.service.getLowerCasedFQDN(), this.service.getLowerCasedHostname() ].some(name => {
+      const theirs = asked.has(name) ? proposed.filter(record => record.getLowerCasedName() === name) : [];
 
-    // if we are currently probing and receiving a query which is also a probing query
-    // which matches the desired name we run the tiebreaking algorithm to decide on the winner
-    let needsTiebreaking = false;
-    for (const question of packet.questions.values()) {
-      if (question.getLowerCasedName() === this.service.getLowerCasedFQDN() || question.getLowerCasedName() === this.service.getLowerCasedHostname()) {
-        needsTiebreaking = true;
-        break;
+      try {
+        return theirs.length > 0 && runTiebreaking(this.service.probedRecords(name), theirs) === TiebreakingResult.OPPONENT;
+      } catch (error) {
+        /* The records are compared as they would be written, and some that can be read cannot be: each octet of a label that is no UTF-8 is read as a character of three
+         * octets, which can carry the label past the 63 it may hold. The name is then left undecided and the probe goes on, so such a record costs this name its
+         * tiebreak and nothing else. Should the other host go on as well, the first to announce the name has it.
+         */
+        debug("The records another host proposes for '%s' cannot be compared: %s", name, errorMessage(error));
+        return false;
       }
-    }
-
-
-    if (needsTiebreaking) {
-      this.doTiebreaking(packet);
-    }
+    });
   }
 
-  private doTiebreaking(packet: DNSPacket): void {
-    if (!this.sentFirstProbeQuery) { // ignore queries if we are not sending
-      return;
-    }
+  /**
+   * Ends the attempt and probes again a second later under the same names. The wait guards against a stale packet: another host that does hold a name answers the next
+   * queries (RFC 6762 8.2).
+   */
+  public pause(): void {
+    debug("Another host probes for a name of '%s' or claims one. We are waiting a second and try to probe again...", this.service.getFQDN());
 
-    // first of all check if the contents of authorities answers our query
-    let conflict = packet.authorities.size === 0;
-    for (const record of packet.authorities.values()) {
-      if (record.getLowerCasedName() === this.service.getLowerCasedFQDN() || record.getLowerCasedName() === this.service.getLowerCasedHostname()) {
-        conflict = true;
-        break;
-      }
-    }
-    if (!conflict) {
-      return;
-    }
-    // now run the actual tiebreaking algorithm to decide the winner
-
-    // A tiebreak is run for another host's probe alone, as the server hands us none of our own packets while it knows them.
-
-    // first of all build our own records
-    const answers = this.records; // already sorted
-    const opponent = Array.from(packet.authorities.values()).sort(tiebreaking.rrComparator);
-
-    const result = tiebreaking.runTiebreaking(answers, opponent);
-
-    if (result === TiebreakingResult.HOST) {
-      debug("'%s' won the tiebreak. We gonna ignore the other probing request!", this.service.getFQDN());
-    } else if (result === TiebreakingResult.OPPONENT) {
-      debug("'%s' lost the tiebreak. We are waiting a second and try to probe again...", this.service.getFQDN());
-
-      this.endProbing(false); // cancel the current probing
-
-      // wait 1 second and probe again (this is to guard against stale probe packets)
-      // If it wasn't a stale probe packet, the other host will correctly respond to our probe queries by then
-      this.timer = setTimeout(this.sendProbeRequest.bind(this), 1000);
-      this.timer.unref();
-    }
-    // Otherwise it is a tie: both sides hold exactly the same records, so there is no conflict (RFC 6762 8.2.1). A probe of our own that comes back once the
-    // server has forgotten it ends here too, so a tie is not logged.
+    this.endProbing(false);
+    this.beginAttemptAfter(1000);
   }
 
 }

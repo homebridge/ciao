@@ -102,16 +102,11 @@ export class NSECRecord extends ResourceRecord {
   public static decodeData(coder: DNSLabelCoder, header: RecordRepresentation, buffer: Buffer, offset: number): DecodedData<NSECRecord> {
     const oldOffset = offset;
 
-    /**
-     * Quick note to the line below. We base "false" as the second argument to decodeName, telling
-     * it to not resolve pointers.
-     * We discovered that especially UniFi routers with a VLAN setup and mdns forwarding enabled,
-     * fail to properly encode pointers inside the nextDomainName field.
-     * Those pointers simply point to random points in the record data, resulting in decoding to fail.
-     * As the field doesn't have any meaning, and we simply don't use it, we just skip decoding for now.
+    /* The next domain name is passed over, and the record holds its own name for it. That is what the field holds in Multicast DNS, and whatever else it holds is
+     * to be ignored, with the rest of the record read as usual (RFC 6762 6.1). UniFi routers that forward mDNS between VLANs leave a compression pointer in it that
+     * leads to a random place of the packet, so to decode the name would lose the record, and could lose the packet.
      */
-    const decodedNextDomainName = coder.decodeName(offset, false);
-    offset += decodedNextDomainName.readBytes;
+    offset += coder.skipName(offset, buffer.length);
 
     const rrTypes: RType[] = [];
     while (offset < buffer.length) {
@@ -133,7 +128,7 @@ export class NSECRecord extends ResourceRecord {
     }
 
     return {
-      data: new NSECRecord(header, decodedNextDomainName.data, rrTypes),
+      data: new NSECRecord(header, header.name, rrTypes),
       readBytes: offset - oldOffset,
     };
   }

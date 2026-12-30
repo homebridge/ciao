@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it, mock } from "node:test";
-import type { OpCode, PacketDefinition, PacketFlags, RCode } from "./DNSPacket.ts";
+import type { DNSProbeQueryDefinition, OpCode, PacketDefinition, PacketFlags, RCode } from "./DNSPacket.ts";
 import { DNSPacket, PacketType, QClass, QType, RType, udpPayloadSizeFromEnv } from "./DNSPacket.ts";
 import { Question } from "./Question.ts";
 import { AAAARecord } from "./records/AAAARecord.ts";
@@ -45,14 +45,15 @@ describe("DNSPacket", () => {
       ],
     })[0]);
 
-    runPacketEncodingTest(DNSPacket.createDNSQueryPackets({
+    runPacketEncodingTest(new DNSPacket({
+      type: PacketType.QUERY,
       questions: [
         new Question("test.local", QType.ANY, false, QClass.ANY),
       ],
       authorities: [
         new ARecord("test.local.", "192.168.178.1"),
       ],
-    })[0]);
+    }));
   });
 
   // Regression: the size checks inside the known-answer splitting loop measured the
@@ -87,6 +88,39 @@ describe("DNSPacket", () => {
     assert.equal(carried, answers.length);
     packets.slice(0, -1).forEach(packet => assert.equal(packet.flags.truncation, true));
     assert.ok(!packets[packets.length - 1].flags.truncation);
+  });
+
+  // A tiebreak compares every record of a name (RFC 6762 8.2), so a name's question and all of its records share one packet, whatever that comes to.
+  describe("a probe", () => {
+    const names = [ "Kitchen._hap._tcp.local.", "Kitchen.local." ];
+    const probeOf = (addresses: number): DNSProbeQueryDefinition => ({
+      authorities: [
+        new SRVRecord(names[0], names[1], 4711), ...Array.from({ length: addresses }, (_, index) => new ARecord(names[1], "192.0.2." + (index + 1))),
+      ],
+      questions: names.map(name => new Question(name, QType.ANY)),
+    });
+    // Each packet by the names it asks for and those its records stand under.
+    const layout = (packets: DNSPacket[]): string[][][] => packets.map(({ authorities, questions }) => (
+      [ questions, authorities ].map(section => [...section.values()].map(({ name }) => name))
+    ));
+
+    it("goes in one packet up to the very length its names and their records take together, and in one for each name past that", () => {
+      const together = new DNSPacket({ ...probeOf(2), type: PacketType.QUERY }).encode();
+      const [ whole, ...others ] = DNSPacket.createDNSQueryPackets(probeOf(2), together.length);
+      const split = DNSPacket.createDNSQueryPackets(probeOf(2), together.length - 1);
+
+      assert.deepEqual([ whole.encode(), others ], [ together, [] ]);
+      assert.deepEqual(layout(split), [ [ [names[0]], [names[0]] ], [ [names[1]], [ names[1], names[1] ] ] ]);
+      // No known answers follow, which is what the bit says (RFC 6762 18.5).
+      assert.ok(split.every(({ flags }) => !flags.truncation));
+    });
+
+    it("has a name whose records pass the payload size by themselves go with all of them in one packet", () => {
+      const packets = DNSPacket.createDNSQueryPackets(probeOf(200));
+
+      assert.deepEqual(layout(packets), [ [ [names[0]], [names[0]] ], [ [names[1]], Array(200).fill(names[1]) ] ]);
+      assert.ok(packets[1].encode().length > DNSPacket.UDP_PAYLOAD_SIZE_IPV4);
+    });
   });
 
   describe("a set of records to respond with (RFC 6762 17)", () => {
@@ -210,8 +244,8 @@ describe("DNSPacket", () => {
       ...ptrRecord([ 0xC0, 12 ], [ labelLength, ...Buffer.alloc(labelLength, "x"), 0xC0, 12 ]),
     ]);
 
-    assert.equal(DNSPacket.decode(context, packet(61)).answers.size, 2); // 62 + 193 = 255 bytes
-    assert.throws(() => DNSPacket.decode(context, packet(62)), /maximum length/); // 256 bytes
+    assert.equal(DNSPacket.decode(context, packet(62)).answers.size, 2); // 63 + 193 = 256 bytes, the root label's among them
+    assert.throws(() => DNSPacket.decode(context, packet(63)), /maximum length/); // 257 bytes
   });
 
   describe("canBeCombinedWith", () => {

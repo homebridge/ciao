@@ -3,7 +3,7 @@ import assert from "assert";
 import createDebug from "debug";
 import { EventEmitter } from "events";
 import net from "net";
-import { RType } from "./coder/dns-constants.ts";
+import { RClass, RType } from "./coder/dns-constants.ts";
 import { AAAARecord } from "./coder/records/AAAARecord.ts";
 import { ARecord } from "./coder/records/ARecord.ts";
 import { NSECRecord } from "./coder/records/NSECRecord.ts";
@@ -19,10 +19,9 @@ import { NetworkManager } from "./NetworkManager.ts";
 import type { Announcer } from "./responder/Announcer.ts";
 import { ServiceState } from "./ServiceState.ts";
 import { dnsLowerCase } from "./util/dns-equal.ts";
-import { escapeLabel, splitLabels, splitRelativeName, wireLength } from "./util/dns-labels.ts";
+import { escapeLabel, MAX_LABEL_OCTETS, MAX_NAME_OCTETS, splitLabels, splitRelativeName, wireLength } from "./util/dns-labels.ts";
 import { errorStack } from "./util/errors.ts";
 import * as domainFormatter from "./util/domain-formatter.ts";
-import { formatReverseAddressPTRName } from "./util/domain-formatter.ts";
 
 // The state is part of the service's model, so it is exported on beside the class that carries it.
 export { ServiceState };
@@ -33,28 +32,42 @@ const debug = createDebug("ciao:CiaoService");
  * Apple's mDNSResponder reads no more than 8192 octets of record data.
  *
  * It also leaves the record room in a packet of its own. RFC 6762 17 holds a packet to 9000 octets with its headers, 48 of them over IPv6, which leaves 8952 for
- * the message. With its name at 255 octets the record takes 277 beside its data, 12 for the message header, 255 for the name and 10 for its other fields, which
- * would allow 8675.
+ * the message. With its name at 256 octets the record takes 278 beside its data, 12 for the message header, 256 for the name and 10 for its other fields, which
+ * would allow 8674.
  */
 const MAX_TXT_OCTETS = 8192;
 
-// A service name numbered like "My Service (2)", and a hostname's last own label, raw, numbered like "My-Computer-(2)".
-const numberedServiceNamePattern = /^(.*) \((\d+)\)$/;
-const numberedHostnameLabelPattern = /^(.*)-\((\d+)\)$/;
+// A service name numbered like "My Service (2)", and a hostname's last own label, raw, numbered like "My-Computer-(2)". What stands ahead of the number may hold a
+// line break. A longer run of digits than these read is part of the name and no number, as JavaScript cannot tell each large number from the next, so counting one up
+// could give the name it already is.
+const numberedServiceNamePattern = /^(.*) \((\d{1,9})\)$/s;
+const numberedHostnameLabelPattern = /^(.*)-\((\d{1,9})\)$/s;
 
-/* The label a rename numbers: the raw base cut to its longest prefix that leaves room for the suffix within the octets the label may take, and the suffix
- * after it, the base read raw because a label in presentation form would be measured by its escapes too. The cut steps by grapheme cluster, the character
- * a reader sees, so a flag, a letter with its combining accent or an emoji sequence is kept or dropped whole. A runtime without Intl.Segmenter, such as a
- * Node built without Intl, steps by code point instead, as for...of iterates, which never splits a surrogate pair. When the first cluster alone is wider
- * than the room, no part of the base fits and the label is the suffix alone. When the suffix alone passes the octets no prefix fits, and the rename is
- * refused with the sentence naming what it renames.
+// What a label is without the number it ends in, and that number. A label that ends in none counts as the first of its base, and so does one that ends in 0.
+function splitNumber(label: string, pattern: RegExp): { base: string; number: number } {
+  const [ , base, number ] = label.match(pattern) ?? [ label, label, "1" ];
+
+  return { base, number: Math.max(Number(number), 1) };
+}
+
+/* The next label of a name that is taken: the raw base cut to its longest prefix that leaves room for the suffix within the octets the label may take, and the suffix
+ * after it, the base read raw because a label in presentation form would be measured by its escapes too. A label holds at most MAX_LABEL_OCTETS, and the octets
+ * the rest of its name takes on the wire, which the caller gives, can bound it further, as those, the label and the octet that holds its length come to at most
+ * MAX_NAME_OCTETS.
+ *
+ * The cut steps by grapheme cluster, the character a reader sees, so a flag, a letter with its combining accent or an emoji sequence is kept or dropped whole.
+ * A runtime without Intl.Segmenter, such as a Node built without Intl, steps by code point instead, as for...of iterates, which never splits a surrogate pair.
+ * When the first cluster alone is wider than the room, no part of the base fits and the label is the suffix alone. A space the cut leaves at the end goes too, as
+ * the suffix sets itself off from the base. When the suffix alone passes the octets no prefix fits, and the rename is refused with the sentence naming what it
+ * renames.
  */
-function numberedLabel(base: string, suffix: string, octets: number, renamed: string): string {
+function nextLabel(base: string, suffix: string, otherOctets: number, renamed: string): string {
+  const octets = Math.min(MAX_LABEL_OCTETS, MAX_NAME_OCTETS - 1 - otherOctets);
   let room = octets - Buffer.byteLength(suffix);
 
   if (room < 0) {
-    throw new Error(renamed + " has no prefix that fits with the number '" + suffix + "' in the " + octets + " octets its label may take, within the 63 " +
-      "a DNS label and the 255 a DNS name may hold.");
+    throw new Error(renamed + " has no prefix that fits with the number '" + suffix + "' in the " + octets + " octets its label may take, within the " +
+      MAX_LABEL_OCTETS + " a DNS label may hold and the " + MAX_NAME_OCTETS + " a DNS name may take.");
   }
 
   if (Buffer.byteLength(base) <= room) {
@@ -76,7 +89,27 @@ function numberedLabel(base: string, suffix: string, octets: number, renamed: st
     prefix += character;
   }
 
-  return prefix + suffix;
+  return prefix.trimEnd() + suffix;
+}
+
+/* Holds the hostname a service is created with to the limits in octets on the wire: every label, the domain's among them, takes 1 to MAX_LABEL_OCTETS and the whole
+ * hostname at most MAX_NAME_OCTETS. The domain's labels are asked about here alone, which is why formatFQDN asks about the instance label and the whole name. A
+ * rename keeps to the limits by its cut (see nextLabel).
+ */
+function checkHostname(hostname: string): void {
+  const labels = splitLabels(hostname);
+
+  for (const label of labels.slice(0, -1)) {
+    const labelOctets = Buffer.byteLength(label);
+
+    assert(labelOctets >= 1 && labelOctets <= MAX_LABEL_OCTETS, "The hostname '" + hostname + "' holds a label of " + labelOctets + " octets, where a DNS label " +
+      "takes 1 to " + MAX_LABEL_OCTETS + ".");
+  }
+
+  const octets = wireLength(labels);
+
+  assert(octets <= MAX_NAME_OCTETS, "The hostname '" + hostname + "' takes " + octets + " octets on the wire, more than the " + MAX_NAME_OCTETS +
+    " a DNS name may take.");
 }
 
 /**
@@ -113,7 +146,8 @@ export type ServiceType = typeof ServiceType[keyof typeof ServiceType];
  */
 export interface ServiceOptions {
   /**
-   * Instance name of the service
+   * Instance name of the service, which is advertised as it is given. When another service on the network has the name already, a number is put on its end, as in
+   * "My Service (2)", or the number that is there is counted up, whoever wrote it.
    */
   name: string;
   /**
@@ -141,7 +175,7 @@ export interface ServiceOptions {
    * character after it, and each space in it becomes a dash.
    * If undefined, the hostname is derived from the service name as one label, in which each space and each dot becomes a dash.
    * Creating the service throws when a label of the hostname, the domain's among them, is empty or takes more than 63 octets, or when the hostname with
-   * its domain takes more than 255 octets on the wire.
+   * its domain takes more than 256 octets on the wire, the root label's among them.
    */
   hostname?: string;
   /**
@@ -155,7 +189,7 @@ export interface ServiceOptions {
    * Adds ability to set custom domain. Will default to "local".
    * The domain will also be automatically appended to the hostname.
    * Creating the service throws when a label of the domain is empty or takes more than 63 octets, with an error naming the hostname it is appended to, or
-   * when the domain carries the service's full name past 255 octets on the wire, with an error naming that name.
+   * when the domain carries the service's full name past 256 octets on the wire, the root label's among them, with an error naming that name.
    */
   domain?: string;
 
@@ -207,8 +241,24 @@ export interface ServiceRecords {
   aaaa: Record<InterfaceName, AAAARecord>; // link-local
   aaaaR: Record<InterfaceName, AAAARecord>; // routable AAAA
   aaaaULA: Record<InterfaceName, AAAARecord>; // unique local address
-  reverseAddressPTRs: Record<IPAddress, PTRRecord>; // indexed by address
 }
+
+/**
+ * What the records of another host's response are to a service.
+ */
+interface Judgment {
+  /**
+   * The names of the service that the other host claims, in lower case.
+   */
+  readonly claimed: ReadonlySet<string>;
+  /**
+   * The records heard for which other hosts are owed the service's own once more.
+   */
+  readonly toRestore: readonly ResourceRecord[];
+}
+
+// What a response that says nothing of a service is to it. Every service judges every response this host hears, and most say nothing of it, so they share this answer.
+const NOTHING_OF_OURS: Judgment = { claimed: new Set(), toRestore: [] };
 
 /**
  * Events thrown by a CiaoService
@@ -217,23 +267,25 @@ export interface ServiceRecords {
  */
 export const ServiceEvent = {
   /**
-   * Event is called when the Prober identifies that the name for the service is already used
-   * and thus resolve the name conflict by adjusting the name (e.g. adding ' (2)' to the name).
-   * A name the number would carry past the 63 octets of a DNS label, or past the 255 of a DNS name with
+   * Event is called when the name of the service was in use already, once the Prober has found the name free that the service took in its place
+   * (e.g. with ' (2)' added to it). It says nothing of the hostname, which changes only when it is in use itself.
+   * A name the number would carry past the 63 octets of a DNS label, or past the 256 of a DNS name with
    * the rest of the service's name, is shortened first, on a character boundary, so the new name can be shorter than the old one.
    * This change must be persisted and thus a listener must hook up to this event
-   * in order for the name to be persisted.
+   * in order for the name to be persisted. A service created under the persisted name with no hostname supplied takes the hostname
+   * derived from that name, which need not be the one this service has (see {@link ServiceEvent.HOSTNAME_CHANGED}).
    */
   NAME_CHANGED: "name-change",
   /**
-   * Event is called when the Prober identifies that the hostname for the service is already used
-   * and thus resolve the name conflict by adjusting the hostname (e.g. adding '-(2)' to its last label, ahead of the domain).
+   * Event is called when the hostname of the service was in use already, once the Prober has found the hostname free that the service took in its place
+   * (e.g. with '-(2)' added to its last label, ahead of the domain). It says nothing of the name, which changes only when it is in use itself.
    * That label is shortened first, as the name is, when the number would carry it past the 63 octets of a DNS label or the
-   * hostname past the 255 of a DNS name. The event reports the hostname without the domain.
-   * The name change must be persisted. As the hostname is an optional parameter, it is derived
-   * from the service name if not supplied.
-   * If you supply a custom hostname (not automatically derived from the service name) you must
-   * hook up a listener to this event in order for the hostname to be persisted.
+   * hostname past the 256 of a DNS name. The event reports the hostname without the domain.
+   * As the hostname is an optional parameter, it is derived from the service name if not supplied, each time a service is created. So a
+   * service keeps a hostname from one start to the next only when that hostname is supplied: hook up a listener to this event and persist
+   * what it reports, or what {@link CiaoService.getHostname} returns less its domain, and supply it as the hostname from then on. That holds
+   * for a service whose name alone was changed as well, as the hostname derived from its new name is another than the one it has.
+   * A hostname that changes with nobody listening is told of in the debug output alone.
    */
   HOSTNAME_CHANGED: "hostname-change",
 } as const;
@@ -369,6 +421,16 @@ export class CiaoService extends EventEmitter {
    */
   addressesUnannounced = false;
   /**
+   * Whether other hosts are owed the records of the service once more, as a response of another host has one of them leave their caches too soon (RFC 6762 6.6 and 10).
+   * The {@link Responder} raises it. The {@link Announcer} lowers it as it sets out to build a packet of every record, so what is heard from then on is owed another
+   * one. A packet that does not get through is not made up for, as what goes on being sent is heard again.
+   *
+   * An announcement that got through is followed by a packet when this was raised while its last one was on its way. Nothing follows one that failed: what is owed by
+   * then stays owed, and the next packet of every record or the next update pays it.
+   * @private
+   */
+  restoreOwed = false;
+  /**
    * When the {@link Announcer} last sent a packet that announced records of the service, an update's among them, so that it can keep the second between two such packets
    * (RFC 6762 6) where the {@link Responder} asks for it. A goodbye does not count. Other hosts keep a withdrawn record for one more second (RFC 6762 10.1), and an
    * announcement that waited as long after the goodbye would come as they let go of it.
@@ -390,6 +452,13 @@ export class CiaoService extends EventEmitter {
   currentAnnouncer?: Announcer;
   private serviceRecords?: ServiceRecords;
   /**
+   * The records of {@link serviceRecords} by their names in lower case: the SRV and the TXT record under the instance name, every address under the hostname, and the
+   * pointers to the service under its type and its subtypes. A response of another host is weighed against them (see {@link judge}), and a probe states the SRV record
+   * and the addresses (see {@link probedRecords}). The pointer from the service type enumeration to its type is left out, as every host with a service of the type
+   * sends it. The very records are kept by name here as they are built, since every service weighs every response.
+   */
+  private recordsByName: ReadonlyMap<string, readonly ResourceRecord[]> = new Map();
+  /**
    * Counts how often {@link serviceRecords} was built, so equal readings mean the records are the same ones.
    */
   private recordsGeneration = 0;
@@ -397,16 +466,11 @@ export class CiaoService extends EventEmitter {
   private destroyed = false;
   private destroyPromise?: Promise<void>;
   /**
-   * Whether the service is meant to be on the network: set by {@link advertise}, and cleared only by {@link end} and {@link destroy}. A queued
-   * advertisement reads it at its turn and is dropped once it is cleared, while the retry after a failed probe and every republish, which re-enter the
-   * Responder without passing through {@link advertise}, find it still set.
+   * The name and the hostname the listeners know the service by: those it was created with, until {@link informAboutNameUpdates} tells of others. They are kept here and
+   * not by the Prober that renamed the service, as a probe that fails after the rename is tried again by another one.
    */
-  private advertisementIntent = false;
-  /**
-   * Whether the listeners are still to be told of a rename after a conflict. {@link incrementName} raises it and {@link informAboutNameUpdates} lowers it. It is kept
-   * here and not by the Prober that renamed the service, as a probe that fails after the rename is tried again by another one.
-   */
-  private renameUntold = false;
+  private toldName: string;
+  private toldHostname: string;
 
   /**
    * Constructs a new service. Please use {@link Responder.createService} to create new service.
@@ -471,6 +535,7 @@ export class CiaoService extends EventEmitter {
     const ownPart = domainFormatter.removeTLD(hostname, this.serviceDomain);
 
     this.hostname = ownPart.replace(/ /g, "-") + hostname.slice(ownPart.length);
+    checkHostname(this.hostname);
     this.loweredHostname = dnsLowerCase(this.hostname);
 
     this.port = options.port;
@@ -513,11 +578,8 @@ export class CiaoService extends EventEmitter {
 
     this.txt = options.txt? CiaoService.txtBuffersFromRecord(options.txt): [];
 
-    /* The call aligns the numbers a persisted name and hostname carry, and it rebuilds the hostname's own labels, each split and escaped again. The hostname
-     * reaches it already spelled from its labels the way the label coder decodes it, as formatHostname builds it, so the rebuild keeps that spelling and the
-     * hostname the service holds is the one a received packet carries.
-     */
-    this.incrementName(true);
+    this.toldName = this.name;
+    this.toldHostname = this.hostname;
   }
 
   /**
@@ -526,10 +588,10 @@ export class CiaoService extends EventEmitter {
    *  - Once probed unique the service will be announced (as defined in RFC 6762 8.3).
    *
    *  The returned promise resolves once the service was probed unique and its announcement has started. A probe that left this host on no interface is tried
-   *  again every two seconds, and the promise of a single call stays pending until one gets through, for as long as that takes when the interfaces the service is
-   *  restricted to are not there. The loopback counts where there is no other interface to send on. The promise also resolves, without announcing, when the
-   *  advertisement is withdrawn first: by {@link end}, by {@link destroy} or by the shutdown of the Responder. A second call while the service is still probing
-   *  resolves once that probing, and any advertisement queued behind it, has settled. The promise rejects when the service is already announced.
+   *  again every two seconds, and the promise stays pending until one gets through, for as long as that takes when the interfaces the service is restricted to
+   *  are not there. The loopback counts where there is no other interface to send on. The promise also resolves, without announcing, when the advertisement is
+   *  withdrawn first, in the call that withdraws it: by {@link end}, by {@link destroy} or by the shutdown of the Responder. A second call before the first has
+   *  settled joins it, and both settle together. The promise rejects when the service is already announced.
    */
   public advertise(): Promise<void> {
     assert(!this.destroyed, "Cannot publish destroyed service!");
@@ -539,7 +601,6 @@ export class CiaoService extends EventEmitter {
       debug("[%s] WARN: No listeners found for a potential name change on the 'name-change' event!", this.name);
     }
 
-    this.advertisementIntent = true;
     return new Promise((resolve, reject) => {
       this.emit(InternalServiceEvent.PUBLISH, error => error? reject(error): resolve());
     });
@@ -547,17 +608,17 @@ export class CiaoService extends EventEmitter {
 
   /**
    * This method will remove the advertisement for the service on all connected network interfaces.
-   * If the service is still in the Probing state, probing will simply be cancelled. An advertisement still waiting for its turn to probe,
-   * or for a retry, is dropped, and its {@link advertise} promise resolves without announcing.
-   * A goodbye is sent when records of the service are out on the network under the name it carries, even while the service is being probed or advertised again.
-   * No goodbye is sent for a name the service has lost to another holder, or has changed since its records went out. A call made while the goodbye is being
-   * sent waits for that one.
+   * If the service is still in the Probing state, probing will simply be cancelled. An advertisement still waiting to be probed, for the first time
+   * or again, is dropped, and its {@link advertise} promise resolves without announcing.
+   * A goodbye is sent when records of the service can still stand in other hosts' caches, even while the service is being probed or advertised again, and names them as
+   * the service holds them by then. It says nothing of what stands under a name that another host has claimed since those went out, so after a claim on one of the two
+   * names it withdraws what is out under the other, and nothing of the addresses while another service of the Responder needs them. A call made while the goodbye is
+   * being sent waits for that one.
    *
    * @returns Promise will resolve once the last goodbye packet was sent out, or failed to send, and at once when there is no goodbye to send
    */
   public end(): Promise<void> {
     assert(!this.destroyed, "Cannot end destroyed service!");
-    this.advertisementIntent = false;
 
     // The Responder is asked in every state, as it alone knows whether records of the service are out: a service waiting to be advertised again is
     // UNANNOUNCED, and other hosts still hold the records of its last announcement.
@@ -602,14 +663,6 @@ export class CiaoService extends EventEmitter {
    */
   public isDestroyed(): boolean {
     return this.destroyed;
-  }
-
-  /**
-   * Internal lifecycle query used by {@link Responder} to drop an advertisement that was withdrawn while it waited for its turn to probe.
-   * @private
-   */
-  public hasAdvertisementIntent(): boolean {
-    return this.advertisementIntent;
   }
 
   /**
@@ -742,30 +795,6 @@ export class CiaoService extends EventEmitter {
     this.port = port;
   }
 
-  /**
-   * This method updates the name of the service.
-   * @param name - The new service name.
-   * @private Currently not public API and only used for bonjour conformance testing.
-   */
-  public updateName(name: string): Promise<void> {
-    if (this.serviceState === ServiceState.UNANNOUNCED) {
-      this.name = name;
-      this.fqdn = this.formatFQDN();
-      this.loweredFqdn = dnsLowerCase(this.fqdn);
-      return Promise.resolve();
-    } else {
-      return this.end() // send goodbye packets for the current name
-        .then(() => {
-          this.name = name;
-          this.fqdn = this.formatFQDN();
-          this.loweredFqdn = dnsLowerCase(this.fqdn);
-
-          // service records are going to be rebuilt on the 'advertise' step
-          return this.advertise();
-        });
-    }
-  }
-
   private static txtBuffersFromRecord(txt: ServiceTxt): Buffer[] {
     const result: Buffer[] = [];
 
@@ -829,101 +858,27 @@ export class CiaoService extends EventEmitter {
 
   /**
    * This method is called by the Prober when encountering a conflict on the network.
-   * It advises the service to change its name, like incrementing a number appended to the name.
+   * It advises the service to change each of its names that is taken, like incrementing a number appended to the name. The other one stays, as whoever holds one of
+   * them need not hold both.
    * So "My Service" will become "My Service (2)", and "My Service (2)" would become "My Service (3)", while the hostname's last label
    * ahead of the domain takes "-(2)", so "My-Service.local." becomes "My-Service-(2).local.". A name or hostname label the number would
-   * carry past the 63 octets of a DNS label, or a name past the 255 octets of a DNS name, is cut first, on a character boundary, so a rename
+   * carry past the 63 octets of a DNS label, or a name past the 256 octets of a DNS name, is cut first, on a character boundary, so a rename
    * can shorten the name. When no prefix fits, the call throws with the service unchanged.
-   * The constructor calls it with `nameCheckOnly`, which only aligns the numbers a persisted name and hostname carry and never shortens,
-   * so an oversized name or hostname is refused there as any other is.
+   *
+   * @param taken - The names that are taken, in lower case. One the service does not carry changes nothing.
    * @private must only be called by the {@link Prober}
    */
-  incrementName(nameCheckOnly?: boolean): void {
+  incrementName(taken: ReadonlySet<string>): void {
     if (this.serviceState !== ServiceState.UNANNOUNCED) {
       throw new Error("Service name can only be incremented when in state UNANNOUNCED!");
     }
 
-    const oldName = this.name;
-    const oldHostname = this.hostname;
-
-    let nameBase;
-    let nameNumber;
-
-    let hostnameBase;
-    let hostnameNumber;
-
-    const nameMatcher = this.name.match(numberedServiceNamePattern);
-    if (nameMatcher) { // if it matched. Extract the current nameNumber
-      nameBase = nameMatcher[1];
-      nameNumber = parseInt(nameMatcher[2]);
-
-      assert(nameNumber, `Failed to extract name number from ${this.name}. Resulted in ${nameNumber}`);
-    } else {
-      nameBase = this.name;
-      nameNumber = 1;
-    }
-
-    // The number goes on the hostname's last own label, ahead of the service domain however many labels that holds, read raw so its octets are its own. The
-    // own part splits as a name without its root label, so a last own label ending in an escaped dot stays one label.
-    const ownPart = domainFormatter.removeTLD(this.hostname, this.serviceDomain);
-    const ownLabels = splitRelativeName(ownPart);
-    const lastLabel = ownLabels[ownLabels.length - 1];
-
-    const hostnameMatcher = lastLabel.match(numberedHostnameLabelPattern);
-    if (hostnameMatcher) { // if it matched. Extract the current nameNumber
-      hostnameBase = hostnameMatcher[1];
-      hostnameNumber = parseInt(hostnameMatcher[2]);
-
-      assert(hostnameNumber, `Failed to extract hostname number from ${this.hostname}. Resulted in ${hostnameNumber}`);
-    } else {
-      hostnameBase = lastLabel;
-      hostnameNumber = 1;
-    }
-
-    if (!nameCheckOnly) {
-      // increment the numbers
-      nameNumber++;
-      hostnameNumber++;
-    }
-
-    const newNumber = Math.max(nameNumber, hostnameNumber);
-    const nameSuffix = newNumber === 1? "": " (" + newNumber + ")";
-    const hostnameSuffix = newNumber === 1? "": "-(" + newNumber + ")";
-
-    /* Only a conflict rename shortens. A label takes at most 63 octets, and the octets the rest of its name takes on the wire, the type, protocol and domain
-     * labels after the instance and the hostname's other labels with its domain, bound it further to keep the whole name within 255.
-     */
-    let name = nameBase + nameSuffix;
-    let hostnameLabel = hostnameBase + hostnameSuffix;
-
-    if (!nameCheckOnly) {
-      const otherHostnameOctets = wireLength(splitLabels(this.hostname)) - (1 + Buffer.byteLength(lastLabel));
-
-      name = numberedLabel(nameBase, nameSuffix, Math.min(63, 254 - wireLength(splitLabels(this.typePTR))), "The service name '" + this.name + "'");
-      hostnameLabel = numberedLabel(hostnameBase, hostnameSuffix, Math.min(63, 254 - otherHostnameOctets), "The hostname '" + this.hostname + "'");
-    }
-
-    // Every field is built and checked before any is assigned, so a rename that throws leaves the service as it was.
-    const hostname = [ ...ownLabels.slice(0, -1), hostnameLabel ].map(escapeLabel).join(".") + this.hostname.slice(ownPart.length);
-
-    /* The hostname is held to the limits in octets on the wire, as formatFQDN holds the FQDN: every label, the domain's among them, takes 1 to 63 octets and
-     * the whole hostname at most 255. The construction's number alignment runs here and can grow an explicit hostname's last label, so construction and
-     * every rename read this one check.
-     */
-    const hostnameLabels = splitLabels(hostname);
-
-    for (const label of hostnameLabels.slice(0, -1)) {
-      const labelOctets = Buffer.byteLength(label);
-
-      assert(labelOctets >= 1 && labelOctets <= 63, "The hostname '" + hostname + "' holds a label of " + labelOctets + " octets, where a DNS label " +
-        "takes 1 to 63.");
-    }
-
-    const hostnameOctets = wireLength(hostnameLabels);
-
-    assert(hostnameOctets <= 255, "The hostname '" + hostname + "' takes " + hostnameOctets + " octets on the wire, more than the 255 a DNS name may hold.");
-
+    // Both names are built and checked before either is assigned, so a rename that throws leaves the service as it was.
+    const name = taken.has(this.loweredFqdn) ? this.nextName() : this.name;
+    const hostname = taken.has(this.loweredHostname) ? this.nextHostname() : this.hostname;
     const fqdn = this.formatFQDN(name);
+
+    debug("[%s] Service changed name '%s' -> '%s', '%s' -> '%s'", name, this.name, name, this.hostname, hostname);
 
     this.name = name;
     this.hostname = hostname;
@@ -936,33 +891,50 @@ export class CiaoService extends EventEmitter {
     // This is done after the Probing finish, as multiple name changes could happen in one probing session
     // It is the responsibility of the Prober to call the informAboutNameUpdates function
 
-    if (this.name !== oldName || this.hostname !== oldHostname) {
-      debug("[%s] Service changed name '%s' -> '%s', '%s' -> '%s'", this.name, oldName, this.name, oldHostname, this.hostname);
-    }
+    this.rebuildServiceRecords(); // rebuild all services
+  }
 
-    if (!nameCheckOnly) {
-      this.renameUntold = true;
-      this.rebuildServiceRecords(); // rebuild all services
-    }
+  // The name with the number after its own. The type, protocol and domain labels are the rest of the name it stands in.
+  private nextName(): string {
+    const { base, number } = splitNumber(this.name, numberedServiceNamePattern);
+
+    return nextLabel(base, " (" + (number + 1) + ")", wireLength(splitLabels(this.typePTR)), "The service name '" + this.name + "'");
+  }
+
+  // The hostname with the number after its own. The number goes on its last own label, ahead of the service domain however many labels that holds, read raw so its
+  // octets are its own. The own part splits as a name without its root label, so a last own label ending in an escaped dot stays one label.
+  private nextHostname(): string {
+    const ownPart = domainFormatter.removeTLD(this.hostname, this.serviceDomain);
+    const ownLabels = splitRelativeName(ownPart);
+    const lastLabel = ownLabels[ownLabels.length - 1];
+    const otherOctets = wireLength(splitLabels(this.hostname)) - (1 + Buffer.byteLength(lastLabel));
+
+    const { base, number } = splitNumber(lastLabel, numberedHostnameLabelPattern);
+    const next = nextLabel(base, "-(" + (number + 1) + ")", otherOctets, "The hostname '" + this.hostname + "'");
+
+    return [ ...ownLabels.slice(0, -1), next ].map(escapeLabel).join(".") + this.hostname.slice(ownPart.length);
   }
 
   /**
-   * @private called by the Prober whenever a probe has succeeded, to signal that a (or more)
-   *   name change(s) happened since the listeners were last told {@see incrementName}.
+   * @private called by the Prober whenever a probe has succeeded, to tell the listeners of each name that is another than the one they know {@see incrementName}.
    */
   informAboutNameUpdates(): void {
-    if (!this.renameUntold) {
-      return;
+    if (this.name !== this.toldName) {
+      this.toldName = this.name;
+
+      // A person looks for the service by its name, so the console tells of a new one that nobody listens for. A listener for the hostname hears nothing of it.
+      if (!this.emitNameUpdate(ServiceEvent.NAME_CHANGED, this.name)) {
+        console.warn(`CIAO: [${this.name}] Service changed name but nobody was listening on the 'name-change' event!`);
+      }
     }
 
-    this.renameUntold = false;
+    if (this.hostname !== this.toldHostname) {
+      this.toldHostname = this.hostname;
 
-    const nameCalled = this.emitNameUpdate(ServiceEvent.NAME_CHANGED, this.name);
-    const hostnameCalled = this.emitNameUpdate(ServiceEvent.HOSTNAME_CHANGED, domainFormatter.removeTLD(this.hostname, this.serviceDomain));
-
-    // at least one event should be listened to. We can figure out the number from one or another
-    if (!nameCalled && !hostnameCalled) {
-      console.warn(`CIAO: [${this.name}] Service changed name but nobody was listening on the 'name-change' event!`);
+      // The records of the service lead to it whatever its hostname is, so a new one that nobody listens for is no matter for the console.
+      if (!this.emitNameUpdate(ServiceEvent.HOSTNAME_CHANGED, domainFormatter.removeTLD(this.hostname, this.serviceDomain))) {
+        debug("[%s] Service changed hostname to '%s' but nobody was listening on the 'hostname-change' event", this.name, this.hostname);
+      }
     }
   }
 
@@ -998,9 +970,10 @@ export class CiaoService extends EventEmitter {
     const instanceOctets = Buffer.byteLength(labels[0]);
     const fqdnOctets = wireLength(labels);
 
-    assert(instanceOctets <= 63, "The service name '" + name + "' takes " + instanceOctets + " octets as an instance label, more than the 63 a DNS label " +
-      "may hold.");
-    assert(fqdnOctets <= 255, "The name '" + fqdn + "' takes " + fqdnOctets + " octets on the wire, more than the 255 a DNS name may hold.");
+    assert(instanceOctets <= MAX_LABEL_OCTETS, "The service name '" + name + "' takes " + instanceOctets + " octets as an instance label, more than the " +
+      MAX_LABEL_OCTETS + " a DNS label may hold.");
+    assert(fqdnOctets <= MAX_NAME_OCTETS, "The name '" + fqdn + "' takes " + fqdnOctets + " octets on the wire, more than the " + MAX_NAME_OCTETS +
+      " a DNS name may take.");
     return fqdn;
   }
 
@@ -1015,28 +988,23 @@ export class CiaoService extends EventEmitter {
     const aaaaRecordMap: Record<InterfaceName, AAAARecord> = {};
     const aaaaRoutableRecordMap: Record<InterfaceName, AAAARecord> = {};
     const aaaaUniqueLocalRecordMap: Record<InterfaceName, AAAARecord> = {};
-    const reverseAddressMap: Record<IPAddress, PTRRecord> = {};
     let subtypePTRs: PTRRecord[] | undefined = undefined;
 
     for (const [name, networkInterface] of this.networkManager.getInterfaceMap()) {
       if (networkInterface.ipv4 && this.publishes(name, networkInterface.ipv4)) {
         aRecordMap[name] = new ARecord(this.hostname, networkInterface.ipv4, true);
-        reverseAddressMap[networkInterface.ipv4] = new PTRRecord(formatReverseAddressPTRName(networkInterface.ipv4), this.hostname);
       }
 
       if (networkInterface.ipv6 && this.publishes(name, networkInterface.ipv6)) {
         aaaaRecordMap[name] = new AAAARecord(this.hostname, networkInterface.ipv6, true);
-        reverseAddressMap[networkInterface.ipv6] = new PTRRecord(formatReverseAddressPTRName(networkInterface.ipv6), this.hostname);
       }
 
       if (networkInterface.globallyRoutableIpv6 && this.publishes(name, networkInterface.globallyRoutableIpv6)) {
         aaaaRoutableRecordMap[name] = new AAAARecord(this.hostname, networkInterface.globallyRoutableIpv6, true);
-        reverseAddressMap[networkInterface.globallyRoutableIpv6] = new PTRRecord(formatReverseAddressPTRName(networkInterface.globallyRoutableIpv6), this.hostname);
       }
 
       if (networkInterface.uniqueLocalIpv6 && this.publishes(name, networkInterface.uniqueLocalIpv6)) {
         aaaaUniqueLocalRecordMap[name] = new AAAARecord(this.hostname, networkInterface.uniqueLocalIpv6, true);
-        reverseAddressMap[networkInterface.uniqueLocalIpv6] = new PTRRecord(formatReverseAddressPTRName(networkInterface.uniqueLocalIpv6), this.hostname);
       }
     }
 
@@ -1060,8 +1028,17 @@ export class CiaoService extends EventEmitter {
       aaaa: aaaaRecordMap,
       aaaaR: aaaaRoutableRecordMap,
       aaaaULA: aaaaUniqueLocalRecordMap,
-      reverseAddressPTRs: reverseAddressMap,
     };
+
+    const { ptr, srv, txt } = this.serviceRecords;
+    const addresses = [ aRecordMap, aaaaRecordMap, aaaaRoutableRecordMap, aaaaUniqueLocalRecordMap ]
+      .flatMap((records): ResourceRecord[] => Object.values(records));
+
+    // The hostname has an entry without an address as well, as another host can claim it all the same.
+    this.recordsByName = new Map<string, readonly ResourceRecord[]>([
+      [ this.loweredHostname, [] ],
+      ...Map.groupBy<string, ResourceRecord>([ srv, txt, ptr, ...subtypePTRs ?? [], ...addresses ], record => record.getLowerCasedName()),
+    ]);
     this.recordsGeneration++;
   }
 
@@ -1190,6 +1167,18 @@ export class CiaoService extends EventEmitter {
   }
 
   /**
+   * What a probe states for a name of the service, and what a tiebreak over that name compares (RFC 6762 8.2): every record the service holds under it but the TXT
+   * record. Another host that uses the instance name answers for it with an SRV record, which decides who holds the name (see {@link judge}), so the TXT record is not
+   * probed for. The pointers to the service stand under names it shares with others, so a probe states none of them either.
+   *
+   * @param name - The instance name or the hostname, in lower case.
+   * @private used to get a copy of the records, by the {@link Prober} of the service
+   */
+  probedRecords(name: string): ResourceRecord[] {
+    return ResourceRecord.clone(this.recordsByName.get(name)!.filter(({ type }) => type !== RType.TXT));
+  }
+
+  /**
    * @param other - Another service of the same responder.
    * @private returns if both services publish exactly the same address records, which is what lets
    *   them share a hostname. Two services restricted to different addresses would each keep
@@ -1254,11 +1243,61 @@ export class CiaoService extends EventEmitter {
   }
 
   /**
-   * @param address - The IP address to check.
-   * @private used to check if given address is exposed by this service
+   * What the records of another host's response are to the service, weighed against those it holds. This is the one place that says so, whatever state the service is in,
+   * and what comes of it is up to the {@link Responder}.
+   *
+   * A record that equals one of the service's is no conflict, whoever sends it (RFC 6762 9). Its ttl alone counts: with less than half of ours, a goodbye's zero among
+   * them, it leaves the caches before ours would, so ours is owed to them once more (RFC 6762 6.6 and 10.1).
+   *
+   * Any other live record under the instance name or the hostname, which are the service's alone, claims that name, whatever its type, as RFC 6762 8.1 has it for an
+   * answer to a probe. An NSEC record claims none, as it only tells which records of a name there are. A TXT record claims no instance name: the service holds one under
+   * it, and a host that uses the name answers for it with an SRV record of its own, which decides who holds it. The set of a service changes with every update, and a
+   * packet of ours with the set before the change reads as another host's when it comes back once the server has forgotten it. Under the hostname a TXT record is a
+   * record like any other.
+   *
+   * A record that claims nothing can take ours of its name and type out of the caches all the same, as its cache-flush bit tells them to drop every other one (RFC 6762
+   * 10.2). A goodbye with other data than ours and another TXT set do, so ours is owed to them once more then too.
+   *
+   * @param heard - The records of the response, in whichever section they stand, by their names in lower case.
+   * @param interfaceName - The name of the socket that heard it.
+   * @private asked by the {@link Responder} of a service whose records are built
    */
-  hasAddress(address: IPAddress): boolean {
-    return !!this.serviceRecords!.reverseAddressPTRs[address];
+  judge(heard: ReadonlyMap<string, readonly ResourceRecord[]>, interfaceName: InterfaceName): Judgment {
+    if (!this.advertisesOnInterface(interfaceName)) {
+      return NOTHING_OF_OURS;
+    }
+
+    // Each is made for the first record that belongs in it, so a response that says nothing of the service costs it nothing but the look.
+    let claimed: Set<string> | undefined;
+    let toRestore: ResourceRecord[] | undefined;
+
+    for (const [ name, held ] of this.recordsByName) {
+      const records = heard.get(name);
+
+      if (!records) {
+        continue;
+      }
+
+      for (const record of records) {
+        const own = held.find(own => own.aboutEqual(record));
+
+        if (own) {
+          if (record.ttl < own.ttl / 2) {
+            (toRestore ??= []).push(record);
+          }
+        } else if (name !== this.loweredFqdn && name !== this.loweredHostname || record.class !== RClass.IN || record.type === RType.NSEC) {
+          // A pointer to another service, a record of another class and an NSEC record say nothing of ours.
+          continue;
+        } else if (record.ttl > 0 && !(record.type === RType.TXT && name === this.loweredFqdn)) {
+          debug("[%s] Another host claims %s: %s", this.fqdn, name, record.asString());
+          (claimed ??= new Set()).add(name);
+        } else if (record.flushFlag && held.some(own => own.representsSameData(record))) {
+          (toRestore ??= []).push(record);
+        }
+      }
+    }
+
+    return claimed || toRestore ? { claimed: claimed ?? new Set(), toRestore: toRestore ?? [] } : NOTHING_OF_OURS;
   }
 
 }

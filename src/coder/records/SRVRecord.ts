@@ -16,9 +16,13 @@ export class SRVRecord extends ResourceRecord {
   private readonly priority: number;
   private readonly weight: number;
 
-  constructor(name: string, hostname: string, port: number, flushFlag?: boolean, ttl?: number);
-  constructor(header: RecordRepresentation, hostname: string, port: number)
-  constructor(name: string | RecordRepresentation, hostname: string, port: number, flushFlag?: boolean, ttl?: number) {
+  /* A service of ours has a single SRV record, whose priority and weight are both 0 as RFC 6763 5 has it, so whoever builds one by its name can leave them out. A
+   * received record keeps the two it came with, as they are part of its data, which decides whether it equals another (RFC 6762 9) and which of two is the later
+   * one (RFC 6762 8.2). So whoever builds one has to state them, while its flush flag and its ttl come with the header.
+   */
+  constructor(name: string, hostname: string, port: number, flushFlag?: boolean, ttl?: number, priority?: number, weight?: number);
+  constructor(header: RecordRepresentation, hostname: string, port: number, flushFlag: undefined, ttl: undefined, priority: number, weight: number)
+  constructor(name: string | RecordRepresentation, hostname: string, port: number, flushFlag?: boolean, ttl?: number, priority = 0, weight = 0) {
     if (typeof name === "string") {
       super(name, RType.SRV, ttl ?? SRVRecord.RR_DEFAULT_TTL_SHORT, flushFlag);
     } else {
@@ -32,10 +36,8 @@ export class SRVRecord extends ResourceRecord {
       this.hostname = hostname;
     }
     this.port = port;
-
-    // priority and weight are not supported to encode or read
-    this.priority = 0;
-    this.weight = 0;
+    this.priority = priority;
+    this.weight = weight;
   }
 
   public getLowerCasedHostname(): string {
@@ -73,10 +75,10 @@ export class SRVRecord extends ResourceRecord {
   public static decodeData(coder: DNSLabelCoder, header: RecordRepresentation, buffer: Buffer, offset: number): DecodedData<SRVRecord> {
     const oldOffset = offset;
 
-    //const priority = buffer.readUInt16BE(offset);
+    const priority = buffer.readUInt16BE(offset);
     offset += 2;
 
-    //const weight = buffer.readUInt16BE(offset);
+    const weight = buffer.readUInt16BE(offset);
     offset += 2;
 
     const port = buffer.readUInt16BE(offset);
@@ -86,13 +88,13 @@ export class SRVRecord extends ResourceRecord {
     offset += decodedHostname.readBytes;
 
     return {
-      data: new SRVRecord(header, decodedHostname.data, port),
+      data: new SRVRecord(header, decodedHostname.data, port, undefined, undefined, priority, weight),
       readBytes: offset - oldOffset,
     };
   }
 
   public clone(): SRVRecord {
-    return new SRVRecord(this.getRecordRepresentation(), this.hostname, this.port);
+    return new SRVRecord(this.getRecordRepresentation(), this.hostname, this.port, undefined, undefined, this.priority, this.weight);
   }
 
   public dataAsString(): string {

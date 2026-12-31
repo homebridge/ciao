@@ -189,6 +189,8 @@ export class Responder implements PacketHandler {
   // How many queries wait for the rest of their known answers at once. Each holds its packets for as long as it waits, so the number bounds what they hold together. A
   // query that comes past it is answered at once, which can give its querier what a later packet would have listed as known and leaves no answer out.
   private static readonly MAX_TRUNCATED_QUERIES = 8;
+  // The oldest Node.js the package runs on, its major and minor version as `engines` in package.json states them.
+  private static readonly NODE_FLOOR = [ 22, 20 ] as const;
   private readonly truncatedQueries: Map<string, TruncatedQuery> = new Map(); // indexed by <ip>:<port>:<interface>
   private readonly delayedMulticastResponses: QueuedResponse[] = [];
   /**
@@ -212,6 +214,14 @@ export class Responder implements PacketHandler {
    * @private should not be used directly. Please use the getResponder method defined in index file.
    */
   public static getResponder(options?: ResponderOptions): Responder {
+    // An older Node.js lacks built-ins this package calls, so it would advertise nothing and end the process at the next change of the network. The first call a
+    // consumer makes says so instead, where its log shows why.
+    const [ major, minor ] = process.versions.node.split(".").map(Number);
+
+    if (major < Responder.NODE_FLOOR[0] || major === Responder.NODE_FLOOR[0] && minor < Responder.NODE_FLOOR[1]) {
+      throw new Error("ciao needs Node.js " + Responder.NODE_FLOOR.join(".") + " or later, and this is Node.js " + process.versions.node + ".");
+    }
+
     const optionsString = options? JSON.stringify(options): "";
 
     const responder = this.INSTANCES.get(optionsString);

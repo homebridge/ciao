@@ -21,8 +21,27 @@ describe("the built package", () => {
   const load = (path: string) => import(pathToFileURL(join(lib, path)).href);
   const en0 = { name: "en0", loopback: false, mac: "00:00:5e:00:53:01", ipv4: "192.0.2.1", ipv6: "fe80::1" };
 
+  // What the process states of its Node.js version, which a row sets to another one and the end of each row puts back.
+  const running = Object.getOwnPropertyDescriptor(process.versions, "node")!;
+  const runAs = (version: string): void => {
+    Object.defineProperty(process.versions, "node", { ...running, value: version });
+  };
+  // The oldest Node.js of the first line `engines` names, as "22.20".
+  const floor = /^\^(\d+\.\d+)/.exec(require(join(root, "package.json")).engines.node)![1];
+
   afterEach(() => {
     mock.reset();
+    Object.defineProperty(process.versions, "node", running);
+  });
+
+  it("refuses a Node.js below the floor that package.json states, with an error that names both", async () => {
+    const { getResponder } = await load("index.js");
+    const [ major, minor ] = floor.split(".").map(Number);
+
+    for (const version of [ "18.20.8", "20.19.0", String(major - 1) + ".7.3", String(major) + "." + String(minor - 1) + ".9" ]) {
+      runAs(version);
+      assert.throws(() => getResponder(), { message: "ciao needs Node.js " + floor + " or later, and this is Node.js " + version + "." });
+    }
   });
 
   it("gives a require() and an ES module every value of its entry, and no other", async () => {
@@ -96,6 +115,9 @@ describe("the built package", () => {
       sent.push([ Date.now() - start, contentsOf(message) ]);
       done();
     } });
+
+    // The row runs as the floor itself, the oldest Node.js that is handed a Responder.
+    runAs(floor + ".0");
 
     const responder = getResponder();
     const service = responder.createService({ name: "Kitchen", port: 4711, type: ServiceType.HAP });

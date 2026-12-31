@@ -7,6 +7,57 @@ All notable changes to `@homebridge/ciao` will be documented in this file. This 
 ### Changes
 
 - fix(mdns): receive direct IPv4 questions with loopback on Linux (#89) (@dannysteenman)
+- chore: require Node.js 22.20 or later; `getResponder()` throws on anything older, and names the floor
+- refactor: write each exported enum as a constant object; a member named as a type needs `typeof ServiceEvent.NAME_CHANGED` or the set's name, `ServiceEvent`
+- refactor: a variable that starts from one member of `ServiceType`, `ServiceEvent` or `Protocol` takes that member alone; name the set as its type, as in `let type: ServiceType = ServiceType.HAP`
+- chore: publish declarations that need TypeScript 5.0 or later
+- refactor: remove `updateName()`, `hasAdvertisementIntent()` and `hasAddress()` from `CiaoService`, which were marked private; to rename a service, create one under the new name
+- chore: remove code that nothing in ciao reads from `lib/coder`, `lib/responder`, `lib/util`, `lib/MDNSServer.js` and `lib/NetworkManager.js`, which a program could reach only by importing a compiled file by its path
+- chore: drop the source-map-support, tslib and fast-deep-equal dependencies; ciao no longer turns on source maps for the whole process
+- chore: pin debug to exactly 4.4.3
+- fix: announce a changed TXT set three times over three seconds, as RFC 6762 8.4 has it
+- fix: announce nothing for an `updateTxt()` with the set a service already holds
+- fix: hold the announcements of `updateTxt()` to ten a minute for each service
+- fix: refuse a TXT set of more than 8192 octets in `createService()` and `updateTxt()`
+- fix: advertise a TXT set of up to 8192 octets, in as many packets as it needs
+- fix: resolve `advertise()` only once a packet has left on a network; without one it stays pending and is tried again every 2 seconds
+- fix: reject `shutdown()` when a goodbye met a fault and reached no network, so a caller needs a catch
+- fix: settle every send, so `advertise()`, `end()`, `destroy()` and `shutdown()` never hang
+- fix: keep running when a malformed packet arrives, the host's interfaces cannot be read or a socket cannot be opened
+- fix: open again a socket that could not be opened, and probe and announce its services once it is
+- fix: probe all services of a responder together, so the last of many is advertised within about a second
+- fix: don't let one accessory that another host keeps from a name hold up all the others
+- fix: advertise a service under the name and the hostname it is given, a number at the end included
+- fix: rename only the name another device holds; `name-change` and `hostname-change` each tell of their own name alone, so to keep a hostname across restarts, save it and pass it as `hostname`
+- fix: don't rename an accessory for one stray answer; a name is given up at the second response that claims it
+- fix: don't take a TXT record that differs from ours for a claim on a service's name
+- fix: don't rename an accessory for ciao's own packets heard on another interface, or for its records sent back by a repeater
+- fix: say goodbye for a service that is being probed again when it ends, and only for the names it still holds
+- fix: take a name of 255 octets, as RFC 6762 Appendix C has it
+- fix: probe again after a change of the network only the services whose interface or address is new, and announce an address that went away without a probe
+- fix: probe and announce every service again after the host has slept
+- fix: open new sockets for an interface that was made again under its name, as a container's or a VPN's is
+- fix: notice on Linux a link that drops and comes back between two checks
+- fix: with an `interface` address no interface holds yet, open the loopback alone and serve the interface once it holds the address
+- fix: answer a question sent straight to any IPv4 address of the host on Linux, on hosts with any number of interfaces and after a change of the network; another mDNS program on the same host that asks for unicast answers now finds a device by the multicast answer to its next question
+- fix: answer on Linux a question sent straight to an interface's link-local IPv6 address
+- fix: on a Linux host with several networks, answer a question once, from the interface whose network holds the asker; a device whose address falls in the network of another interface is answered there and no longer on its own link
+- fix: ignore on Linux a response sent straight to the host from an address on none of its networks
+- fix: join the group and send on each interface's own IPv6 socket on Windows
+- fix: pass over a line of the table of neighbors that names no interface of the host, on OpenBSD and SunOS
+- fix: size the answer to a query from a port other than 5353 by the payload size it states, and answer it at once
+- fix: give each answer once within a query, and answer a query sent in several packets at its eighth packet
+- fix: read no packet of more than 9000 octets, and keep the records of a damaged response that stand ahead of the damage
+- perf: look up the ending a name shares with the names written ahead of it
+- note: a service restricted to one interface waits, with `advertise()` pending and one warning, while `interface` waits for an address on another
+- note: HAP-NodeJS with a `bind` address no interface has still fails to publish, as `createService()` throws
+- docs: say in the README how to silence the debug output of a beta version, `DEBUG=-ciao:*`
+- chore: name bwp91, HJD and NorthernMan54 as contributors
+- refactor: load the source as ES modules under Node.js
+- test: run the tests on Node's own runner, without jest
+- chore: pin every development dependency to an exact version
+- ci: test pull requests on macOS and Windows as well as on Linux
+- ci(release): publish only from a run whose own tests passed
 
 ## v1.4.2 (2026-12-05)
 

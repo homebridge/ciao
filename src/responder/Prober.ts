@@ -1,15 +1,19 @@
 import assert from "assert";
 import createDebug from "debug";
-import { CiaoService, ServiceState } from "../CiaoService";
-import { DNSPacket, QType } from "../coder/DNSPacket";
-import { Question } from "../coder/Question";
-import { ResourceRecord } from "../coder/ResourceRecord";
-import { EndpointInfo, MDNSServer, SendResultFailedRatio, SendResultFormatError, TimedSendResult } from "../MDNSServer";
-import { Responder } from "../Responder";
-import { toError } from "../util/errors";
-import * as tiebreaking from "../util/tiebreaking";
-import { rrComparator, TiebreakingResult } from "../util/tiebreaking";
-import Timeout = NodeJS.Timeout;
+import type { CiaoService } from "../CiaoService.ts";
+import type { DNSPacket } from "../coder/DNSPacket.ts";
+import { QType } from "../coder/dns-constants.ts";
+import { Question } from "../coder/Question.ts";
+import type { ResourceRecord } from "../coder/ResourceRecord.ts";
+import type { EndpointInfo, MDNSServer, TimedSendResult } from "../MDNSServer.ts";
+import { SendResultFailedRatio, SendResultFormatError } from "../MDNSServer.ts";
+import type { Responder } from "../Responder.ts";
+import { ServiceState } from "../ServiceState.ts";
+import { toError } from "../util/errors.ts";
+import * as tiebreaking from "../util/tiebreaking.ts";
+import { rrComparator, TiebreakingResult } from "../util/tiebreaking.ts";
+
+type Timeout = NodeJS.Timeout;
 
 const PROBE_INTERVAL = 250; // 250ms as defined in RFC 6762 8.1.
 const LIMITED_PROBE_INTERVAL = 1000;

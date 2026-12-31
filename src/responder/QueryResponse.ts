@@ -1,6 +1,7 @@
-import { DNSPacket, PacketType } from "../coder/DNSPacket";
-import { Question } from "../coder/Question";
-import { ResourceRecord } from "../coder/ResourceRecord";
+import { PacketType } from "../coder/dns-constants.ts";
+import { DNSPacket } from "../coder/DNSPacket.ts";
+import type { Question } from "../coder/Question.ts";
+import type { ResourceRecord } from "../coder/ResourceRecord.ts";
 
 export type RecordAddMethod = (...records: ResourceRecord[]) => boolean;
 

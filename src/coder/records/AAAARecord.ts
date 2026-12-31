@@ -1,9 +1,11 @@
 import assert from "assert";
 import net from "net";
-import { canonicalizeIPv6, enlargeIPv6, shortenIPv6 } from "../../util/domain-formatter";
-import { DNSLabelCoder } from "../DNSLabelCoder";
-import { DecodedData, RType } from "../DNSPacket";
-import { RecordRepresentation, ResourceRecord } from "../ResourceRecord";
+import { canonicalizeIPv6, enlargeIPv6, shortenIPv6 } from "../../util/domain-formatter.ts";
+import { RType } from "../dns-constants.ts";
+import type { DNSLabelCoder } from "../DNSLabelCoder.ts";
+import type { DecodedData } from "../DNSPacket.ts";
+import type { RecordRepresentation } from "../ResourceRecord.ts";
+import { ResourceRecord } from "../ResourceRecord.ts";
 
 export class AAAARecord extends ResourceRecord {
 

@@ -4,6 +4,7 @@
   "entryPoints": [
     "src/index.ts"
   ],
+  "tsconfig": "tsconfig.build.json",
   "intentionallyNotExported": ["PacketHandler"],
   "excludePrivate": true,
   "excludeProtected": true,

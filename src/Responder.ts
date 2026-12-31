@@ -1,43 +1,52 @@
 import assert from "assert";
 import createDebug from "debug";
 import { setMaxListeners } from "events";
-import {
-  CiaoService,
-  InternalServiceEvent,
+import type {
   PublishCallback,
   RecordsUpdateCallback,
   ServiceOptions,
-  ServiceState,
   UnpublishCallback,
-} from "./CiaoService";
-import { DNSPacket, DNSResponseDefinition, QClass, QType, RType } from "./coder/DNSPacket";
-import { Question } from "./coder/Question";
-import { AAAARecord } from "./coder/records/AAAARecord";
-import { ARecord } from "./coder/records/ARecord";
-import { OPTRecord } from "./coder/records/OPTRecord";
-import { PTRRecord } from "./coder/records/PTRRecord";
-import { SRVRecord } from "./coder/records/SRVRecord";
-import { TXTRecord } from "./coder/records/TXTRecord";
-import { ResourceRecord } from "./coder/ResourceRecord";
+} from "./CiaoService.ts";
 import {
+  CiaoService,
+  InternalServiceEvent,
+  ServiceState,
+} from "./CiaoService.ts";
+import type { DNSPacket, DNSResponseDefinition } from "./coder/DNSPacket.ts";
+import { QClass, QType, RType } from "./coder/dns-constants.ts";
+import { Question } from "./coder/Question.ts";
+import { AAAARecord } from "./coder/records/AAAARecord.ts";
+import { ARecord } from "./coder/records/ARecord.ts";
+import type { OPTRecord } from "./coder/records/OPTRecord.ts";
+import { PTRRecord } from "./coder/records/PTRRecord.ts";
+import { SRVRecord } from "./coder/records/SRVRecord.ts";
+import { TXTRecord } from "./coder/records/TXTRecord.ts";
+import type { ResourceRecord } from "./coder/ResourceRecord.ts";
+import type {
   EndpointInfo,
-  MDNSServer,
   MDNSServerOptions,
   PacketHandler,
+  TimedSendResult,
+} from "./MDNSServer.ts";
+import {
+  MDNSServer,
   SendResultFailedRatio,
   SendResultFormatError,
-  TimedSendResult,
-} from "./MDNSServer";
-import { InterfaceName, NetworkManagerEvent, NetworkUpdate } from "./NetworkManager";
-import { Announcer } from "./responder/Announcer";
-import { Prober } from "./responder/Prober";
-import { QueryResponse, RecordAddMethod } from "./responder/QueryResponse";
-import { AnswerState, QueuedResponse } from "./responder/QueuedResponse";
-import { TruncatedQuery, TruncatedQueryEvent, TruncatedQueryResult } from "./responder/TruncatedQuery";
-import { ERR_INTERFACE_NOT_FOUND, errorMessage, errorStack, toError } from "./util/errors";
-import { sortedInsert } from "./util/sorted-array";
-import Timeout = NodeJS.Timeout;
-import { SERVICE_TYPE_ENUMERATION_NAME } from "./dns-sd";
+} from "./MDNSServer.ts";
+import type { InterfaceName, NetworkUpdate } from "./NetworkManager.ts";
+import { NetworkManagerEvent } from "./NetworkManager.ts";
+import { Announcer } from "./responder/Announcer.ts";
+import { Prober } from "./responder/Prober.ts";
+import type { RecordAddMethod } from "./responder/QueryResponse.ts";
+import { QueryResponse } from "./responder/QueryResponse.ts";
+import type { AnswerState } from "./responder/QueuedResponse.ts";
+import { QueuedResponse } from "./responder/QueuedResponse.ts";
+import { TruncatedQuery, TruncatedQueryEvent, TruncatedQueryResult } from "./responder/TruncatedQuery.ts";
+import { ERR_INTERFACE_NOT_FOUND, errorMessage, errorStack, toError } from "./util/errors.ts";
+import { sortedInsert } from "./util/sorted-array.ts";
+import { SERVICE_TYPE_ENUMERATION_NAME } from "./dns-sd.ts";
+
+type Timeout = NodeJS.Timeout;
 
 const debug = createDebug("ciao:Responder");
 
@@ -45,11 +54,13 @@ const queuedResponseComparator = (a: QueuedResponse, b: QueuedResponse) => {
   return a.estimatedTimeToBeSent - b.estimatedTimeToBeSent;
 };
 
-const enum ConflictType { // RFC 6762 6.6.
-  NO_CONFLICT,
-  CONFLICTING_RDATA, // we must do conflict resolution
-  CONFLICTING_TTL,
-}
+const ConflictType = { // RFC 6762 6.6.
+  NO_CONFLICT: 0,
+  CONFLICTING_RDATA: 1, // we must do conflict resolution
+  CONFLICTING_TTL: 2,
+} as const;
+
+type ConflictType = typeof ConflictType[keyof typeof ConflictType];
 
 export type ResponderOptions = {
   /**
@@ -1148,7 +1159,7 @@ export class Responder implements PacketHandler {
   // The conflict the records of one response amount to for a service. Data that conflicts decides at once, whatever the other records hold, as the service then
   // has its name to defend. A ttl to correct is answered with one announcement of every record, so it does not matter which record, or how many, called for it.
   private static checkConflictType(service: CiaoService, records: ResourceRecord[], endpoint: EndpointInfo): ConflictType {
-    let conflict = ConflictType.NO_CONFLICT;
+    let conflict: ConflictType = ConflictType.NO_CONFLICT;
 
     for (const record of records) {
       const type = Responder.checkRecordConflictType(service, record, endpoint);
@@ -1632,7 +1643,7 @@ export class Responder implements PacketHandler {
    * @param {RecordAddMethod} dest - defines the destination which the records should be added
    * @returns true if any records got added
    */
-  private static addAddressRecords(service: CiaoService, interfaceName: InterfaceName, type: RType.A | RType.AAAA, dest: RecordAddMethod): boolean {
+  private static addAddressRecords(service: CiaoService, interfaceName: InterfaceName, type: typeof RType.A | typeof RType.AAAA, dest: RecordAddMethod): boolean {
     if (type === RType.A) {
       const record = service.aRecord(interfaceName);
       return record? dest(record): false;

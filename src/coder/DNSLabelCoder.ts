@@ -1,7 +1,7 @@
 import assert from "assert";
-import { escapeLabel, splitLabels } from "../util/dns-labels";
-import { NameLimitExceededError } from "../util/errors";
-import { DecodedData } from "./DNSPacket";
+import { escapeLabel, splitLabels } from "../util/dns-labels.ts";
+import { NameLimitExceededError } from "../util/errors.ts";
+import type { DecodedData } from "./DNSPacket.ts";
 
 interface WrittenName {
   // The raw labels of the name, ending with the empty root label.

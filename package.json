@@ -25,7 +25,7 @@
     "clean": "node -e \"for(const p of ['lib','coverage'])require('node:fs').rmSync(p,{force:true,recursive:true})\"",
     "lint": "eslint 'src/**/*.{js,ts,json}'",
     "lint-docs": "typedoc --emit none",
-    "build": "npm run clean && tsc",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
     "test": "jest",
     "test-coverage": "jest --coverage",
     "docs": "typedoc",

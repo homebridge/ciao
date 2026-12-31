@@ -3,7 +3,7 @@ process.env.BCT = "yes"; // set bonjour conformance testing env (used to enable 
 
 import http from "http";
 import readline from "readline";
-import ciao, { ServiceType } from ".";
+import ciao, { ServiceType } from "./index.ts";
 
 const rl = readline.createInterface({
   input: process.stdin,

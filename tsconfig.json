@@ -1,24 +1,9 @@
 {
+    "extends": "./tsconfig.build.json",
     "compilerOptions": {
-        "target": "ES2024",
-        "useDefineForClassFields": false,
-        "module": "commonjs",
-        "lib": ["es2024"],
-        "declaration": true,
-        "sourceMap": true,
-        "outDir": "lib",
-        "rootDir": "src",
-        "strict": true,
-        "esModuleInterop": true,
-        "forceConsistentCasingInFileNames": true,
-        "preserveConstEnums": true,
-        "types": ["node", "jest"]
-    },
-    "include": [
-        "src/"
-    ],
-    "exclude": [
-        "**/*.spec.ts",
-        "**/test-utils.ts"
-    ]
+        "module": "nodenext",
+        "noEmit": true,
+        "useDefineForClassFields": true,
+        "verbatimModuleSyntax": true
+    }
 }

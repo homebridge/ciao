@@ -1,7 +1,10 @@
 import assert from "assert";
-import { DNSLabelCoder } from "../DNSLabelCoder";
-import { DecodedData, RType } from "../DNSPacket";
-import { RecordRepresentation, ResourceRecord } from "../ResourceRecord";
+import type { RClass } from "../dns-constants.ts";
+import { RType } from "../dns-constants.ts";
+import type { DNSLabelCoder } from "../DNSLabelCoder.ts";
+import type { DecodedData } from "../DNSPacket.ts";
+import type { RecordRepresentation } from "../ResourceRecord.ts";
+import { ResourceRecord } from "../ResourceRecord.ts";
 
 export interface OPTOption {
   code: number,
@@ -37,7 +40,7 @@ export class OPTRecord extends ResourceRecord {
     if (typeof udpPayloadSize === "number") {
       // The record header carries the OPT fields (RFC 6891 6.1.2), so the base encode writes them where it writes every record's header: the CLASS holds
       // the payload size and the TTL the extended rcode, the version and the flags.
-      super(".", RType.OPT, OPTRecord.packTTL(extendedRCode || 0, ednsVersion || OPTRecord.EDNS_VERSION, storedFlags), false, udpPayloadSize);
+      super(".", RType.OPT, OPTRecord.packTTL(extendedRCode || 0, ednsVersion || OPTRecord.EDNS_VERSION, storedFlags), false, udpPayloadSize as RClass);
       this.udpPayloadSize = udpPayloadSize;
     } else {
       assert(udpPayloadSize.type === RType.OPT);

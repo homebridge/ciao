@@ -3,24 +3,31 @@ import assert from "assert";
 import createDebug from "debug";
 import { EventEmitter } from "events";
 import net from "net";
-import { DNSResponseDefinition, RType } from "./coder/DNSPacket";
-import { AAAARecord } from "./coder/records/AAAARecord";
-import { ARecord } from "./coder/records/ARecord";
-import { NSECRecord } from "./coder/records/NSECRecord";
-import { PTRRecord } from "./coder/records/PTRRecord";
-import { SRVRecord } from "./coder/records/SRVRecord";
-import { TXTRecord } from "./coder/records/TXTRecord";
-import { ResourceRecord } from "./coder/ResourceRecord";
-import { SERVICE_TYPE_ENUMERATION_NAME } from "./dns-sd";
-import { Protocol } from "./Protocol";
-import { InterfaceName, IPAddress, NetworkManager, NetworkUpdate } from "./NetworkManager";
-import { Announcer } from "./responder/Announcer";
-import { dnsLowerCase } from "./util/dns-equal";
-import { escapeLabel, splitLabels, splitRelativeName, wireLength } from "./util/dns-labels";
-import { errorStack } from "./util/errors";
-import * as domainFormatter from "./util/domain-formatter";
-import { formatReverseAddressPTRName } from "./util/domain-formatter";
-import Timeout = NodeJS.Timeout;
+import type { DNSResponseDefinition } from "./coder/DNSPacket.ts";
+import { RType } from "./coder/dns-constants.ts";
+import { AAAARecord } from "./coder/records/AAAARecord.ts";
+import { ARecord } from "./coder/records/ARecord.ts";
+import { NSECRecord } from "./coder/records/NSECRecord.ts";
+import { PTRRecord } from "./coder/records/PTRRecord.ts";
+import { SRVRecord } from "./coder/records/SRVRecord.ts";
+import { TXTRecord } from "./coder/records/TXTRecord.ts";
+import { ResourceRecord } from "./coder/ResourceRecord.ts";
+import { SERVICE_TYPE_ENUMERATION_NAME } from "./dns-sd.ts";
+import { Protocol } from "./Protocol.ts";
+import type { InterfaceName, IPAddress, NetworkUpdate } from "./NetworkManager.ts";
+import { NetworkManager } from "./NetworkManager.ts";
+import { Announcer } from "./responder/Announcer.ts";
+import { ServiceState } from "./ServiceState.ts";
+import { dnsLowerCase } from "./util/dns-equal.ts";
+import { escapeLabel, splitLabels, splitRelativeName, wireLength } from "./util/dns-labels.ts";
+import { errorStack } from "./util/errors.ts";
+import * as domainFormatter from "./util/domain-formatter.ts";
+import { formatReverseAddressPTRName } from "./util/domain-formatter.ts";
+
+// The state is part of the service's model, so it is exported on beside the class that carries it.
+export { ServiceState };
+
+type Timeout = NodeJS.Timeout;
 
 const debug = createDebug("ciao:CiaoService");
 
@@ -69,26 +76,30 @@ function numberedLabel(base: string, suffix: string, octets: number, renamed: st
  * This enum defines some commonly used service types.
  * This is also referred to as service name (as of RFC 6763).
  * A service name must not be longer than 15 characters (RFC 6763 7.2).
+ *
+ * @enum
  */
-export const enum ServiceType {
+export const ServiceType = {
   // noinspection JSUnusedGlobalSymbols
-  AIRDROP = "airdrop",
-  AIRPLAY = "airplay",
-  AIRPORT = "airport",
-  COMPANION_LINK = "companion-link",
-  DACP = "dacp", // digital audio control protocol (iTunes)
-  HAP = "hap", // used by HomeKit accessories
-  HOMEKIT = "homekit", // used by home hubs
-  HTTP = "http",
-  HTTP_ALT = "http-alt", // http alternate
-  IPP = "ipp", // internet printing protocol
-  IPPS = "ipps", // internet printing protocol over https
-  RAOP = "raop", // remote audio output protocol
-  scanner = "scanner", // bonjour scanning
-  TOUCH_ABLE = "touch-able", // iPhone and iPod touch remote controllable
-  DNS_SD = "dns-sd",
-  PRINTER = "printer",
-}
+  AIRDROP: "airdrop",
+  AIRPLAY: "airplay",
+  AIRPORT: "airport",
+  COMPANION_LINK: "companion-link",
+  DACP: "dacp", // digital audio control protocol (iTunes)
+  HAP: "hap", // used by HomeKit accessories
+  HOMEKIT: "homekit", // used by home hubs
+  HTTP: "http",
+  HTTP_ALT: "http-alt", // http alternate
+  IPP: "ipp", // internet printing protocol
+  IPPS: "ipps", // internet printing protocol over https
+  RAOP: "raop", // remote audio output protocol
+  scanner: "scanner", // bonjour scanning
+  TOUCH_ABLE: "touch-able", // iPhone and iPod touch remote controllable
+  DNS_SD: "dns-sd",
+  PRINTER: "printer",
+} as const;
+
+export type ServiceType = typeof ServiceType[keyof typeof ServiceType];
 
 /**
  * Service options supplied when creating a new ciao service.
@@ -175,17 +186,6 @@ export type ServiceTxt = Record<string, any>;
 /**
  * @private
  */
-export const enum ServiceState {
-  UNANNOUNCED = "unannounced",
-  PROBING = "probing",
-  PROBED = "probed", // service was probed to be unique
-  ANNOUNCING = "announcing", // service is in the process of being announced
-  ANNOUNCED = "announced",
-}
-
-/**
- * @private
- */
 export interface ServiceRecords {
   ptr: PTRRecord; // this is the main type ptr record
   subtypePTRs?: PTRRecord[];
@@ -204,8 +204,10 @@ export interface ServiceRecords {
 
 /**
  * Events thrown by a CiaoService
+ *
+ * @enum
  */
-export const enum ServiceEvent {
+export const ServiceEvent = {
   /**
    * Event is called when the Prober identifies that the name for the service is already used
    * and thus resolve the name conflict by adjusting the name (e.g. adding ' (2)' to the name).
@@ -214,7 +216,7 @@ export const enum ServiceEvent {
    * This change must be persisted and thus a listener must hook up to this event
    * in order for the name to be persisted.
    */
-  NAME_CHANGED = "name-change",
+  NAME_CHANGED: "name-change",
   /**
    * Event is called when the Prober identifies that the hostname for the service is already used
    * and thus resolve the name conflict by adjusting the hostname (e.g. adding '-(2)' to its last label, ahead of the domain).
@@ -225,19 +227,23 @@ export const enum ServiceEvent {
    * If you supply a custom hostname (not automatically derived from the service name) you must
    * hook up a listener to this event in order for the hostname to be persisted.
    */
-  HOSTNAME_CHANGED = "hostname-change",
-}
+  HOSTNAME_CHANGED: "hostname-change",
+} as const;
+
+export type ServiceEvent = typeof ServiceEvent[keyof typeof ServiceEvent];
 
 /**
  * Events thrown by a CiaoService, internal use only!
  * @private
  */
-export const enum InternalServiceEvent {
-  PUBLISH = "publish",
-  UNPUBLISH = "unpublish",
-  REPUBLISH = "republish",
-  RECORD_UPDATE = "records-update",
-}
+export const InternalServiceEvent = {
+  PUBLISH: "publish",
+  UNPUBLISH: "unpublish",
+  REPUBLISH: "republish",
+  RECORD_UPDATE: "records-update",
+} as const;
+
+export type InternalServiceEvent = typeof InternalServiceEvent[keyof typeof InternalServiceEvent];
 
 /**
  * @private
@@ -260,45 +266,45 @@ export declare interface CiaoService {
   /**
    * @private
    */
-  on(event: InternalServiceEvent.PUBLISH, listener: (callback: PublishCallback) => void): this;
+  on(event: typeof InternalServiceEvent.PUBLISH, listener: (callback: PublishCallback) => void): this;
   /**
    * @private
    */
-  on(event: InternalServiceEvent.UNPUBLISH, listener: (callback: UnpublishCallback) => void): this;
+  on(event: typeof InternalServiceEvent.UNPUBLISH, listener: (callback: UnpublishCallback) => void): this;
   /**
    * @private
    */
-  on(event: InternalServiceEvent.REPUBLISH, listener: (callback: PublishCallback) => void): this;
+  on(event: typeof InternalServiceEvent.REPUBLISH, listener: (callback: PublishCallback) => void): this;
   /**
    * @private
    */
-  on(event: InternalServiceEvent.RECORD_UPDATE, listener: (response: DNSResponseDefinition, callback?: (error?: Error | null) => void) => void): this;
+  on(event: typeof InternalServiceEvent.RECORD_UPDATE, listener: (response: DNSResponseDefinition, callback?: (error?: Error | null) => void) => void): this;
 
   /**
    * @private
    */
-  emit(event: ServiceEvent.NAME_CHANGED, name: string): boolean;
+  emit(event: typeof ServiceEvent.NAME_CHANGED, name: string): boolean;
   /**
    * @private
    */
-  emit(event: ServiceEvent.HOSTNAME_CHANGED, hostname: string): boolean;
+  emit(event: typeof ServiceEvent.HOSTNAME_CHANGED, hostname: string): boolean;
 
   /**
    * @private
    */
-  emit(event: InternalServiceEvent.PUBLISH, callback: PublishCallback): boolean;
+  emit(event: typeof InternalServiceEvent.PUBLISH, callback: PublishCallback): boolean;
   /**
    * @private
    */
-  emit(event: InternalServiceEvent.UNPUBLISH, callback: UnpublishCallback): boolean;
+  emit(event: typeof InternalServiceEvent.UNPUBLISH, callback: UnpublishCallback): boolean;
   /**
    * @private
    */
-  emit(event: InternalServiceEvent.REPUBLISH, callback?: PublishCallback): boolean;
+  emit(event: typeof InternalServiceEvent.REPUBLISH, callback?: PublishCallback): boolean;
   /**
    * @private
    */
-  emit(event: InternalServiceEvent.RECORD_UPDATE, response: DNSResponseDefinition, callback?: (error?: Error | null) => void): boolean;
+  emit(event: typeof InternalServiceEvent.RECORD_UPDATE, response: DNSResponseDefinition, callback?: (error?: Error | null) => void): boolean;
 
 }
 
@@ -347,7 +353,7 @@ export class CiaoService extends EventEmitter {
    * this field is entirely controlled by the Responder class
    * @private use by the Responder to set the current service state
    */
-  serviceState = ServiceState.UNANNOUNCED;
+  serviceState: ServiceState = ServiceState.UNANNOUNCED;
   /**
    * If service is in state {@link ServiceState.ANNOUNCING} the {@link Announcer} responsible for the
    * service will be linked here. This is need to cancel announcing when for example the service
@@ -964,7 +970,7 @@ export class CiaoService extends EventEmitter {
    * an error it throws would be an uncaught exception that ends the process half way through advertising. So the error is logged here instead, and the
    * service goes on to be announced under its new name.
    */
-  private emitNameUpdate(event: ServiceEvent.NAME_CHANGED | ServiceEvent.HOSTNAME_CHANGED, value: string): boolean {
+  private emitNameUpdate(event: ServiceEvent, value: string): boolean {
     try {
       return super.emit(event, value);
     } catch (error) {

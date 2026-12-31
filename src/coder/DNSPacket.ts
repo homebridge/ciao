@@ -1,61 +1,15 @@
 import assert from "assert";
-import { AddressInfo } from "net";
-import { dnsTypeToString } from "./dns-string-utils";
-import { DNSLabelCoder, NonCompressionLabelCoder } from "./DNSLabelCoder";
-import { Question } from "./Question";
-import "./records";
-import { ResourceRecord } from "./ResourceRecord";
+import type { AddressInfo } from "net";
+import { OpCode, PacketType, QClass, QType, RClass, RCode, RType } from "./dns-constants.ts";
+import { dnsTypeToString } from "./dns-string-utils.ts";
+import { DNSLabelCoder, NonCompressionLabelCoder } from "./DNSLabelCoder.ts";
+import { Question } from "./Question.ts";
+import "./records/index.ts";
+import { ResourceRecord } from "./ResourceRecord.ts";
 
-export const enum OpCode { // RFC 6895 2.2.
-  QUERY = 0,
-  // incomplete list
-}
-
-export const enum RCode { // RFC 6895 2.3.
-  NoError = 0,
-  // incomplete list
-}
-
-export const enum RType { // RFC 1035 3.2.2.
-  A = 1,
-  CNAME = 5,
-  PTR = 12,
-  TXT = 16,
-  AAAA = 28, // RFC 3596 2.1.
-  SRV = 33, // RFC 2782
-  OPT = 41, // RFC 6891
-  NSEC = 47, // RFC 4034 4.
-  // incomplete list
-}
-
-export const enum QType { // RFC 1035 3.2.2. 3.2.3.
-  A = 1,
-  CNAME = 5,
-  PTR = 12,
-  TXT = 16,
-  AAAA = 28, // RFC 3596 2.1.
-  SRV = 33, // RFC 2782
-  // OPT = 41, // RFC 6891
-  NSEC = 47, // RFC 4034 4.
-  ANY = 255,
-  // incomplete list
-}
-
-export const enum RClass { // RFC 1035 3.2.4.
-  IN = 1, // the internet
-  // incomplete list
-}
-
-export const enum QClass { // RFC 1035 3.2.4. 3.2.5.
-  IN = 1, // the internet
-  ANY = 255,
-  // incomplete list
-}
-
-export const enum PacketType {
-  QUERY = 0,
-  RESPONSE = 1, // 16th bit set
-}
+// Every module of the library reads the constants from dns-constants.ts. They are exported on here for a consumer that reads them from this module's
+// compiled path, where each is reached through an accessor, which is why the engine does not read them here on the path a received packet takes.
+export { OpCode, PacketType, QClass, QType, RClass, RCode, RType };
 
 export interface DecodedData<T> {
   data: T;

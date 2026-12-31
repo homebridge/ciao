@@ -4,11 +4,13 @@ import childProcess from "child_process";
 import createDebug from "debug";
 import { EventEmitter } from "events";
 import net from "net";
-import os, { NetworkInterfaceInfo } from "os";
+import type { NetworkInterfaceInfo } from "os";
+import os from "os";
 import { isDeepStrictEqual } from "util";
-import { canonicalizeIPv6, getNetAddress } from "./util/domain-formatter";
-import { errorMessage, errorStack } from "./util/errors";
-import Timeout = NodeJS.Timeout;
+import { canonicalizeIPv6, getNetAddress } from "./util/domain-formatter.ts";
+import { errorMessage, errorStack } from "./util/errors.ts";
+
+type Timeout = NodeJS.Timeout;
 
 const debug = createDebug("ciao:NetworkManager");
 
@@ -19,10 +21,12 @@ export type IPv4Address = string;
 export type IPv6Address = string;
 export type IPAddress = IPv4Address | IPv6Address;
 
-export const enum IPFamily {
-  IPv4 = "IPv4",
-  IPv6 = "IPv6",
-}
+export const IPFamily = {
+  IPv4: "IPv4",
+  IPv6: "IPv6",
+} as const;
+
+export type IPFamily = typeof IPFamily[keyof typeof IPFamily];
 
 export interface NetworkInterface {
   name: InterfaceName;
@@ -71,9 +75,11 @@ export interface NetworkManagerOptions {
   excludeIpv6Only?: boolean;
 }
 
-export const enum NetworkManagerEvent {
-  NETWORK_UPDATE = "network-update",
-}
+export const NetworkManagerEvent = {
+  NETWORK_UPDATE: "network-update",
+} as const;
+
+export type NetworkManagerEvent = typeof NetworkManagerEvent[keyof typeof NetworkManagerEvent];
 
 export declare interface NetworkManager {
 

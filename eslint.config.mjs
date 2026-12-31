@@ -52,4 +52,16 @@ export default defineConfig([globalIgnores(["bin/", "lib/"]), {
       classes: false,
     }],
   },
+}, {
+  // Node loads a source file by erasing its types, without reading the modules it imports, so an import that brings only types has to say so. The test files
+  // are left out, because Jest compiles them before it runs them.
+  files: ["src/**/*.ts"],
+  ignores: ["**/*.spec.ts", "**/test-utils.ts"],
+
+  rules: {
+    "@typescript-eslint/consistent-type-imports": ["error", {
+      fixStyle: "separate-type-imports",
+    }],
+    "@typescript-eslint/no-import-type-side-effects": "error",
+  },
 }]);

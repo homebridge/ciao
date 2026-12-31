@@ -1,8 +1,10 @@
 import assert from "assert";
-import { dnsLowerCase } from "../../util/dns-equal";
-import { DNSLabelCoder } from "../DNSLabelCoder";
-import { DecodedData, RType } from "../DNSPacket";
-import { RecordRepresentation, ResourceRecord } from "../ResourceRecord";
+import { dnsLowerCase } from "../../util/dns-equal.ts";
+import { RType } from "../dns-constants.ts";
+import type { DNSLabelCoder } from "../DNSLabelCoder.ts";
+import type { DecodedData } from "../DNSPacket.ts";
+import type { RecordRepresentation } from "../ResourceRecord.ts";
+import { ResourceRecord } from "../ResourceRecord.ts";
 
 interface RRTypeWindow {
   windowId: number;
@@ -124,7 +126,7 @@ export class NSECRecord extends ResourceRecord {
         for (let bit = 0; bit < 8; bit++) { // iterate over every bit
           if (byte & (1 << (7 - bit))) { // check if bit is set
             const rType = upperRType | (block << 3) | bit; // OR upperWindowNum | basically block * 8 | bit number
-            rrTypes.push(rType);
+            rrTypes.push(rType as RType);
           }
         }
       }

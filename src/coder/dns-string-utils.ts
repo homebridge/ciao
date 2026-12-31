@@ -1,4 +1,4 @@
-import { QType, RType } from "./DNSPacket";
+import type { QType, RType } from "./dns-constants.ts";
 
 export function dnsTypeToString(type: RType | QType): string {
   switch (type) {

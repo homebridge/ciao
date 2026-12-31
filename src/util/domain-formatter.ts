@@ -1,9 +1,9 @@
 import assert from "assert";
 import net from "net";
-import { ServiceType } from "../CiaoService";
-import { Protocol } from "../Protocol";
-import { escapeLabel, splitLabels, splitRelativeName } from "./dns-labels";
-import { getIPFromV4Mapped, isIPv4Mapped } from "./v4mapped";
+import type { ServiceType } from "../CiaoService.ts";
+import { Protocol } from "../Protocol.ts";
+import { escapeLabel, splitLabels, splitRelativeName } from "./dns-labels.ts";
+import { getIPFromV4Mapped, isIPv4Mapped } from "./v4mapped.ts";
 
 /**
  * The most characters a service type may hold (RFC 6763 7.2), the limit every check of a type's length reads.

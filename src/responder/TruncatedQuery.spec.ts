@@ -61,7 +61,7 @@ describe(TruncatedQuery, () => {
         };
         const truncatedQuery = new TruncatedQuery(truncatedPacket());
         const timeout = jest.fn();
-        let result = TruncatedQueryResult.AGAIN_TRUNCATED;
+        let result: TruncatedQueryResult = TruncatedQueryResult.AGAIN_TRUNCATED;
 
         truncatedQuery.on(TruncatedQueryEvent.TIMEOUT, timeout);
 

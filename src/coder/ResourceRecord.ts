@@ -1,11 +1,13 @@
 import assert from "assert";
 import createDebug from "debug";
-import { AddressInfo } from "net";
-import { dnsLowerCase } from "../util/dns-equal";
-import { errorStack, NameLimitExceededError } from "../util/errors";
-import { dnsTypeToString } from "./dns-string-utils";
-import { DNSLabelCoder, NonCompressionLabelCoder } from "./DNSLabelCoder";
-import { DecodedData, DNSRecord, OptionalDecodedData, RClass, RType } from "./DNSPacket";
+import type { AddressInfo } from "net";
+import { dnsLowerCase } from "../util/dns-equal.ts";
+import { errorStack, NameLimitExceededError } from "../util/errors.ts";
+import { RClass, RType } from "./dns-constants.ts";
+import { dnsTypeToString } from "./dns-string-utils.ts";
+import type { DNSLabelCoder } from "./DNSLabelCoder.ts";
+import { NonCompressionLabelCoder } from "./DNSLabelCoder.ts";
+import type { DecodedData, DNSRecord, OptionalDecodedData } from "./DNSPacket.ts";
 
 const debug = createDebug("ciao:decoder");
 
@@ -237,7 +239,7 @@ from ${context.address}:${context.port} with data '${rdata.subarray(offset).toSt
       flushFlag = !!(rClass & this.FLUSH_MASK);
     } else {
       // OPT class field encodes udpPayloadSize field
-      clazz = rClass;
+      clazz = rClass as RClass;
     }
 
     const ttl = buffer.readUInt32BE(offset);

@@ -1,4 +1,4 @@
-import { ResourceRecord } from "../coder/ResourceRecord";
+import type { ResourceRecord } from "../coder/ResourceRecord.ts";
 
 /**
  * Comparator for two ResourceRecords according to RFC 6762 8.2. "Simultaneous ProbeTiebreaking":
@@ -46,20 +46,22 @@ export function rrComparator(recordA: ResourceRecord, recordB: ResourceRecord): 
   return 0;
 }
 
-export const enum TiebreakingResult {
+export const TiebreakingResult = {
   /**
    * The opponent is considered the winner
    */
-  OPPONENT = -1,
+  OPPONENT: -1,
   /**
    * Both try to expose the exact same data
    */
-  TIE = 0,
+  TIE: 0,
   /**
    * The host is considered the winner
    */
-  HOST = 1,
-}
+  HOST: 1,
+} as const;
+
+export type TiebreakingResult = typeof TiebreakingResult[keyof typeof TiebreakingResult];
 
 /**
  * Runs the tiebreaking algorithm to resolve the race condition of simultaneous probing.
@@ -81,7 +83,7 @@ export function runTiebreaking(host: ResourceRecord[], opponent: ResourceRecord[
 
     const recordComparison = rrComparator(host[i], opponent[i]);
     if (recordComparison !== 0) {
-      return recordComparison;
+      return recordComparison as TiebreakingResult;
     }
   }
 

@@ -1,12 +1,13 @@
 // ⚠️ MUST stay above the `debug` import: loading `debug` deletes an empty DEBUG from
 // the environment, so the value has to be read before that happens. Pinned by the
 // import-order test in util/captured-debug-env.spec.ts (homebridge/ciao#72).
-import { capturedDebugEnv } from "./util/captured-debug-env";
+import { capturedDebugEnv } from "./util/captured-debug-env.ts";
 import createDebug from "debug";
-import { prereleaseDebugNamespaces } from "./util/prerelease-debug";
+import { prereleaseDebugNamespaces } from "./util/prerelease-debug.ts";
 
+// The built package is a CommonJS module and reads its version here. A run from source is an ES module, which has no `require`, and reports no version.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
-const version: string = require("../package.json").version;
+const version: string = typeof require === "undefined" ? "" : require("../package.json").version;
 // enable debug output if beta version or running bonjour conformance testing,
 // unless DEBUG is explicitly set to empty to decline it
 const prereleaseNamespaces = prereleaseDebugNamespaces(version, capturedDebugEnv, !!process.env.BCT);
@@ -14,13 +15,14 @@ if (prereleaseNamespaces) {
   createDebug.enable(prereleaseNamespaces);
 }
 
-import "./coder/records/index";
-import { Responder, ResponderOptions } from "./Responder";
+import "./coder/records/index.ts";
+import type { ResponderOptions } from "./Responder.ts";
+import { Responder } from "./Responder.ts";
 
-export * from "./CiaoService";
-export * from "./Responder";
-export { MDNSServerOptions } from "./MDNSServer";
-export { Protocol } from "./Protocol";
+export * from "./CiaoService.ts";
+export * from "./Responder.ts";
+export type { MDNSServerOptions } from "./MDNSServer.ts";
+export { Protocol } from "./Protocol.ts";
 
 function printInitInfo() {
   const debug = createDebug("ciao:init");

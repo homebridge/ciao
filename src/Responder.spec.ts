@@ -2339,7 +2339,7 @@ describe(Responder, () => {
         .flatMap(packet => [ ...packet.answers.values(), ...packet.additionals.values() ]);
       const sections = (packets: DNSPacket[]) => packets.map(packet => ({ additionals: typesOf(packet.additionals), answers: typesOf(packet.answers) }));
 
-      expect(cnameRecords.filter(record => [ RType.A, RType.AAAA, RType.SRV, RType.TXT ].includes(record.type))).toEqual([]);
+      expect(cnameRecords.filter(record => ([ RType.A, RType.AAAA, RType.SRV, RType.TXT ] as RType[]).includes(record.type))).toEqual([]);
       expect(sections(answer(service.getHostname(), QType.ANY))).toEqual([{ additionals: [RType.NSEC], answers: [ RType.A, RType.AAAA ] }]);
       expect(sections(answer(service.getFQDN(), QType.ANY)))
         .toEqual([{ additionals: [ RType.A, RType.AAAA, RType.NSEC, RType.NSEC ], answers: [ RType.TXT, RType.SRV ] }]);

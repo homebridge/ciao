@@ -1,17 +1,22 @@
 /* eslint-disable @typescript-eslint/no-unsafe-declaration-merging */
 import { EventEmitter } from "events";
-import { DNSPacket } from "../coder/DNSPacket";
-import Timeout = NodeJS.Timeout;
+import type { DNSPacket } from "../coder/DNSPacket.ts";
 
-export const enum TruncatedQueryResult {
-  ABORT = 1,
-  AGAIN_TRUNCATED = 2,
-  FINISHED = 3,
-}
+type Timeout = NodeJS.Timeout;
 
-export const enum TruncatedQueryEvent {
-  TIMEOUT = "timeout",
-}
+export const TruncatedQueryResult = {
+  ABORT: 1,
+  AGAIN_TRUNCATED: 2,
+  FINISHED: 3,
+} as const;
+
+export type TruncatedQueryResult = typeof TruncatedQueryResult[keyof typeof TruncatedQueryResult];
+
+export const TruncatedQueryEvent = {
+  TIMEOUT: "timeout",
+} as const;
+
+export type TruncatedQueryEvent = typeof TruncatedQueryEvent[keyof typeof TruncatedQueryEvent];
 
 export declare interface TruncatedQuery {
 

@@ -1,7 +1,8 @@
-import { DNSPacket } from "../coder/DNSPacket";
-import { InterfaceName } from "../NetworkManager";
-import { QueryResponse } from "./QueryResponse";
-import Timeout = NodeJS.Timeout;
+import type { DNSPacket } from "../coder/DNSPacket.ts";
+import type { InterfaceName } from "../NetworkManager.ts";
+import type { QueryResponse } from "./QueryResponse.ts";
+
+type Timeout = NodeJS.Timeout;
 
 /**
  * What the Responder answers questions from, read at one moment: how often a service has stopped answering, and how often the records of the services that

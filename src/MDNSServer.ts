@@ -2,29 +2,30 @@ import assert from "assert";
 import os from "os";
 import { createHash } from "crypto";
 import createDebug from "debug";
-import dgram, { Socket } from "dgram";
-import { AddressInfo } from "net";
-import { CiaoService } from "./CiaoService";
-import {
-  DNSPacket,
+import type { Socket } from "dgram";
+import dgram from "dgram";
+import type { AddressInfo } from "net";
+import type { CiaoService } from "./CiaoService.ts";
+import type {
   DNSProbeQueryDefinition,
   DNSQueryDefinition,
   DNSResponseDefinition,
-  OpCode,
-  PacketType,
-  RCode,
-} from "./coder/DNSPacket";
-import {
+} from "./coder/DNSPacket.ts";
+import { OpCode, PacketType, RCode } from "./coder/dns-constants.ts";
+import { DNSPacket } from "./coder/DNSPacket.ts";
+import type {
   InterfaceName,
   IPAddress,
-  IPFamily,
   NetworkInterface,
+  NetworkUpdate,
+} from "./NetworkManager.ts";
+import {
+  IPFamily,
   NetworkManager,
   NetworkManagerEvent,
-  NetworkUpdate,
-} from "./NetworkManager";
-import { getNetAddress } from "./util/domain-formatter";
-import { errorMessage, errorStack, InterfaceNotFoundError, toError } from "./util/errors";
+} from "./NetworkManager.ts";
+import { getNetAddress } from "./util/domain-formatter.ts";
+import { errorMessage, errorStack, InterfaceNotFoundError, toError } from "./util/errors.ts";
 
 const debug = createDebug("ciao:MDNSServer");
 

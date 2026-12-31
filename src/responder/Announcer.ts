@@ -1,17 +1,21 @@
 import assert from "assert";
 import createDebug from "debug";
-import { CiaoService, ServiceState } from "../CiaoService";
-import { DNSPacket } from "../coder/DNSPacket";
-import { ResourceRecord } from "../coder/ResourceRecord";
-import {
+import type { CiaoService } from "../CiaoService.ts";
+import { DNSPacket } from "../coder/DNSPacket.ts";
+import type { ResourceRecord } from "../coder/ResourceRecord.ts";
+import type {
   MDNSServer,
+  TimedSendResult,
+} from "../MDNSServer.ts";
+import {
   SendResultFailedRatio,
   SendResultFormatError,
-  TimedSendResult,
   withSendTimeout,
-} from "../MDNSServer";
-import { toError } from "../util/errors";
-import Timeout = NodeJS.Timeout;
+} from "../MDNSServer.ts";
+import { ServiceState } from "../ServiceState.ts";
+import { toError } from "../util/errors.ts";
+
+type Timeout = NodeJS.Timeout;
 
 const debug = createDebug("ciao:Announcer");
 

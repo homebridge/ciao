@@ -1,7 +1,9 @@
-import { AddressInfo } from "net";
-import { dnsLowerCase } from "../util/dns-equal";
-import { DNSLabelCoder } from "./DNSLabelCoder";
-import { DecodedData, DNSRecord, QClass, QType } from "./DNSPacket";
+import type { AddressInfo } from "net";
+import { dnsLowerCase } from "../util/dns-equal.ts";
+import type { QType } from "./dns-constants.ts";
+import { QClass } from "./dns-constants.ts";
+import type { DNSLabelCoder } from "./DNSLabelCoder.ts";
+import type { DecodedData, DNSRecord } from "./DNSPacket.ts";
 
 export class Question implements DNSRecord {
 
@@ -15,7 +17,7 @@ export class Question implements DNSRecord {
 
   unicastResponseFlag = false;
 
-  constructor(name: string, type: QType, unicastResponseFlag = false, clazz = QClass.IN) {
+  constructor(name: string, type: QType, unicastResponseFlag = false, clazz: QClass = QClass.IN) {
     if (!name.endsWith(".")) {
       name += ".";
     }
